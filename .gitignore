@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local environment & machine-specific settings
+.env
+.env.local
+third_party/hd2sdk_ce.ini
+third_party/**/__pycache__/
+
+# Build outputs, caches & source archives
+out/
+source/
+_work/
+_tex_cache/
+*.vpk
+*.zip
+*.dds
+*.tga
+*.png
+!docs/**/*.png
+
+# Local personal configs & presets (keep *.example.json tracked)
+configs/*
+!configs/*.example.json
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

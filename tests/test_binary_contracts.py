@@ -1,0 +1,227 @@
+"""Unit tests for Source Engine, VTF, Patch TOC, and IAS binary format contracts."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+import zlib
+
+import numpy as np
+
+from skyrim_to_hd2.ias_exporter import (
+    PATCH_TOC_MAGIC,
+    RigTargetSpec,
+    TYPE_PACKAGE,
+    TYPE_UNIT,
+    PatchEntryPayload,
+    _ias_isolation_id,
+    _ias_sdk_point_unit_id,
+    build_hd2phys_bytes,
+    build_rigbin_bytes,
+    build_stingray_package_bytes,
+    compute_skeleton_fingerprint,
+    fnv1a_64,
+    murmur32_hd2,
+    murmur64_hd2,
+    parse_patch_toc,
+    write_patch_triad,
+)
+from skyrim_to_hd2.materials import (
+    CompiledMaterial,
+    _pow2_fit,
+    _prepare_tangent_normal,
+    apply_skintone_lift,
+    encode_vtf_rgba8888,
+)
+from skyrim_to_hd2.skeleton import RetargetedPart, SourceBoneSpec
+from skyrim_to_hd2.source_writer import compile_source_model, write_vpk
+
+
+class TestVtfAndMaterials(unittest.TestCase):
+    def test_vtf_v72_header_layout(self) -> None:
+        rgba = np.full((16, 32, 4), [10, 20, 30, 255], dtype=np.uint8)
+        raw = encode_vtf_rgba8888(rgba)
+        self.assertEqual(len(raw), 80 + 16 * 32 * 4)
+        self.assertEqual(raw[:4], b"VTF\x00")
+        major, minor, hdr_sz, w, h = struct.unpack_from("<IIIHH", raw, 4)
+        self.assertEqual((major, minor, hdr_sz, w, h), (7, 2, 80, 32, 16))
+        flags, frames, first_frame = struct.unpack_from("<IHH", raw, 20)
+        self.assertEqual((flags, frames, first_frame), (0x2000, 1, 0))
+        fmt = struct.unpack_from("<I", raw, 52)[0]
+        self.assertEqual(fmt, 0)
+        self.assertEqual(raw[56], 1)     # mipCount
+        self.assertEqual(raw[57], 0xFF)  # lowResFormat = none
+        self.assertEqual(struct.unpack_from("<H", raw, 63)[0], 1)  # depth = 1
+
+    def test_prepare_tangent_normal_reconstructs_bc5_z_and_rejects_msn(self) -> None:
+        # BC5-like flat tangent normal with empty B channel (0)
+        bc5 = np.full((16, 16, 4), [128, 128, 0, 128], dtype=np.uint8)
+        cleaned, rej = _prepare_tangent_normal(bc5, flip_green=False)
+        self.assertIsNone(rej)
+        self.assertIsNotNone(cleaned)
+        assert cleaned is not None
+        self.assertGreaterEqual(int(cleaned[:, :, 2].mean()), 250)
+        self.assertTrue(np.all(cleaned[:, :, 3] == 255))
+
+        # Model-space normal with strong directional bias must be rejected
+        msn = np.full((16, 16, 4), [230, 40, 180, 255], dtype=np.uint8)
+        cleaned_msn, rej_msn = _prepare_tangent_normal(msn, flip_green=False)
+        self.assertIsNone(cleaned_msn)
+        self.assertIsNotNone(rej_msn)
+
+    def test_skintone_lift_neutral_identity_and_porcelain_lift(self) -> None:
+        base = np.full((4, 4, 3), 0.55, dtype=np.float32)
+        neutral = apply_skintone_lift(base, (0.5, 0.5, 0.5), 1.0)
+        np.testing.assert_allclose(neutral, base, atol=1e-5)
+
+        lifted = apply_skintone_lift(base, (1.0, 1.0, 1.0), 1.0)
+        self.assertGreater(float(lifted.mean()), float(base.mean()) + 0.10)
+        self.assertLessEqual(float(lifted.max()), 0.92)
+
+    def test_pow2_fit(self) -> None:
+        self.assertEqual(_pow2_fit(4096, 2048, 2048), (2048, 1024))
+        self.assertEqual(_pow2_fit(300, 300, 1024), (256, 256))
+
+
+class TestSourceBinaryCompiler(unittest.TestCase):
+    def test_compile_source_model_flips_vtx_winding_to_cw_and_writes_vpk(self) -> None:
+        bones = [
+            SourceBoneSpec("ValveBiped.Bip01_Pelvis", -1, np.eye(4, dtype=np.float64), is_jiggle=False),
+            SourceBoneSpec("Hair_1", 0, np.eye(4, dtype=np.float64), is_jiggle=True),
+        ]
+        verts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+        norms = np.array([[0.0, 0.0, 1.0]] * 3, dtype=np.float64)
+        uvs = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
+        tris_ccw = np.array([[0, 1, 2]], dtype=np.int32)
+        bi = np.zeros((3, 3), dtype=np.uint8)
+        bw = np.array([[1.0, 0.0, 0.0]] * 3, dtype=np.float32)
+        part = RetargetedPart("test_part", "mat_0", verts, norms, uvs, tris_ccw, bi, bw, toggleable=True)
+        mat = CompiledMaterial(name="mat_0", vmt_text='"VertexLitGeneric" {}\n')
+
+        mdl, vvd, vtx = compile_source_model("survivors/test.mdl", "models/test", bones, [part], [mat])
+
+        self.assertEqual(mdl[:4], b"IDST")
+        self.assertEqual(struct.unpack_from("<i", mdl, 4)[0], 49)
+        self.assertEqual(vvd[:4], b"IDSV")
+        self.assertEqual(struct.unpack_from("<i", vvd, 4)[0], 4)
+        self.assertEqual(len(vvd), 64 + 3 * 48)
+
+        # Verify VTX v7 header and CW triangle flip (0, 1, 2) -> (0, 2, 1)
+        vtx_ver, _, _, _, _, _, _, n_bp, bp_off = struct.unpack_from("<9i", vtx, 0)
+        self.assertEqual(vtx_ver, 7)
+        self.assertEqual(n_bp, 1)
+        n_mods, mod_rel = struct.unpack_from("<ii", vtx, bp_off)
+        self.assertEqual(n_mods, 2)  # toggleable emits [main, blank]
+        mod0_pos = bp_off + mod_rel
+        _n_lods, lod_rel = struct.unpack_from("<ii", vtx, mod0_pos)
+        lod0_pos = mod0_pos + lod_rel
+        _n_meshes, mesh_rel, _sp = struct.unpack_from("<iif", vtx, lod0_pos)
+        mesh0_pos = lod0_pos + mesh_rel
+        _n_sg, sg_rel, _fl = struct.unpack_from("<iiB", vtx, mesh0_pos)
+        sg0_pos = mesh0_pos + sg_rel
+        nv, _v_rel, ni, i_rel = struct.unpack_from("<iiii", vtx, sg0_pos)
+        self.assertEqual((nv, ni), (3, 3))
+        written_idx = struct.unpack_from("<3H", vtx, sg0_pos + i_rel)
+        self.assertEqual(written_idx, (0, 2, 1))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vpk_p = write_vpk(Path(tmp) / "test.vpk", {"models/test.mdl": mdl, "models/test.vvd": vvd})
+            raw_vpk = vpk_p.read_bytes()
+            sig, ver, tree_sz = struct.unpack_from("<III", raw_vpk, 0)
+            self.assertEqual((sig, ver), (0x55AA1234, 1))
+            self.assertEqual(len(raw_vpk), 12 + tree_sz + len(mdl) + len(vvd))
+
+
+class TestIasBinaryContracts(unittest.TestCase):
+    def test_isolation_id_uses_blake2s_12_bytes(self) -> None:
+        pid = "0123456789abcdef0123456789abcdef"
+        arch = "D2FDE496226BE96F"
+        expected = "owned_" + hashlib.blake2s(f"{pid}\0{arch.lower()}".encode("utf-8"), digest_size=12).hexdigest()
+        got = _ias_isolation_id(pid, arch)
+        self.assertEqual(got, expected)
+        self.assertEqual(len(got), 6 + 24)
+
+    def test_sdk_point_unit_id_uses_blake2b_hd2point_little_endian(self) -> None:
+        pid = "proj_test"
+        arch = "59D238094A164C88"
+        src = "0000000000001234"
+        payload = f"HD2ArmorPoint1\0{pid}\0{arch.lower()}\0{int(src, 16)}".encode("utf-8")
+        expected = int.from_bytes(hashlib.blake2b(payload, digest_size=8, person=b"HD2Point").digest(), "little")
+        self.assertEqual(_ias_sdk_point_unit_id(pid, arch, src), expected)
+
+    def test_hashes_deterministic(self) -> None:
+        h64 = murmur64_hd2("hips")
+        h32 = murmur32_hd2("hips")
+        self.assertEqual(h32, (h64 >> 32) & 0xFFFFFFFF)
+        self.assertNotEqual(h32, 0)
+        self.assertNotEqual(fnv1a_64("hips"), 0)
+
+    def test_patch_toc_write_parse_roundtrip_and_gpu_dedup(self) -> None:
+        hdr_prefix = bytearray(72)
+        struct.pack_into("<III", hdr_prefix, 0, PATCH_TOC_MAGIC, 0, 0)
+        shared_gpu = b"\xAB" * 2048
+        entries = [
+            PatchEntryPayload(file_id=0x1111, type_id=TYPE_PACKAGE, toc_data=build_stingray_package_bytes([], [0x2222, 0x3333])),
+            PatchEntryPayload(file_id=0x2222, type_id=TYPE_UNIT, toc_data=b"T" * 128, gpu_data=shared_gpu),
+            PatchEntryPayload(file_id=0x3333, type_id=TYPE_UNIT, toc_data=b"U" * 128, gpu_data=shared_gpu),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            p0 = Path(tmp) / "test.patch_0"
+            write_patch_triad(p0, bytes(hdr_prefix), entries)
+            gpu_file = Path(str(p0) + ".gpu_resources")
+            # Deduplicated GPU blob should store shared_gpu only once
+            self.assertEqual(gpu_file.stat().st_size, len(shared_gpu))
+            _hp, _toff, parsed = parse_patch_toc(p0)
+            self.assertEqual(len(parsed), 3)
+            by_id = {e.file_id: e for e in parsed}
+            self.assertEqual(by_id[0x2222].gpu_data, shared_gpu)
+            self.assertEqual(by_id[0x3333].gpu_data, shared_gpu)
+
+    def test_rigbin_and_hd2phys_crc_and_structure(self) -> None:
+        ident_3x4 = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        source_block = b"\x00" * (63 * 120)
+        targets = [
+            RigTargetSpec("hips", -1, 1, 0, 0x0421, ident_3x4, (0.0, 0.0, 1.0), murmur32_hd2("hips"), False),
+            RigTargetSpec("chest", 0, 4, 1, 0x0421, (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.3), (0.0, 0.0, 1.3), murmur32_hd2("chest"), False),
+            RigTargetSpec("l_thigh", 0, 50, 2, 0x0421, (1, 0, 0, -0.1, 0, 1, 0, 0, 0, 0, 1, -0.05), (-0.1, 0.0, 0.95), murmur32_hd2("l_thigh"), False),
+            # Dedicated *_rt anchor + simulated bone + *_tp tip (3-node chain)
+            RigTargetSpec("phys_z_rt", 1, 4, 3, 0x0120, (1, 0, 0, 0, 0, 1, 0, 0.05, 0, 0, 1, 0), (0.0, 0.05, 1.3), murmur32_hd2("phys_z_rt"), True),
+            RigTargetSpec("phys_z", 3, 4, 4, 0x0120, (1, 0, 0, 0, 0, 1, 0, 0.03, 0, 0, 1, 0), (0.0, 0.08, 1.3), murmur32_hd2("phys_z"), True),
+            RigTargetSpec("phys_z_tp", 4, 4, 5, 0x0120, (1, 0, 0, 0, 0, 1, 0, 0.05, 0, 0, 1, 0), (0.0, 0.13, 1.3), murmur32_hd2("phys_z_tp"), True),
+            RigTargetSpec("phys_a_rt", 1, 4, 6, 0x0120, (1, 0, 0, 0, 0, 1, 0, 0.05, 0, 0, 1, 0), (0.08, 0.05, 1.3), murmur32_hd2("phys_a_rt"), True),
+            RigTargetSpec("phys_a", 6, 4, 7, 0x0120, (1, 0, 0, 0, 0, 1, 0, 0.03, 0, 0, 1, 0), (0.08, 0.08, 1.3), murmur32_hd2("phys_a"), True),
+            RigTargetSpec("phys_a_tp", 7, 4, 8, 0x0120, (1, 0, 0, 0, 0, 1, 0, 0.05, 0, 0, 1, 0), (0.08, 0.13, 1.3), murmur32_hd2("phys_a_tp"), True),
+        ]
+
+        rig_bytes = build_rigbin_bytes(source_block, [(0x123456789ABCDEF0, 9, targets)])
+        self.assertEqual(rig_bytes[:8], b"HD2IRG1\x00")
+        ver, hdr_sz, n_src, n_prof, crc, _unk = struct.unpack_from("<6I", rig_bytes, 8)
+        self.assertEqual((ver, hdr_sz, n_src, n_prof), (1, 32, 63, 1))
+        self.assertEqual(crc, zlib.crc32(rig_bytes[32:]) & 0xFFFFFFFF)
+        # Check female gait profile_flags == 8
+        prof_flags = struct.unpack_from("<I", rig_bytes, 32 + 63 * 120 + 24)[0]
+        self.assertEqual(prof_flags, 8)
+
+        phys_bytes = build_hd2phys_bytes(0x123456789ABCDEF0, 9, targets, include_body_colliders=True, slot_name="Torso")
+        self.assertIsNotNone(phys_bytes)
+        assert phys_bytes is not None
+        self.assertEqual(phys_bytes[:8], b"HD2PHY1\x00")
+        p_ver, p_hdr, p_tot, p_crc, p_uid, p_fp, p_pal, p_nt, p_nc, p_nn, p_ncol, _, _, _dt, p_caps, _ = struct.unpack_from(
+            "<IIIIQQIIIIIIIfII", phys_bytes, 8
+        )
+        self.assertEqual((p_ver, p_hdr, p_tot), (1, 80, len(phys_bytes)))
+        self.assertEqual(p_crc, zlib.crc32(phys_bytes[80:]) & 0xFFFFFFFF)
+        self.assertEqual(p_fp, compute_skeleton_fingerprint(9, targets))
+        self.assertEqual(p_caps, 0x001)  # Hard IAS contract: 0x001 without filter table
+        self.assertEqual((p_nc, p_nn), (2, 6))
+        # Verify chains are strictly sorted in UTF-8 ascending order (phys_a_chain before phys_z_chain)
+        c0_name = phys_bytes[80 : 80 + 64].split(b"\x00", 1)[0].decode("utf-8")
+        c1_name = phys_bytes[80 + 120 : 80 + 120 + 64].split(b"\x00", 1)[0].decode("utf-8")
+        self.assertEqual((c0_name, c1_name), ("phys_a_chain", "phys_z_chain"))
+
+
+if __name__ == "__main__":
+    unittest.main()

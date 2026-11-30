@@ -1,0 +1,279 @@
+"""Configuration schema and defaults for SkyrimToHD2."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+import json
+import os
+from pathlib import Path
+import shutil
+from typing import Any
+
+_DOTENV_LOADED = False
+
+
+def _load_dotenv() -> None:
+    """Load key=value pairs from `.env` in CWD or repo root without overriding existing env vars."""
+    global _DOTENV_LOADED
+    if _DOTENV_LOADED:
+        return
+    _DOTENV_LOADED = True
+    candidates = [Path.cwd() / ".env", Path(__file__).resolve().parent.parent / ".env"]
+    for env_path in candidates:
+        if not env_path.is_file():
+            continue
+        try:
+            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k and k not in os.environ:
+                    os.environ[k] = v
+        except OSError:
+            pass
+        break
+
+
+def _env_str(key: str, default: str = "") -> str:
+    _load_dotenv()
+    val = os.environ.get(key, "").strip()
+    return val if val else default
+
+
+def _detect_dir(env_key: str, *candidates: str) -> str:
+    val = _env_str(env_key)
+    if val:
+        return val
+    for c in candidates:
+        if c and Path(c).is_dir():
+            return c
+    return ""
+
+
+def _detect_exe(env_key: str, exe_name: str, *candidates: str) -> str:
+    val = _env_str(env_key)
+    if val:
+        return val
+    found = shutil.which(exe_name) if exe_name else None
+    if found:
+        return found
+    for c in candidates:
+        if c and Path(c).is_file():
+            return c
+    return ""
+
+
+def _detect_blender() -> str:
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    blender_root = Path(pf) / "Blender Foundation"
+    candidates: list[str] = []
+    if blender_root.is_dir():
+        for sub in sorted(blender_root.glob("Blender*"), reverse=True):
+            candidates.append(str(sub / "blender.exe"))
+    return _detect_exe("SKYRIM_TO_HD2_BLENDER_EXE", "blender", *candidates)
+
+
+@dataclass
+class PathsConfig:
+    mo2_root: str = field(default_factory=lambda: _env_str("SKYRIM_TO_HD2_MO2_ROOT"))
+    mo2_profile: str = field(default_factory=lambda: _env_str("SKYRIM_TO_HD2_MO2_PROFILE"))  # empty = auto-detect latest/default profile
+    skyrim_data: str = field(default_factory=lambda: _env_str("SKYRIM_TO_HD2_SKYRIM_DATA"))  # optional base Skyrim Data folder for BSA fallback
+    hd2_manager_root: str = field(default_factory=lambda: _env_str("SKYRIM_TO_HD2_HD2_MANAGER_ROOT"))
+    hd2_game_data: str = field(
+        default_factory=lambda: _detect_dir(
+            "SKYRIM_TO_HD2_HD2_GAME_DATA",
+            r"C:\Program Files (x86)\Steam\steamapps\common\Helldivers 2\data",
+        )
+    )
+    ias_root: str = field(default_factory=lambda: _env_str("SKYRIM_TO_HD2_IAS_ROOT"))
+    texconv: str = field(default_factory=lambda: _detect_exe("SKYRIM_TO_HD2_TEXCONV", "texconv"))
+    hd2mod_exe: str = field(default_factory=lambda: _detect_exe("SKYRIM_TO_HD2_HD2MOD_EXE", "hd2mod"))
+    erin_mod: str = field(default_factory=lambda: _env_str("SKYRIM_TO_HD2_ERIN_MOD"))
+    body_3ba_mod: str = field(default_factory=lambda: _env_str("SKYRIM_TO_HD2_BODY_3BA_MOD"))
+    xpmsse_mod: str = field(default_factory=lambda: _env_str("SKYRIM_TO_HD2_XPMSSE_MOD"))
+    hd2_mods_library: str = field(
+        default_factory=lambda: _detect_dir(
+            "SKYRIM_TO_HD2_HD2_MODS_LIBRARY",
+            r"C:\Program Files (x86)\Steam\steamapps\common\HD2ModManager\mods",
+        )
+    )
+    blender_exe: str = field(default_factory=_detect_blender)
+
+
+@dataclass
+class BodyConfig:
+    preset: str = "hd2_mod"  # "hd2_mod" | "3ba" | "erin" | "none"
+    base_hd2_mod: str = "milltina lune eclipse 替换dp-8 换弹中_AR693388"  # Existing HD2 mod name/substring/path in hd2_mods_library (extracts body via Blender + HD2SDK-CE!)
+    base_hd2_material_mod: str = ""  # Optional explicit `-材质包` path (auto-detected when empty)
+    surface_fit_strength: float = 1.0  # Cross-body smooth cage fitting strength in Blender (0.0..1.5)
+    clearance_mm: float = 3.2  # Minimum skin anti-clipping clearance in millimeters during Blender fit
+    bodyslide_preset: str = "Milltina Lune Eclipse"  # BodySlide SliderPreset name or .xml path; "" / "none" disables morphing
+    weight: str = "100"  # "100" (="1", big) | "0" (small) | or "0".."100" continuous weight
+    include_hands: bool = True
+    include_feet: bool = True
+    auto_hide_feet_for_boots: bool = True  # Auto-skip bare flat femalefeet when outfit includes boots (slot 37)
+    cull_hidden_triangles: bool = False  # Default False: keeps bare skin under lace/cutout clothes & fingerless gloves intact!
+    cull_margin: float = 0.15  # Tight clearance when cull_hidden_triangles=True
+    skin_tint_rgb: list[float] | None = None  # optional override [r, g, b] in 0..1; None = auto match head
+    custom_body_nif: str = ""
+    custom_hands_nif: str = ""
+    custom_feet_nif: str = ""
+    custom_skeleton_nif: str = ""
+
+
+@dataclass
+class HeadConfig:
+    jslot: str = ""  # Path to RaceMenu .jslot preset (e.g. my_preset.jslot) — loads exact head/hair/eyes/brows/sculpt!
+    hair_override_jslot: str = ""  # Optional .jslot path whose hairstyle (type=3) & hairColor override the base preset's hair
+    eye_diffuse_override: str = ""  # Optional eye iris DDS path override (e.g. Erin New3DEyeColors blue eyes)
+    chargen_nif: str = ""  # Path to RaceMenu CharGen exported .nif (used if jslot is empty)
+    chargen_facetint_dds: str = ""  # Auto-detected sibling .dds if empty
+    fallback_eye_dds: str = field(default_factory=lambda: _env_str("SKYRIM_TO_HD2_FALLBACK_EYE_DDS"))
+    skip_eye_overlay: bool = True  # Skip wet/cornea transparent shells that turn opaque in HD2
+    skip_mouth_interior: bool = False  # Keep teeth/mouth by default or skip to save tris
+    align_neck_seam: bool = True  # Weld & smooth head neck boundary cleanly onto body neck ring
+    head_scale: float = 1.0  # Additional head scale factor
+    hair_tint_rgb: list[float] | None = None  # Override hair tint [r, g, b] 0..1 if needed
+    extra_head_nifs: list[str] = field(default_factory=list)  # Optional ears / tail / hair NIFs
+
+
+@dataclass
+class OutfitConfig:
+    mod_dir: str = ""  # Path to MO2 outfit mod directory
+    bodyslide_preset: str = ""  # Empty = inherit body.bodyslide_preset; e.g. "Vanta Luxe (Clothes)" or "none"
+    weight: str = "100"  # "100" (="1", big) | "0" (small) | or "0".."100"
+    color_variant: str = ""  # Optional color variant suffix/name (e.g. "BrownBlackRed", "BlackLatex", "ScifiBlack")
+    texture_overrides: dict[str, str] = field(default_factory=dict)  # Optional per-part/shape diffuse DDS override
+    include_nifs: list[str] = field(default_factory=list)  # Optional explicit list / glob substrings
+    exclude_nifs: list[str] = field(default_factory=list)  # Substrings to exclude
+    exclude_shapes: list[str] = field(default_factory=list)  # Shape names to exclude (e.g. duplicate 3BA body inside outfit)
+    deduplicate_embedded_body: bool = True  # If outfit embeds a body mesh, prefer outfit's or base body cleanly
+    toggleable_parts: list[str] = field(default_factory=list)  # Part/shape name substrings exported as toggleable VPK bodygroups
+
+
+@dataclass
+class RigConfig:
+    repose_to_tpose: bool = True  # Critical fix for Skyrim A-pose -> ValveBiped T-pose
+    align_arms_to_ramune: bool = True  # Match Ramune/L4D2 gold-standard shoulder & 50/50 upper/forearm ratios so vpk2patch never crushes sleeves
+    use_dqs: bool = True  # Dual Quaternion Skinning for smooth shoulder/elbow/wrist repose
+    ias_custom_skeleton: bool = True  # Write genuine Skyrim female skeleton proportions & posture directly into IAS Units & .rigbin
+    ias_scale: float = 1.0  # Metric scale multiplier on Skyrim skeleton for IAS custom rig (1.0 = exact Skyrim female height)
+    ias_posture_strength: float = 1.0  # Strength (0.0..1.5) of Skyrim feminine lumbar poise & sleek leg stance in IAS custom rig
+    ias_preserve_twist_bones: bool = True  # Map Skyrim UpperarmTwist1/2 & ForearmTwist1/2 to HD2 shoulder_twist & hand_twist in IAS
+    ias_breast_butt_physics: bool = True  # Preserve 3BA Breast & Butt bones as simulated .hd2phys spring chains in IAS
+    ias_body_colliders: bool = True  # Emit head/chest/hips/thigh sphere colliders in IAS .hd2phys to prevent hair/skirt clipping
+    export_jigglebones: bool = True  # Export HDT-SMP / physics bones as STUDIO_PROC_JIGGLE for HD2IntegratedArmorSystem
+    jiggle_max_bones: int = 48  # Max extra jiggle bones (keeps HD2 unit palette safe)
+    jiggle_stiffness: float = 180.0
+    jiggle_damping: float = 12.0
+    jiggle_pitch_limit: float = 35.0
+    jiggle_yaw_limit: float = 35.0
+    uniform_scale: float = 0.0  # 0 = standard Skyrim-to-Source inches (0.5625); HD2 vpk2patch auto-scales height
+    hand_palm_down: bool = True  # Align palms facing -Z and thumbs +Y in T-pose for HD2 Retargeter
+
+
+@dataclass
+class MaterialConfig:
+    max_texture_size: int = 2048  # Cap texture resolution (e.g., 1024 or 2048)
+    convert_msn_to_tsn: bool = True  # Convert face _msn.dds into high-pass tangent-space normal map for crisp features
+    include_normal_maps: bool = True  # Include tangent-space _n.dds normal maps for clothing
+    flip_normal_green: bool = False  # Skyrim SE _n.dds is DirectX (-Y); HD2 SourceMaterialConverter handles normal orientation
+    semi_transparent_dither: bool = True  # Emit $alphatest 1 + $allowalphatocoverage 1 for alpha-blended garments
+    alpha_test_threshold: float = 0.45
+    bake_vertex_colors: bool = True
+    bake_hair_tint: bool = True
+    bake_facetint: bool = True
+
+
+@dataclass
+class Hd2Config:
+    output_mode: str = "both"  # "both" (IAS dual-package + native) | "ias" (IAS patch + .hd2irpack.zip) | "native" (native skeleton only)
+    ias_armor: str = "DP-8"  # Target vanilla armor code for IAS dual-package (e.g. DP-8, AC-1, B-08, CE-101, TG-8)
+    package_as_zip: bool = True  # Default: package outputs as directly importable .zip archives (with HD2ModManager manifest.json)
+    keep_unpacked: bool = False  # If False (default), keep intermediate unpacked files neatly under _work/
+    lift_sole_to_ground: bool = True  # Feather-lift legs/feet after vpk2patch so heels stand on Z=0 instead of sinking -9cm underground
+    shoulder_drop_m: float = 0.0  # Source skeleton now aligns directly to Ramune shoulder/arm ratios (set >0 only for fine manual drop)
+    run_vpk2patch: bool = True
+    embed_physbones: bool = True
+    auto_import: bool = False  # If True, run hd2mod import inspect/plan/validate (and apply if confirm_import=True)
+    confirm_import: bool = False
+    add_to_profile: str = ""  # e.g. "active"
+    vpk2patch_extra_args: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PreviewConfig:
+    enabled: bool = True
+    width: int = 720
+    height: int = 720
+    render_source_pose: bool = True
+    render_hd2_post_retarget: bool = True
+
+
+@dataclass
+class ProjectConfig:
+    name: str = "skyrim_erin_outfit"
+    output_dir: str = field(default_factory=lambda: _env_str("SKYRIM_TO_HD2_OUTPUT_DIR", "out/skyrim_erin_outfit"))
+    paths: PathsConfig = field(default_factory=PathsConfig)
+    body: BodyConfig = field(default_factory=BodyConfig)
+    head: HeadConfig = field(default_factory=HeadConfig)
+    outfit: OutfitConfig = field(default_factory=OutfitConfig)
+    rig: RigConfig = field(default_factory=RigConfig)
+    materials: MaterialConfig = field(default_factory=MaterialConfig)
+    hd2: Hd2Config = field(default_factory=Hd2Config)
+    preview: PreviewConfig = field(default_factory=PreviewConfig)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def save(self, path: str | Path) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    @classmethod
+    def load(cls, path: str | Path) -> ProjectConfig:
+        p = Path(path)
+        raw_text = p.read_text(encoding="utf-8")
+        if p.suffix.lower() in (".yaml", ".yml"):
+            try:
+                import yaml  # type: ignore
+                data = yaml.safe_load(raw_text) or {}
+            except ImportError as exc:
+                raise RuntimeError("PyYAML is not installed; use .json config or pip install pyyaml.") from exc
+        else:
+            data = json.loads(raw_text)
+        return cls.from_dict(data)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ProjectConfig:
+        cfg = cls()
+        if "name" in data:
+            cfg.name = str(data["name"])
+        if "output_dir" in data:
+            cfg.output_dir = str(data["output_dir"])
+
+        def _merge(obj: Any, sub: dict[str, Any] | None) -> None:
+            if not sub:
+                return
+            for k, v in sub.items():
+                if hasattr(obj, k):
+                    setattr(obj, k, v)
+
+        _merge(cfg.paths, data.get("paths"))
+        _merge(cfg.body, data.get("body"))
+        body_data = data.get("body") or {}
+        if "preset" in body_data and cfg.body.preset.lower() != "hd2_mod" and "base_hd2_mod" not in body_data:
+            cfg.body.base_hd2_mod = ""
+        _merge(cfg.head, data.get("head"))
+        _merge(cfg.outfit, data.get("outfit"))
+        _merge(cfg.rig, data.get("rig"))
+        _merge(cfg.materials, data.get("materials"))
+        _merge(cfg.hd2, data.get("hd2"))
+        _merge(cfg.preview, data.get("preview"))
+        return cfg

@@ -1,0 +1,1154 @@
+"""Custom female IAS skeleton, posture diffeomorphism, and spring physics chains
+(`HD2IRG1` + `HD2PHY1`) for the existing-HD2-mod body + Blender-fitted Skyrim outfit pipeline.
+
+Upgrades all visual Units (Base Mod Head/Helmet, Base Mod Body/Legs, and Blender-fitted Skyrim
+Outfit Units) in lockstep from HD2's wide-shouldered male Helldiver skeleton (`source_block_63`)
+into an authentic feminine custom IAS skeleton:
+- Narrow feminine collarbones & shoulders (`~0.354 m` span vs male `0.420 m`) and proportional arms
+- Feminine lumbar poise & proud chest arch (`boss` strictly locked at `source_block_63['boss']`)
+- Sleek feminine leg adduction (`±0.128 m` ankle stance vs male `±0.191 m`) with upright heels on `Z=+0.002 m`
+  and elevated `l_foot`/`r_foot` joints at the true high-heel ankle pivot
+- Shared 3D spatial physics chains (`*_rt` `+Y`-aligned anchors + simulated joints + `*_tp` leaf tips)
+  for Breasts, Glutes, Hair locks/ponytail, and Skirt/Holster hems, so skin and multi-layer Skyrim
+  garments move and bounce in 100% synchronization without clipping.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import struct
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+from .config import ProjectConfig
+from .ias_exporter import PatchEntryPayload, TYPE_UNIT
+from .ias_rig import (
+    IasExtraBone,
+    _col_to_row16,
+    _encode_oct_normals_vec,
+    _invert_rigid_row16_bytes,
+    _local_from_world_col,
+    _murmur32_hd2,
+    _parse_source_63_tables,
+    _shift_toc_header_offsets,
+)
+
+
+@dataclass
+class BaseModIasCustomRig:
+    canonical_world_col: dict[str, np.ndarray]  # 63 canonical bone_name -> 4x4 column-vector world bind
+    extra_bones: list[IasExtraBone]             # topological parent-before-child physics chains (`*_rt`, sim, `*_tp`)
+    jiggle_bone_names: list[str]
+    z_ground_shift: float
+    posture_strength: float
+    has_boots: bool
+    diagnostics: list[str] = field(default_factory=list)
+
+
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _decode_oct_normals_vec(u32_vals: np.ndarray) -> np.ndarray:
+    x = (u32_vals & np.uint32(0x3FF)).astype(np.float64) * (2.0 / 1023.0) - 1.0
+    y = ((u32_vals >> np.uint32(10)) & np.uint32(0x3FF)).astype(np.float64) * (2.0 / 1023.0) - 1.0
+    z = 1.0 - np.abs(x) - np.abs(y)
+    neg = z < 0.0
+    if np.any(neg):
+        ox = x[neg].copy()
+        oy = y[neg].copy()
+        x[neg] = (1.0 - np.abs(oy)) * np.where(ox >= 0.0, 1.0, -1.0)
+        y[neg] = (1.0 - np.abs(ox)) * np.where(oy >= 0.0, 1.0, -1.0)
+    pts = np.stack([x, y, z], axis=1)
+    ln = np.linalg.norm(pts, axis=1, keepdims=True)
+    return np.where(ln > 1e-9, pts / np.maximum(ln, 1e-9), np.array([[0.0, 1.0, 0.0]]))
+
+
+def eval_feminine_ias_diffeomorphism(
+    pts: np.ndarray,
+    z_ground_shift: float,
+    posture_strength: float,
+) -> np.ndarray:
+    """Evaluate the shared C^inf bijective 3D deformation field `F(x, y, z)` mapping native-rig
+    world coordinates -> custom feminine IAS world coordinates.
+
+    Because `F` is a pure smooth spatial diffeomorphism:
+    - Adjacent Units (Head/Torso, Torso/Arms, Legs/Boots) have 0.000000 mm seam error.
+    - Multi-layer garments (Skin < Bodysuit < Panties < Dress < Belt < Jacket) preserve exact clearances.
+    - Head/face (`z > 1.59 m`), hands/fingers (`|x| > 0.62 m`), and heeled boots/toes (`z <= 0.18 m`)
+      undergo pure rigid translation with zero local distortion.
+    """
+    p = pts.astype(np.float64)
+    x = p[:, 0]
+    y = p[:, 1]
+    z = p[:, 2]
+    s = float(np.clip(posture_strength, 0.0, 1.5))
+
+    if s <= 1e-4:
+        out = p.copy()
+        out[:, 2] += z_ground_shift
+        return out
+
+    ax = np.abs(x)
+    sgn_x = np.tanh(x / 0.045)  # smooth odd sign across midline x=0
+
+    # 1. Upper-body narrow feminine shoulders (-3.2 cm/side) & proportional arm length (-2.0 cm/side),
+    #    tapering to 0 below z=1.08 m (hips) and above z=1.58 m (head/face/hair crown)!
+    w_up_z = _smoothstep(1.08, 1.25, z) * (1.0 - _smoothstep(1.51, 1.59, z))
+    # For hanging hair strands extending outward (`|x| < 0.24`), head lock above 1.51 keeps face/bangs rigid
+    dx_sh = -0.032 * s * _smoothstep(0.05, 0.21, ax)
+    dx_arm = -0.020 * s * _smoothstep(0.21, 0.62, ax)
+    # Arms extend out to |x| > 0.26 even when z dips to 1.10..1.48; keep full arm shift for |x| > 0.26 & z > 1.05
+    w_arm_ext = _smoothstep(0.23, 0.30, ax) * _smoothstep(1.02, 1.12, z)
+    w_upper = np.maximum(w_up_z, w_arm_ext)
+    dx_upper = sgn_x * (dx_sh + dx_arm) * w_upper
+
+    # 2. Lower-body sleek feminine leg adduction: 0 at hips (`z >= 0.95 m`), ramping smoothly down
+    #    thigh & calf to `-0.056 m * sign(x)` at `z <= 0.19 m`, and CONSTANT below `z = 0.19 m`
+    #    so stiletto heels & peep-toe feet translate 100% rigidly upright!
+    w_leg_z = 1.0 - _smoothstep(0.19, 0.95, z)
+    w_leg_x = _smoothstep(0.02, 0.11, ax) * (1.0 - _smoothstep(0.32, 0.42, ax))
+    dx_lower = -0.056 * s * np.sign(x) * w_leg_x * w_leg_z
+
+    # 3. Feminine lumbar poise along Y (proud chest +0.9 cm, gentle hip poise -0.5 cm; depends only on Z!)
+    dy_chest = +0.009 * s * np.exp(-(((z - 1.35) / 0.20) ** 2)) * (1.0 - _smoothstep(0.26, 0.36, ax))
+    dy_hips = -0.005 * s * np.exp(-(((z - 0.96) / 0.16) ** 2)) * (1.0 - _smoothstep(0.26, 0.36, ax))
+
+    out = np.empty_like(p)
+    out[:, 0] = x + dx_upper + dx_lower
+    out[:, 1] = y + dy_chest + dy_hips
+    out[:, 2] = z + z_ground_shift
+    return out
+
+
+def eval_feminine_ias_normals(
+    pts: np.ndarray,
+    normals: np.ndarray,
+    z_ground_shift: float,
+    posture_strength: float,
+) -> np.ndarray:
+    """Transform unit normals via finite-difference inverse-transpose Jacobian of `F`."""
+    s = float(np.clip(posture_strength, 0.0, 1.5))
+    if s <= 1e-4 or len(pts) == 0:
+        return normals.copy()
+    eps = 1e-3
+    p0 = eval_feminine_ias_diffeomorphism(pts, z_ground_shift, posture_strength)
+    px = eval_feminine_ias_diffeomorphism(pts + np.array([[eps, 0.0, 0.0]]), z_ground_shift, posture_strength)
+    py = eval_feminine_ias_diffeomorphism(pts + np.array([[0.0, eps, 0.0]]), z_ground_shift, posture_strength)
+    pz = eval_feminine_ias_diffeomorphism(pts + np.array([[0.0, 0.0, eps]]), z_ground_shift, posture_strength)
+    # J[:, :, col] = dF / dx_col
+    J = np.stack([(px - p0) / eps, (py - p0) / eps, (pz - p0) / eps], axis=2)  # (N, 3, 3)
+    inv_T = np.linalg.inv(J).transpose(0, 2, 1)
+    n_out = np.einsum("nij,nj->ni", inv_T, normals.astype(np.float64))
+    ln = np.linalg.norm(n_out, axis=1, keepdims=True)
+    return np.where(ln > 1e-9, n_out / np.maximum(ln, 1e-9), np.array([[0.0, 1.0, 0.0]]))
+
+
+def build_base_mod_ias_custom_rig(
+    cfg: ProjectConfig,
+    source_block_63: bytes,
+    source_names_63: list[str],
+    min_sole_z: float,
+    has_boots: bool,
+) -> BaseModIasCustomRig:
+    """Construct the 63-bone custom feminine IAS skeleton + Breast/Butt/Hair/Skirt physics chains."""
+    src_R, src_P = _parse_source_63_tables(source_block_63, source_names_63)
+    z_ground = float(0.002 - min_sole_z) if np.isfinite(min_sole_z) else 0.0
+    s_post = float(np.clip(cfg.rig.ias_posture_strength, 0.0, 1.5))
+
+    def warp_pt(pt: np.ndarray) -> np.ndarray:
+        return eval_feminine_ias_diffeomorphism(pt.reshape(1, 3), z_ground, s_post)[0]
+
+    canonical_world_col: dict[str, np.ndarray] = {}
+    for nm in source_names_63:
+        M = np.eye(4, dtype=np.float64)
+        M[:3, :3] = src_R[nm]
+        if nm == "root":
+            M[:3, 3] = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+        elif nm == "boss":
+            # Hard IAS contract: `boss` stays anchored at `source_block_63['boss']`!
+            M[:3, 3] = src_P["boss"].copy()
+        else:
+            wp = warp_pt(src_P[nm])
+            if has_boots and nm in ("l_foot", "r_foot"):
+                # Elevate ankle joint to true high-heel ankle height so knee/ankle bend cleanly
+                wp[2] += 0.055
+            elif has_boots and nm in ("l_ball", "r_ball", "l_toe", "r_toe"):
+                wp[2] = max(wp[2], 0.014)
+            M[:3, 3] = wp
+        canonical_world_col[nm] = M
+
+    # Build custom spring physics chains (`*_rt` non-simulated anchor + simulated bone(s) + `*_tp` leaf tip)
+    extra_bones: list[IasExtraBone] = []
+    if cfg.rig.export_jigglebones:
+        chest_p = canonical_world_col["chest"][:3, 3]
+        hips_p = canonical_world_col["hips"][:3, 3]
+        head_p = canonical_world_col["head"][:3, 3]
+
+        def add_chain(parent_canon: str, base_name: str, joint_positions: list[np.ndarray], tip_offset: np.ndarray) -> None:
+            par_p = canonical_world_col[parent_canon][:3, 3]
+            j0 = joint_positions[0]
+            d0 = j0 - par_p
+            l0 = float(np.linalg.norm(d0))
+            u0 = (d0 / l0) if l0 > 1e-6 else np.array([0.0, 1.0, 0.0])
+            rt_nm = f"{base_name}_rt"
+            rt_pos = j0 - u0 * 0.022
+            extra_bones.append(IasExtraBone(
+                name=rt_nm,
+                name_hash=_murmur32_hd2(rt_nm),
+                parent_name=parent_canon,
+                world_pos=rt_pos,
+                is_synthetic_tip=False,
+                is_chain_anchor=True,
+            ))
+            prev_nm = rt_nm
+            for idx_j, jp in enumerate(joint_positions):
+                j_nm = base_name if len(joint_positions) == 1 else f"{base_name}_{idx_j + 1}"
+                extra_bones.append(IasExtraBone(
+                    name=j_nm,
+                    name_hash=_murmur32_hd2(j_nm),
+                    parent_name=prev_nm,
+                    world_pos=jp.copy(),
+                    is_synthetic_tip=False,
+                    is_chain_anchor=False,
+                ))
+                prev_nm = j_nm
+            tp_nm = f"{base_name}_tp"
+            extra_bones.append(IasExtraBone(
+                name=tp_nm,
+                name_hash=_murmur32_hd2(tp_nm),
+                parent_name=prev_nm,
+                world_pos=joint_positions[-1] + tip_offset,
+                is_synthetic_tip=True,
+                is_chain_anchor=False,
+            ))
+
+        if cfg.rig.ias_breast_butt_physics:
+            # Left & Right Breast chains (shared by Torso skin + Bodysuit + Jacket + Dress!)
+            add_chain(
+                "chest", "phys_breast_l",
+                [chest_p + np.array([-0.076, +0.108, -0.005])],
+                np.array([-0.006, +0.055, -0.015]),
+            )
+            add_chain(
+                "chest", "phys_breast_r",
+                [chest_p + np.array([+0.076, +0.108, -0.005])],
+                np.array([+0.006, +0.055, -0.015]),
+            )
+            # Left & Right Glute chains (shared by Hips/Legs + Bodysuit + Panties + Dress!)
+            add_chain(
+                "hips", "phys_butt_l",
+                [hips_p + np.array([-0.068, -0.088, -0.025])],
+                np.array([-0.005, -0.052, -0.020]),
+            )
+            add_chain(
+                "hips", "phys_butt_r",
+                [hips_p + np.array([+0.068, -0.088, -0.025])],
+                np.array([+0.005, -0.052, -0.020]),
+            )
+
+        # Hair ponytail & side-lock chains for Helmet Unit
+        add_chain(
+            "head", "phys_hair_back",
+            [
+                head_p + np.array([+0.060, -0.095, -0.090]),
+                head_p + np.array([+0.075, -0.115, -0.260]),
+            ],
+            np.array([+0.010, -0.020, -0.140]),
+        )
+        add_chain(
+            "head", "phys_hair_side_l",
+            [head_p + np.array([-0.090, +0.045, -0.105])],
+            np.array([-0.005, +0.010, -0.095]),
+        )
+        add_chain(
+            "head", "phys_hair_side_r",
+            [head_p + np.array([+0.090, +0.045, -0.105])],
+            np.array([+0.005, +0.010, -0.095]),
+        )
+
+        # Skirt / holster hem chains for Dress & Belt Units
+        add_chain(
+            "hips", "phys_skirt_l",
+            [hips_p + np.array([-0.145, +0.010, -0.120])],
+            np.array([-0.012, 0.000, -0.085]),
+        )
+        add_chain(
+            "hips", "phys_skirt_r",
+            [hips_p + np.array([+0.145, +0.010, -0.120])],
+            np.array([+0.012, 0.000, -0.085]),
+        )
+
+    sh_span = float(abs(canonical_world_col["l_shoulder"][0, 3]) + abs(canonical_world_col["r_shoulder"][0, 3]))
+    arm_len = float(
+        np.linalg.norm(canonical_world_col["l_elbow"][:3, 3] - canonical_world_col["l_shoulder"][:3, 3])
+        + np.linalg.norm(canonical_world_col["l_hand"][:3, 3] - canonical_world_col["l_elbow"][:3, 3])
+    )
+    leg_span = float(abs(canonical_world_col["l_foot"][0, 3]) + abs(canonical_world_col["r_foot"][0, 3]))
+    diags = [
+        f"IAS custom female skeleton built for HD2 base mod: "
+        f"shoulder_span={sh_span:.3f}m (vanilla=0.420m), arm_len={arm_len:.3f}m (vanilla=0.590m), "
+        f"ankle_span={leg_span:.3f}m (vanilla=0.382m), foot_z={canonical_world_col['l_foot'][2, 3]:.3f}m, "
+        f"ground_shift={z_ground:+.4f}m, custom_phys_nodes={len(extra_bones)}"
+    ]
+
+    return BaseModIasCustomRig(
+        canonical_world_col=canonical_world_col,
+        extra_bones=extra_bones,
+        jiggle_bone_names=[eb.name for eb in extra_bones],
+        z_ground_shift=z_ground,
+        posture_strength=s_post,
+        has_boots=has_boots,
+        diagnostics=diags,
+    )
+
+
+def _synchronize_girdle_and_strip_sockets(
+    pts_w: np.ndarray,
+    mapped_h: np.ndarray,
+    mapped_w: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """1. Redirect non-anatomical equipment holster sockets (`support_mg -> chest`,
+          `attach_intelpad / attach_samplepouch -> spine1`) so backpack/pouch animations
+          never yank armpit or waist skin.
+       2. Clamp inboard seesaw `l/r_shoulder` weights (`|X| < 0.168 m`, medial to the shoulder
+          fulcrum at `~0.178 m`) smoothly onto `chest` so lowering the arm never levers medial
+          collarbone/chest vertices `+3.8 cm` upward through garments (without adding synthetic
+          `clavicle` weight onto anterior breasts).
+    """
+    n_v, base_k = mapped_h.shape
+    chest_h = _murmur32_hd2("chest")
+    spine1_h = _murmur32_hd2("spine1")
+    l_sh_h = _murmur32_hd2("l_shoulder")
+    r_sh_h = _murmur32_hd2("r_shoulder")
+    sup_mg_h = _murmur32_hd2("support_mg")
+    intel_h = _murmur32_hd2("attach_intelpad")
+    pouch_h = _murmur32_hd2("attach_samplepouch")
+
+    h_clean = mapped_h.copy()
+    w_clean = mapped_w.copy()
+
+    # 1. Strip equipment holster sockets onto their anatomical parent bone
+    h_clean = np.where(h_clean == sup_mg_h, chest_h, h_clean)
+    h_clean = np.where((h_clean == intel_h) | (h_clean == pouch_h), spine1_h, h_clean)
+
+    # 2. Clamp medial seesaw `l/r_shoulder` weight inboard of narrowed shoulder pivot (`|X| < 0.212 m`)
+    #    smoothly onto `chest`, reaching 0 clamp before `|X| = 0.220 m` so `Torso <-> Arm` seam stays locked!
+    ax = np.abs(pts_w[:, 0])
+    z = pts_w[:, 2]
+    seesaw_to_chest = (1.0 - _smoothstep(0.158, 0.212, ax)) * _smoothstep(1.18, 1.26, z)
+
+    is_sh = (h_clean == l_sh_h) | (h_clean == r_sh_h)
+    sh_sum = np.sum(np.where(is_sh, w_clean, 0.0), axis=1)
+    active = (seesaw_to_chest > 0.01) & (sh_sum > 0.005)
+    if not np.any(active):
+        return h_clean, w_clean
+
+    out_h = np.hstack([h_clean, np.full((n_v, 1), -1, dtype=np.int64)])
+    out_w = np.hstack([w_clean, np.zeros((n_v, 1), dtype=np.float64)])
+
+    act_idx = np.flatnonzero(active)
+    f_to_ch = seesaw_to_chest[act_idx]
+    transferred = sh_sum[act_idx] * f_to_ch
+    keep_sh = 1.0 - f_to_ch
+    for c in range(base_k):
+        mc = is_sh[act_idx, c]
+        vals = out_w[act_idx, c]
+        out_w[act_idx, c] = np.where(mc, vals * keep_sh, vals)
+
+    out_h[act_idx, base_k] = chest_h
+    out_w[act_idx, base_k] = transferred
+    return out_h, out_w
+
+
+def _lock_garment_armpit_weights_to_skin(
+    pts_w: np.ndarray,
+    nrms_w: np.ndarray | None,
+    mapped_h: np.ndarray,
+    mapped_w: np.ndarray,
+    skin_tree: cKDTree,
+    skin_h: np.ndarray,
+    skin_w: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lock upper-torso / shoulder / armpit garment bone weights (`Z in [1.18..1.60 m], |X| < 0.36 m`)
+    onto the Gaussian-smoothed weights of the underlying base skin surface (queried 1.2 cm inward
+    along the garment normal so puffy shoulder pads match the skin directly beneath them).
+    """
+    n_v, base_k = mapped_h.shape
+    ax = np.abs(pts_w[:, 0])
+    z = pts_w[:, 2]
+    spatial_gate = (
+        _smoothstep(1.18, 1.25, z)
+        * (1.0 - _smoothstep(1.54, 1.60, z))
+        * (1.0 - _smoothstep(0.30, 0.36, ax))
+    )
+    cand_mask = spatial_gate > 0.01
+    if not np.any(cand_mask):
+        return mapped_h, mapped_w
+
+    cand_idx = np.flatnonzero(cand_mask)
+    query_pts = (pts_w[cand_idx] - 0.012 * nrms_w[cand_idx]) if nrms_w is not None else pts_w[cand_idx]
+    k_nn = min(8, len(skin_h))
+    dists, nn = skin_tree.query(query_pts, k=k_nn, workers=-1)
+    if k_nn == 1:
+        dists = dists[:, None]
+        nn = nn[:, None]
+
+    d_min = dists[:, 0]
+    prox_gate = 1.0 - _smoothstep(0.048, 0.072, d_min)
+    alpha = spatial_gate[cand_idx] * prox_gate
+    use_m = alpha > 0.01
+    if not np.any(use_m):
+        return mapped_h, mapped_w
+
+    use_rows = cand_idx[use_m]
+    d_sub = dists[use_m]
+    nn_sub = nn[use_m]
+    a_sub = alpha[use_m]
+
+    sigma = np.maximum(0.015, d_sub[:, 0:1] * 0.65)
+    gw = np.exp(-0.5 * ((d_sub / sigma) ** 2))
+    gw /= np.maximum(gw.sum(axis=1, keepdims=True), 1e-12)
+
+    # Expand columns by 6 to hold top-6 interpolated skin bone weights before downstream top-4 reduction
+    out_h = np.hstack([mapped_h.copy(), np.full((n_v, 6), -1, dtype=np.int64)])
+    out_w = np.hstack([mapped_w.copy(), np.zeros((n_v, 6), dtype=np.float64)])
+
+    out_w[use_rows, :base_k] *= (1.0 - a_sub[:, None])
+
+    for idx_local, row_v in enumerate(use_rows):
+        acc_by_h: dict[int, float] = {}
+        for ki in range(k_nn):
+            s_vi = int(nn_sub[idx_local, ki])
+            w_k = float(gw[idx_local, ki])
+            for c in range(skin_h.shape[1]):
+                bh = int(skin_h[s_vi, c])
+                bw = float(skin_w[s_vi, c])
+                if bh >= 0 and bw > 1e-6:
+                    acc_by_h[bh] = acc_by_h.get(bh, 0.0) + w_k * bw
+        top_items = sorted(acc_by_h.items(), key=lambda x: -x[1])[:6]
+        tot_s = sum(v for _, v in top_items)
+        if tot_s > 1e-9:
+            scale_a = float(a_sub[idx_local]) / tot_s
+            for sl_i, (bh, bw) in enumerate(top_items):
+                out_h[row_v, base_k + sl_i] = bh
+                out_w[row_v, base_k + sl_i] = bw * scale_a
+
+    return out_h, out_w
+
+
+def _apply_spatial_physics_weights(
+    pts_w: np.ndarray,
+    mapped_h: np.ndarray,   # (N, K) int64
+    mapped_w: np.ndarray,   # (N, K) float64
+    is_helmet: bool,
+    rig: BaseModIasCustomRig,
+    skin_ref: tuple[cKDTree, np.ndarray, np.ndarray] | None = None,
+    nrms_w: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Blend smooth 3D spatial spring-bone weights onto breast/butt/hair/skirt regions identically
+    across body skin and Skyrim outfit layers, then snap top-4 influences to `k / 2048`!
+    """
+    if not is_helmet and len(pts_w) > 0:
+        mapped_h, mapped_w = _synchronize_girdle_and_strip_sockets(pts_w, mapped_h, mapped_w)
+        if skin_ref is not None:
+            mapped_h, mapped_w = _lock_garment_armpit_weights_to_skin(
+                pts_w, nrms_w, mapped_h, mapped_w, skin_ref[0], skin_ref[1], skin_ref[2],
+            )
+
+    n_v = len(pts_w)
+    extra_by_name = {eb.name: eb for eb in rig.extra_bones}
+
+    # Expand influence buffer to K+6 columns before top-4 reduction (breast L/R, butt L/R, skirt L/R or hair)
+    ext_h = np.hstack([mapped_h, np.full((n_v, 6), -1, dtype=np.int64)])
+    ext_w = np.hstack([mapped_w, np.zeros((n_v, 6), dtype=np.float64)])
+    base_k = mapped_h.shape[1]
+
+    chest_h = _murmur32_hd2("chest")
+    spine2_h = _murmur32_hd2("spine2")
+    hips_h = _murmur32_hd2("hips")
+    l_thigh_h = _murmur32_hd2("l_thigh")
+    r_thigh_h = _murmur32_hd2("r_thigh")
+    head_h = _murmur32_hd2("head")
+
+    def _steal_weight(donor_hashes: set[int], target_hash: int, frac: np.ndarray, out_col: int) -> None:
+        active = frac > 0.015
+        if not np.any(active):
+            return
+        donor_mask = np.isin(ext_h[:, :base_k], list(donor_hashes))
+        donor_sum = np.sum(np.where(donor_mask, ext_w[:, :base_k], 0.0), axis=1)
+        valid = active & (donor_sum > 0.05)
+        if not np.any(valid):
+            return
+        f_v = np.clip(frac[valid], 0.0, 0.72)
+        taken = donor_sum[valid] * f_v
+        scale_remain = 1.0 - f_v
+        for c in range(base_k):
+            m_c = donor_mask[valid, c]
+            vals = ext_w[valid, c]
+            ext_w[valid, c] = np.where(m_c, vals * scale_remain, vals)
+        ext_h[valid, out_col] = target_hash
+        ext_w[valid, out_col] = taken
+
+    if is_helmet:
+        # Hair physics on Helmet Unit: keep face/eyes/crown locked, animate hanging back ponytail & side locks
+        if "phys_hair_back_1" in extra_by_name and "phys_hair_back_2" in extra_by_name:
+            p1 = extra_by_name["phys_hair_back_1"].world_pos
+            back_mask = (pts_w[:, 1] < -0.025) & (pts_w[:, 2] < p1[2] + 0.06)
+            ramp_dn = _smoothstep(0.0, 0.18, p1[2] - pts_w[:, 2])
+            w_b2 = np.where(back_mask, 0.70 * ramp_dn, 0.0)
+            w_b1 = np.where(back_mask, np.maximum(0.0, 0.65 - 0.60 * ramp_dn), 0.0)
+            _steal_weight({head_h}, extra_by_name["phys_hair_back_2"].name_hash, w_b2, base_k + 0)
+            _steal_weight({head_h}, extra_by_name["phys_hair_back_1"].name_hash, w_b1, base_k + 1)
+
+        for col_i, s_nm in ((2, "phys_hair_side_l"), (3, "phys_hair_side_r")):
+            if s_nm in extra_by_name:
+                sp = extra_by_name[s_nm].world_pos
+                d2 = ((pts_w[:, 0] - sp[0]) / 0.075) ** 2 + ((pts_w[:, 1] - sp[1]) / 0.085) ** 2
+                down_t = np.clip((sp[2] + 0.04 - pts_w[:, 2]) / 0.14, 0.0, 1.0)
+                down_w = down_t * down_t * (3.0 - 2.0 * down_t)
+                w_side = 0.60 * np.exp(-d2) * down_w
+                _steal_weight({head_h}, extra_by_name[s_nm].name_hash, w_side, base_k + col_i)
+    else:
+        # Body & Outfit shared spatial physics weights!
+        for col_i, b_nm in ((0, "phys_breast_l"), (1, "phys_breast_r")):
+            if b_nm in extra_by_name:
+                bp = extra_by_name[b_nm].world_pos
+                # Ellipsoidal cup around each breast (anterior Y > bp[1] - 0.06)
+                d2 = (
+                    ((pts_w[:, 0] - bp[0]) / 0.082) ** 2
+                    + ((pts_w[:, 1] - (bp[1] + 0.025)) / 0.088) ** 2
+                    + ((pts_w[:, 2] - bp[2]) / 0.085) ** 2
+                )
+                front_gate = _smoothstep(bp[1] - 0.065, bp[1] + 0.010, pts_w[:, 1])
+                w_br = 0.66 * np.exp(-d2) * front_gate
+                _steal_weight({chest_h, spine2_h}, extra_by_name[b_nm].name_hash, w_br, base_k + col_i)
+
+        for col_i, g_nm in ((2, "phys_butt_l"), (3, "phys_butt_r")):
+            if g_nm in extra_by_name:
+                gp = extra_by_name[g_nm].world_pos
+                d2 = (
+                    ((pts_w[:, 0] - gp[0]) / 0.085) ** 2
+                    + ((pts_w[:, 1] - (gp[1] - 0.020)) / 0.085) ** 2
+                    + ((pts_w[:, 2] - gp[2]) / 0.090) ** 2
+                )
+                rear_gate = 1.0 - _smoothstep(gp[1] - 0.010, gp[1] + 0.050, pts_w[:, 1])
+                w_bt = 0.52 * np.exp(-d2) * rear_gate
+                _steal_weight({hips_h}, extra_by_name[g_nm].name_hash, w_bt, base_k + col_i)
+
+        # Flared skirt / side-holster hem spring chains (strictly lateral outward so inner thighs stay locked!)
+        for col_i, sk_nm, sgn, donors in (
+            (4, "phys_skirt_l", -1.0, {hips_h, l_thigh_h}),
+            (5, "phys_skirt_r", +1.0, {hips_h, r_thigh_h}),
+        ):
+            if sk_nm in extra_by_name:
+                sp = extra_by_name[sk_nm].world_pos
+                side_x = sgn * pts_w[:, 0]
+                out_gate = _smoothstep(0.115, 0.165, side_x)
+                down_gate = 1.0 - _smoothstep(sp[2] + 0.03, sp[2] + 0.11, pts_w[:, 2])
+                bot_gate = _smoothstep(sp[2] - 0.24, sp[2] - 0.12, pts_w[:, 2])
+                d2 = (
+                    ((pts_w[:, 0] - sp[0]) / 0.115) ** 2
+                    + ((pts_w[:, 1] - sp[1]) / 0.155) ** 2
+                    + ((pts_w[:, 2] - sp[2]) / 0.145) ** 2
+                )
+                w_sk = 0.45 * np.exp(-d2) * out_gate * down_gate * bot_gate
+                _steal_weight(donors, extra_by_name[sk_nm].name_hash, w_sk, base_k + col_i)
+
+    # Merge duplicate hashes across columns
+    n_cols = ext_h.shape[1]
+    for c1 in range(n_cols):
+        for c2 in range(c1 + 1, n_cols):
+            dup = (ext_h[:, c1] >= 0) & (ext_h[:, c1] == ext_h[:, c2])
+            if np.any(dup):
+                ext_w[dup, c1] += ext_w[dup, c2]
+                ext_w[dup, c2] = 0.0
+                ext_h[dup, c2] = -1
+
+    # Select top-4 influences & snap to k / 2048 summing strictly to 1.0!
+    order = np.argsort(-ext_w, axis=1)[:, :4]
+    rows = np.arange(n_v)[:, None]
+    top_h = ext_h[rows, order]
+    top_w = ext_w[rows, order]
+    wsum = top_w.sum(axis=1, keepdims=True)
+    unw = wsum[:, 0] < 1e-6
+    if np.any(unw):
+        fb = head_h if is_helmet else hips_h
+        top_h[unw, 0] = fb
+        top_w[unw, 0] = 1.0
+        top_h[unw, 1:] = -1
+        top_w[unw, 1:] = 0.0
+        wsum = top_w.sum(axis=1, keepdims=True)
+
+    norm_w = top_w / np.maximum(wsum, 1e-9)
+    scaled = np.rint(norm_w * 2048.0).astype(np.int32)
+    scaled = np.where(top_h >= 0, scaled, 0)
+    drift = 2048 - scaled.sum(axis=1)
+    scaled[:, 0] += drift
+    scaled = np.clip(scaled, 0, 2048)
+
+    out_h = np.where(scaled > 0, np.maximum(top_h, 0), 0).astype(np.uint32)
+    out_w = (scaled.astype(np.float32)) / 2048.0
+    return out_h, out_w
+
+
+def _read_old_bone_infos(toc: bytes, bone_info_off: int, end_off: int) -> list[tuple[list[int], list[list[int]]]]:
+    """Parse `(real_indices, remaps)` for every LOD record in `BoneInfo`."""
+    if bone_info_off == 0 or bone_info_off + 4 > len(toc):
+        return []
+    cnt = struct.unpack_from("<I", toc, bone_info_off)[0]
+    rels = list(struct.unpack_from(f"<{cnt}I", toc, bone_info_off + 4))
+    out: list[tuple[list[int], list[list[int]]]] = []
+    for i in range(cnt):
+        at = bone_info_off + rels[i]
+        nb, _mo, rio, rmo = struct.unpack_from("<4I", toc, at)
+        r_indices = list(struct.unpack_from(f"<{nb}I", toc, at + rio))
+        rm_start = at + rmo
+        rm_cnt = struct.unpack_from("<I", toc, rm_start)[0]
+        remaps: list[list[int]] = []
+        for r_i in range(rm_cnt):
+            vo, vc = struct.unpack_from("<II", toc, rm_start + 4 + r_i * 8)
+            remaps.append(list(struct.unpack_from(f"<{vc}I", toc, rm_start + vo)))
+        out.append((r_indices, remaps))
+    return out
+
+
+def upgrade_merged_units_to_ias_custom_rig(
+    unit_entries_by_hex: dict[str, PatchEntryPayload],
+    helmet_hexes: set[str],
+    rig: BaseModIasCustomRig,
+    source_names_63: list[str],
+    base_skin_hexes: set[str] | None = None,
+) -> tuple[dict[str, PatchEntryPayload], list[str]]:
+    """Upgrade all visual Units in `unit_entries_by_hex` in-memory to `rig` (custom feminine 63-bone
+    proportions, shared C^inf posture diffeomorphism, synchronized shoulder/armpit skin-to-garment
+    weights, and synchronized Breast/Butt/Hair/Skirt physics chains).
+    """
+    logs: list[str] = list(rig.diagnostics)
+    canon_hash_to_name = {_murmur32_hd2(nm): nm for nm in source_names_63}
+    extra_by_hash = {eb.name_hash: eb for eb in rig.extra_bones}
+    extra_by_name = {eb.name: eb for eb in rig.extra_bones}
+    fmt_sizes = {0: 4, 1: 8, 2: 12, 3: 16, 4: 4, 24: 16, 28: 4, 29: 4, 30: 4, 33: 4, 35: 8}
+
+    skin_hex_low = {h.lower().removeprefix("0x") for h in (base_skin_hexes or set())}
+    # Process base skin Units FIRST so their synchronized canonical weights can anchor puffy garments!
+    ordered_items = sorted(
+        unit_entries_by_hex.items(),
+        key=lambda kv: (0 if kv[0].lower().removeprefix("0x") in skin_hex_low else 1, kv[0]),
+    )
+    skin_pts_chunks: list[np.ndarray] = []
+    skin_h_chunks: list[np.ndarray] = []
+    skin_w_chunks: list[np.ndarray] = []
+    skin_ref: tuple[cKDTree, np.ndarray, np.ndarray] | None = None
+
+    upgraded: dict[str, PatchEntryPayload] = {}
+
+    for uhex, orig_ent in ordered_items:
+        is_base_skin = uhex.lower().removeprefix("0x") in skin_hex_low
+        if (not is_base_skin) and skin_ref is None and skin_pts_chunks:
+            sp_all = np.vstack(skin_pts_chunks)
+            sh_all = np.vstack(skin_h_chunks)
+            sw_all = np.vstack(skin_w_chunks)
+            skin_ref = (cKDTree(sp_all), sh_all, sw_all)
+        if orig_ent.type_id != TYPE_UNIT or len(orig_ent.gpu_data) <= 2000:
+            upgraded[uhex] = orig_ent
+            continue
+
+        toc = bytearray(orig_ent.toc_data)
+        gpu = bytearray(orig_ent.gpu_data)
+        is_helmet = uhex.lower() in helmet_hexes
+
+        ver = struct.unpack_from("<I", toc, 0x2C)[0]
+        t_off = struct.unpack_from("<I", toc, 0x34)[0]
+        bone_info_off = struct.unpack_from("<I", toc, 0x58)[0]
+        stream_info_off = struct.unpack_from("<I", toc, 0x5C)[0]
+        mesh_info_off = struct.unpack_from("<I", toc, 0x64)[0]
+        if t_off == 0 or bone_info_off == 0 or stream_info_off == 0 or mesh_info_off == 0:
+            upgraded[uhex] = orig_ent
+            continue
+
+        # ── A. Parse old TransformInfo, BoneInfo & Stream#0 layout ───────────
+        old_t_cnt, t_res0, t_res1, t_res2 = struct.unpack_from("<4I", toc, t_off)
+        old_loc_off = t_off + 16
+        old_mat_off = old_loc_off + old_t_cnt * 64
+        old_ent_off = old_mat_off + old_t_cnt * 64
+        old_hsh_off = old_ent_off + old_t_cnt * 4
+        old_hashes = list(struct.unpack_from(f"<{old_t_cnt}I", toc, old_hsh_off))
+        old_links = [struct.unpack_from("<HH", toc, old_ent_off + i * 4) for i in range(old_t_cnt)]
+        old_worlds = [
+            np.array(struct.unpack_from("<16f", toc, old_mat_off + i * 64), dtype=np.float64).reshape(4, 4)
+            for i in range(old_t_cnt)
+        ]
+        old_bone_infos = _read_old_bone_infos(bytes(toc), bone_info_off, stream_info_off)
+
+        st0_rel = struct.unpack_from("<I", toc, stream_info_off + 4)[0]
+        st0_at = stream_info_off + st0_rel
+        n_comp = struct.unpack_from("<Q", toc, st0_at + 328)[0]
+        st0_verts, st0_stride = struct.unpack_from("<II", toc, st0_at + 352)
+        st0_idx_cnt, st0_idx_t = struct.unpack_from("<II", toc, st0_at + 392)
+        st0_vo, _st0_vs, st0_io, _st0_is = struct.unpack_from("<IIII", toc, st0_at + 416)
+        if st0_verts == 0:
+            upgraded[uhex] = orig_ent
+            continue
+
+        pos_off = nrm_off = bw_off = -1
+        bi_comps: list[tuple[int, int]] = []  # (eff_fmt, byte_offset)
+        cur_b = 0
+        for ci in range(n_comp):
+            kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, st0_at + 8 + 20 * ci)
+            eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
+            bsz = fmt_sizes[eff_fmt]
+            if kind == 0 and cidx == 0:
+                pos_off = cur_b
+            elif kind == 1 and cidx == 0:
+                nrm_off = cur_b
+            elif kind == 7 and cidx == 0:
+                bw_off = cur_b
+            elif kind == 6:
+                bi_comps.append((eff_fmt, cur_b))
+            cur_b += bsz
+
+        if pos_off < 0 or nrm_off < 0 or bw_off < 0 or not bi_comps:
+            upgraded[uhex] = orig_ent
+            continue
+
+        vbuf_all = np.frombuffer(gpu, dtype=np.uint8, count=st0_verts * st0_stride, offset=st0_vo).reshape(st0_verts, st0_stride).copy()
+        idx_dt = np.uint32 if st0_idx_t == 1 else np.uint16
+        ibuf_all = np.frombuffer(gpu, dtype=idx_dt, count=st0_idx_cnt, offset=st0_io).astype(np.int32)
+
+        # ── B. Decode every visual LOD mesh slice in Stream#0 -> warped world pos/nrm/weights ──
+        m_cnt = struct.unpack_from("<I", toc, mesh_info_off)[0]
+        mesh_xf_indices: set[int] = {0}
+        # Precompute node -> nearest canonical 63 ancestor hash once per Unit (vectorized remap!)
+        fb_canon_h = _murmur32_hd2("head" if is_helmet else "hips")
+        node_to_canon_h = np.full(old_t_cnt, fb_canon_h, dtype=np.int64)
+        for tn in range(old_t_cnt):
+            cur_n = tn
+            nh_c = old_hashes[cur_n]
+            seen_a: set[int] = set()
+            while nh_c not in canon_hash_to_name and cur_n not in seen_a and 0 <= cur_n < len(old_links):
+                seen_a.add(cur_n)
+                par_n = old_links[cur_n][1]
+                if par_n == cur_n or par_n >= len(old_hashes):
+                    break
+                cur_n = par_n
+                nh_c = old_hashes[cur_n]
+            if nh_c in canon_hash_to_name:
+                node_to_canon_h[tn] = nh_c
+
+        # Track per-vertex decoded results across all st0_verts (defaulting untouched vertices to original pos)
+        all_new_pos = vbuf_all[:, pos_off : pos_off + 12].copy().view(np.float32).reshape(st0_verts, 3).astype(np.float64)
+        all_new_nrm = np.tile(np.array([[0.0, 1.0, 0.0]]), (st0_verts, 1))
+        all_new_h = np.zeros((st0_verts, 4), dtype=np.uint32)
+        all_new_w = np.zeros((st0_verts, 4), dtype=np.float32)
+        covered_mask = np.zeros(st0_verts, dtype=bool)
+        slice_done: set[tuple[int, int]] = set()
+        vis_mesh_indices: list[int] = []
+
+        for mi in range(m_cnt):
+            m_rel = struct.unpack_from("<I", toc, mesh_info_off + 4 + mi * 4)[0]
+            m_at = mesh_info_off + m_rel
+            xf_i = struct.unpack_from("<I", toc, m_at + 48)[0]
+            lod_i = struct.unpack_from("<i", toc, m_at + 56)[0]
+            st_i = struct.unpack_from("<I", toc, m_at + 60)[0]
+            nsec, sec_o = struct.unpack_from("<II", toc, m_at + 120)
+            if xf_i < old_t_cnt:
+                mesh_xf_indices.add(int(xf_i))
+            if lod_i < 0 or st_i != 0 or nsec == 0:
+                continue
+            vis_mesh_indices.append(mi)
+
+            # Determine full vertex span `[v_min, v_end)` of this LOD mesh across its sections
+            secs = [struct.unpack_from("<6I", toc, m_at + sec_o + 24 * si) for si in range(nsec)]
+            v_start = min(s[1] for s in secs)
+            v_end = max(s[1] + s[2] for s in secs)
+            if v_end <= v_start or (v_start, v_end) in slice_done:
+                continue
+            slice_done.add((v_start, v_end))
+            vc = v_end - v_start
+
+            W_mesh = old_worlds[xf_i] if xf_i < len(old_worlds) else np.eye(4)
+            vslice = vbuf_all[v_start:v_end]
+
+            loc_pos = vslice[:, pos_off : pos_off + 12].copy().view(np.float32).reshape(vc, 3).astype(np.float64)
+            loc_oct = vslice[:, nrm_off : nrm_off + 4].copy().view(np.uint32).reshape(vc)
+            loc_nrm = _decode_oct_normals_vec(loc_oct)
+            raw_bw = vslice[:, bw_off : bw_off + 8].copy().view(np.float16).reshape(vc, 4).astype(np.float64)
+            bi0_fmt, bi0_off = bi_comps[0]
+            if bi0_fmt == 28:
+                raw_bi = vslice[:, bi0_off : bi0_off + 4].copy().astype(np.int32)
+            else:
+                raw_bi = vslice[:, bi0_off : bi0_off + 16].copy().view(np.uint32).reshape(vc, 4).astype(np.int32)
+
+            # Convert from old mesh node frame -> native world space
+            pts_w_old = loc_pos @ W_mesh[:3, :3] + W_mesh[3, :3]
+            nrm_w_old = loc_nrm @ W_mesh[:3, :3]
+            n_ln = np.linalg.norm(nrm_w_old, axis=1, keepdims=True)
+            nrm_w_old = np.where(n_ln > 1e-9, nrm_w_old / np.maximum(n_ln, 1e-9), np.array([[0.0, 1.0, 0.0]]))
+
+            # Resolve per-vertex group_index from section triangles to decode BoneInfo remaps accurately
+            vert_grp = np.zeros(vc, dtype=np.int32)
+            for _m_idx_s, sv_off, _sv_cnt, si_off, si_cnt, s_grp in secs:
+                if si_cnt >= 3:
+                    s_tris = ibuf_all[si_off : si_off + si_cnt] + int(sv_off - v_start)
+                    valid_v = s_tris[(s_tris >= 0) & (s_tris < vc)]
+                    vert_grp[valid_v] = int(s_grp)
+
+            bi_rec_idx = min(max(lod_i, 0), len(old_bone_infos) - 1)
+            r_indices, remaps = old_bone_infos[bi_rec_idx]
+
+            pal_to_canon_h = np.full(len(r_indices), -1, dtype=np.int64)
+            if r_indices:
+                r_arr = np.array(r_indices, dtype=np.int32)
+                ok_r = (r_arr >= 0) & (r_arr < old_t_cnt)
+                pal_to_canon_h[ok_r] = node_to_canon_h[r_arr[ok_r]]
+
+            mapped_h = np.full((vc, 4), -1, dtype=np.int64)
+            mapped_w = np.where(raw_bw > 1e-5, raw_bw, 0.0)
+            for grp_i in np.unique(vert_grp):
+                gmask = vert_grp == grp_i
+                rm_tbl = remaps[int(grp_i)] if (remaps and 0 <= int(grp_i) < len(remaps)) else None
+                b_sub = raw_bi[gmask]
+                w_sub = mapped_w[gmask]
+                if rm_tbl is not None and len(rm_tbl) > 0:
+                    rm_arr = np.array(rm_tbl, dtype=np.int32)
+                    ok_b = (w_sub > 0.0) & (b_sub >= 0) & (b_sub < len(rm_arr))
+                    pal_sub = np.where(ok_b, rm_arr[np.clip(b_sub, 0, len(rm_arr) - 1)], -1)
+                else:
+                    pal_sub = np.where(w_sub > 0.0, b_sub, -1)
+                if len(pal_to_canon_h) > 0:
+                    ok_p = (pal_sub >= 0) & (pal_sub < len(pal_to_canon_h))
+                    mapped_h[gmask] = np.where(ok_p, pal_to_canon_h[np.clip(pal_sub, 0, len(pal_to_canon_h) - 1)], -1)
+
+            # Evaluate shared C^inf feminine IAS posture/proportion diffeomorphism!
+            pts_w_new = eval_feminine_ias_diffeomorphism(pts_w_old, rig.z_ground_shift, rig.posture_strength)
+            nrm_w_new = eval_feminine_ias_normals(pts_w_old, nrm_w_old, rig.z_ground_shift, rig.posture_strength)
+
+            if is_base_skin and (not is_helmet) and lod_i == 0:
+                sh_sync, sw_sync = _synchronize_girdle_and_strip_sockets(pts_w_new, mapped_h, mapped_w)
+                # Exclude Torso's inner shoulder-socket stump (`|X| > 0.222 m` when piece spans midline)
+                # so `skin_ref` only indexes the true outer skin envelope!
+                spans_midline = (float(pts_w_new[:, 0].min()) < -0.05) and (float(pts_w_new[:, 0].max()) > 0.05)
+                keep_outer = (np.abs(pts_w_new[:, 0]) <= 0.222) if spans_midline else np.ones(len(pts_w_new), dtype=bool)
+                c_w = sh_sync.shape[1]
+                if c_w < 5:
+                    sh_pad = np.hstack([sh_sync, np.full((len(pts_w_new), 5 - c_w), -1, dtype=np.int64)])
+                    sw_pad = np.hstack([sw_sync, np.zeros((len(pts_w_new), 5 - c_w), dtype=np.float64)])
+                else:
+                    sh_pad = sh_sync[:, :5]
+                    sw_pad = sw_sync[:, :5]
+                skin_pts_chunks.append(pts_w_new[keep_outer])
+                skin_h_chunks.append(sh_pad[keep_outer])
+                skin_w_chunks.append(sw_pad[keep_outer])
+
+            out_h, out_w = _apply_spatial_physics_weights(
+                pts_w_new,
+                mapped_h,
+                mapped_w,
+                is_helmet,
+                rig,
+                skin_ref=(None if is_base_skin else skin_ref),
+                nrms_w=nrm_w_new,
+            )
+
+            all_new_pos[v_start:v_end] = pts_w_new
+            all_new_nrm[v_start:v_end] = nrm_w_new
+            all_new_h[v_start:v_end] = out_h
+            all_new_w[v_start:v_end] = out_w
+            covered_mask[v_start:v_end] = True
+
+        # ── C. Rebuild TransformInfo (all 63 custom canonical bones + Unit's active physics chains) ──
+        keep_old_set: set[int] = set(mesh_xf_indices)
+        for i, h in enumerate(old_hashes):
+            if h in canon_hash_to_name:
+                keep_old_set.add(i)
+        for seed_i in list(keep_old_set):
+            cur_i = seed_i
+            seen_anc: set[int] = set()
+            while cur_i not in seen_anc and 0 <= cur_i < old_t_cnt:
+                seen_anc.add(cur_i)
+                keep_old_set.add(cur_i)
+                par_i = old_links[cur_i][1]
+                if par_i == cur_i or par_i >= old_t_cnt:
+                    break
+                cur_i = par_i
+
+        # Ensure all 63 canonical bones exist in TransformInfo even if a Helmet/Limb donor omitted some
+        old_to_new_idx: dict[int, int] = {}
+        new_locals: list[tuple[tuple[float, ...], tuple[float, float, float], tuple[float, float, float], float]] = []
+        new_worlds_col: list[np.ndarray] = []
+        new_worlds_row: list[tuple[float, ...]] = []
+        new_entries: list[tuple[int, int]] = []
+        new_hashes: list[int] = []
+        hash_to_node_idx: dict[int, int] = {}
+
+        for i in sorted(keep_old_set):
+            inc, old_par = old_links[i]
+            nh = old_hashes[i]
+            if nh in canon_hash_to_name and nh in hash_to_node_idx:
+                old_to_new_idx[i] = hash_to_node_idx[nh]
+                continue
+            new_i = len(new_hashes)
+            old_to_new_idx[i] = new_i
+            if new_i == 0:
+                inc, par = 0, 0
+            elif i in mesh_xf_indices and nh not in canon_hash_to_name:
+                # Reset mesh transform nodes to root-parented Identity so Stream#0 world coords render 1:1!
+                inc, par = 1, 0
+            elif old_par == i or old_par not in old_to_new_idx:
+                inc, par = 1, 0
+            else:
+                inc, par = 1, old_to_new_idx[old_par]
+
+            if nh in canon_hash_to_name:
+                W_col = rig.canonical_world_col[canon_hash_to_name[nh]].copy()
+            else:
+                W_col = np.eye(4, dtype=np.float64)
+
+            W_par = new_worlds_col[par] if (new_i > 0 and par < len(new_worlds_col) and par != new_i) else None
+            rot9, pos3 = _local_from_world_col(W_col, W_par)
+            new_locals.append((rot9, pos3, (1.0, 1.0, 1.0), 0.0))
+            new_worlds_col.append(W_col)
+            new_worlds_row.append(_col_to_row16(W_col))
+            new_entries.append((inc, par))
+            new_hashes.append(nh)
+            hash_to_node_idx[nh] = new_i
+
+        # Ensure any canonical ancestor needed by synchronized girdle weights or extra physics bones is present
+        canon_parent_map = {
+            "boss": "root",
+            "hips": "boss",
+            "spine1": "boss",
+            "spine2": "spine1",
+            "chest": "spine2",
+            "l_clavicle": "chest",
+            "r_clavicle": "chest",
+            "l_shoulder": "l_clavicle",
+            "r_shoulder": "r_clavicle",
+            "neck": "chest",
+            "head": "neck",
+            "l_thigh": "hips",
+            "r_thigh": "hips",
+        }
+        for req_c in (
+            "root", "boss", "hips", "spine1", "spine2", "chest",
+            "l_clavicle", "r_clavicle", "l_shoulder", "r_shoulder",
+            "neck", "head", "l_thigh", "r_thigh",
+        ):
+            rh = _murmur32_hd2(req_c)
+            if rh not in hash_to_node_idx and req_c in rig.canonical_world_col:
+                p_nm = canon_parent_map.get(req_c)
+                p_idx = hash_to_node_idx.get(_murmur32_hd2(p_nm), 0) if p_nm else 0
+                W_col = rig.canonical_world_col[req_c].copy()
+                W_par = new_worlds_col[p_idx] if len(new_worlds_col) > 0 else None
+                rot9, pos3 = _local_from_world_col(W_col, W_par)
+                ni = len(new_hashes)
+                new_locals.append((rot9, pos3, (1.0, 1.0, 1.0), 0.0))
+                new_worlds_col.append(W_col)
+                new_worlds_row.append(_col_to_row16(W_col))
+                new_entries.append((1 if ni > 0 else 0, p_idx))
+                new_hashes.append(rh)
+                hash_to_node_idx[rh] = ni
+
+        # Append active custom physics chains (`*_rt` + simulated + `*_tp`) referenced by this Unit
+        referenced_hashes = set(int(x) for x in np.unique(all_new_h[all_new_w > 0.0]))
+        needed_extra_names: set[str] = set()
+        for hv in referenced_hashes:
+            if hv in extra_by_hash:
+                cur_eb: IasExtraBone | None = extra_by_hash[hv]
+                while cur_eb is not None and cur_eb.name not in needed_extra_names:
+                    needed_extra_names.add(cur_eb.name)
+                    cur_eb = extra_by_name.get(cur_eb.parent_name)
+
+        changed_ex = True
+        while changed_ex:
+            changed_ex = False
+            for eb in rig.extra_bones:
+                if eb.parent_name in needed_extra_names and eb.name not in needed_extra_names:
+                    if len(new_hashes) + len(needed_extra_names) < 245:
+                        needed_extra_names.add(eb.name)
+                        changed_ex = True
+
+        needed_first_child: dict[str, IasExtraBone] = {}
+        for eb in rig.extra_bones:
+            if eb.name in needed_extra_names and eb.parent_name in needed_extra_names:
+                needed_first_child.setdefault(eb.parent_name, eb)
+
+        for eb in rig.extra_bones:
+            if eb.name not in needed_extra_names:
+                continue
+            par_h = _murmur32_hd2(eb.parent_name)
+            par_idx = hash_to_node_idx[par_h]
+            W_par = new_worlds_col[par_idx]
+
+            ch_eb = needed_first_child.get(eb.name)
+            d_seg = (ch_eb.world_pos - eb.world_pos) if ch_eb is not None else (eb.world_pos - W_par[:3, 3])
+            seg_len = float(np.linalg.norm(d_seg))
+            if seg_len > 1e-6:
+                y_ax = d_seg / seg_len
+                hint = np.array([0.0, 0.0, 1.0]) if abs(float(y_ax[2])) < 0.9 else np.array([1.0, 0.0, 0.0])
+                x_ax = np.cross(y_ax, hint)
+                x_ax /= max(float(np.linalg.norm(x_ax)), 1e-12)
+                z_ax = np.cross(x_ax, y_ax)
+                z_ax /= max(float(np.linalg.norm(z_ax)), 1e-12)
+                W_col = np.eye(4, dtype=np.float64)
+                W_col[:3, 0] = x_ax
+                W_col[:3, 1] = y_ax
+                W_col[:3, 2] = z_ax
+                W_col[:3, 3] = eb.world_pos
+            else:
+                W_col = W_par.copy()
+                W_col[:3, 3] = eb.world_pos
+
+            rot9, pos3 = _local_from_world_col(W_col, W_par)
+            ni = len(new_hashes)
+            new_locals.append((rot9, pos3, (1.0, 1.0, 1.0), 0.0))
+            new_worlds_col.append(W_col)
+            new_worlds_row.append(_col_to_row16(W_col))
+            new_entries.append((1, par_idx))
+            new_hashes.append(eb.name_hash)
+            hash_to_node_idx[eb.name_hash] = ni
+
+        # Serialize new TransformInfo (16-byte aligned) & shift subsequent TOC header offsets
+        new_t_cnt = len(new_hashes)
+        t_buf = bytearray(16 + new_t_cnt * 136)
+        struct.pack_into("<4I", t_buf, 0, new_t_cnt, t_res0, t_res1, t_res2)
+        m_start = 16 + new_t_cnt * 64
+        e_start = m_start + new_t_cnt * 64
+        h_start = e_start + new_t_cnt * 4
+        for i in range(new_t_cnt):
+            rot9, pos3, sc3, pad_f = new_locals[i]
+            struct.pack_into("<9f3f3ff", t_buf, 16 + i * 64, *rot9, *pos3, *sc3, pad_f)
+            struct.pack_into("<16f", t_buf, m_start + i * 64, *new_worlds_row[i])
+            struct.pack_into("<HH", t_buf, e_start + i * 4, new_entries[i][0], new_entries[i][1])
+            struct.pack_into("<I", t_buf, h_start + i * 4, new_hashes[i])
+        while len(t_buf) % 16 != 0:
+            t_buf.append(0)
+
+        old_t_end_aligned = ((t_off + 16 + old_t_cnt * 136) + 15) & ~15
+        t_delta = len(t_buf) - (old_t_end_aligned - t_off)
+        toc = bytearray(bytes(toc[:t_off]) + bytes(t_buf) + bytes(toc[old_t_end_aligned:]))
+        _shift_toc_header_offsets(toc, (0x4C, 0x50, 0x54, 0x58, 0x5C, 0x60, 0x64, 0x70), old_t_end_aligned, t_delta)
+
+        # ── D. Rebuild BoneInfo with unified skin palette & InverseBindMatrices ──
+        active_hashes = sorted(set(int(x) for x in np.unique(all_new_h[all_new_w > 0.0])) & set(hash_to_node_idx.keys()))
+        if not active_hashes:
+            active_hashes = [_murmur32_hd2("head" if is_helmet else "hips")]
+        real_indices = [hash_to_node_idx[h] for h in active_hashes]
+        hash_to_pal_slot = {h: slot_i for slot_i, h in enumerate(active_hashes)}
+        ibm_bytes_list = [_invert_rigid_row16_bytes(new_worlds_row[ri]) for ri in real_indices]
+
+        bone_info_off_new = struct.unpack_from("<I", toc, 0x58)[0]
+        stream_info_off_new = struct.unpack_from("<I", toc, 0x5C)[0]
+        bi_cnt = struct.unpack_from("<I", toc, bone_info_off_new)[0]
+        remap_counts = []
+        for bi_i in range(bi_cnt):
+            rel = struct.unpack_from("<I", toc, bone_info_off_new + 4 + bi_i * 4)[0]
+            at = bone_info_off_new + rel
+            rmo = struct.unpack_from("<I", toc, at + 12)[0]
+            rm_c = struct.unpack_from("<I", toc, at + rmo)[0]
+            remap_counts.append(max(1, rm_c))
+
+        nb_pal = len(real_indices)
+        pal_identity = list(range(nb_pal))
+        bi_payloads: list[bytes] = []
+        for rm_c in remap_counts:
+            mat_o = 16
+            ri_o = mat_o + nb_pal * 64
+            rm_o = ri_o + nb_pal * 4
+            rm_tbl_sz = 4 + rm_c * 8
+            pay = bytearray(rm_o + rm_tbl_sz + rm_c * nb_pal * 4)
+            struct.pack_into("<4I", pay, 0, nb_pal, mat_o, ri_o, rm_o)
+            for k in range(nb_pal):
+                pay[mat_o + k * 64 : mat_o + (k + 1) * 64] = ibm_bytes_list[k]
+                struct.pack_into("<I", pay, ri_o + k * 4, real_indices[k])
+            struct.pack_into("<I", pay, rm_o, rm_c)
+            val_cursor = rm_tbl_sz
+            for r_i in range(rm_c):
+                struct.pack_into("<II", pay, rm_o + 4 + r_i * 8, val_cursor, nb_pal)
+                struct.pack_into(f"<{nb_pal}I", pay, rm_o + val_cursor, *pal_identity)
+                val_cursor += nb_pal * 4
+            bi_payloads.append(bytes(pay))
+
+        bi_block = bytearray()
+        bi_block.extend(struct.pack("<I", len(bi_payloads)))
+        rel_cur = 4 + len(bi_payloads) * 4
+        for pay in bi_payloads:
+            bi_block.extend(struct.pack("<I", rel_cur))
+            rel_cur += len(pay)
+        for pay in bi_payloads:
+            bi_block.extend(pay)
+        while len(bi_block) % 16 != 0:
+            bi_block.append(0)
+
+        old_bi_len = stream_info_off_new - bone_info_off_new
+        bi_delta = len(bi_block) - old_bi_len
+        toc = bytearray(bytes(toc[:bone_info_off_new]) + bytes(bi_block) + bytes(toc[stream_info_off_new:]))
+        _shift_toc_header_offsets(toc, (0x5C, 0x60, 0x64, 0x70), stream_info_off_new, bi_delta)
+
+        # ── E. Encode Stream#0 vertex buffer & update MeshInfo TransformIndex + CullingBounds ──
+        pos_f32 = all_new_pos.astype(np.float32)
+        oct_u32 = _encode_oct_normals_vec(all_new_nrm)
+        bw_f16 = all_new_w.astype(np.float16)
+
+        pal_idx_arr = np.zeros((st0_verts, 4), dtype=np.uint32)
+        for slot_k in range(4):
+            col_h = all_new_h[:, slot_k]
+            col_w = all_new_w[:, slot_k]
+            for h_val, p_slot in hash_to_pal_slot.items():
+                m_h = (col_w > 0.0) & (col_h == h_val)
+                if np.any(m_h):
+                    pal_idx_arr[m_h, slot_k] = p_slot
+
+        vbuf_all[:, pos_off : pos_off + 12] = pos_f32.view(np.uint8).reshape(st0_verts, 12)
+        vbuf_all[:, nrm_off : nrm_off + 4] = oct_u32.view(np.uint8).reshape(st0_verts, 4)
+        vbuf_all[:, bw_off : bw_off + 8] = bw_f16.view(np.uint8).reshape(st0_verts, 8)
+        for bic_fmt, bic_off in bi_comps:
+            if bic_fmt == 28:
+                vbuf_all[:, bic_off : bic_off + 4] = pal_idx_arr.astype(np.uint8)
+            elif bic_fmt == 24:
+                vbuf_all[:, bic_off : bic_off + 16] = pal_idx_arr.astype(np.uint32).view(np.uint8).reshape(st0_verts, 16)
+
+        gpu[st0_vo : st0_vo + st0_verts * st0_stride] = vbuf_all.tobytes()
+
+        mesh_info_off_new = struct.unpack_from("<I", toc, 0x64)[0]
+        for mi_all in range(m_cnt):
+            m_rel_a = struct.unpack_from("<I", toc, mesh_info_off_new + 4 + mi_all * 4)[0]
+            m_at_a = mesh_info_off_new + m_rel_a
+            old_xf_a = struct.unpack_from("<I", toc, m_at_a + 48)[0]
+            if old_xf_a in old_to_new_idx:
+                struct.pack_into("<I", toc, m_at_a + 48, old_to_new_idx[old_xf_a])
+
+        bounds_pts = pos_f32[covered_mask] if np.any(covered_mask) else pos_f32
+        min_xyz = bounds_pts.min(axis=0) - 0.35
+        max_xyz = bounds_pts.max(axis=0) + 0.35
+        max_rad = max(float(np.sqrt((bounds_pts ** 2).sum(axis=1)).max()) + 0.35, 2.5)
+        for mi_v in vis_mesh_indices:
+            m_rel_v = struct.unpack_from("<I", toc, mesh_info_off_new + 4 + mi_v * 4)[0]
+            m_at_v = mesh_info_off_new + m_rel_v
+            struct.pack_into(
+                "<7f", toc, m_at_v + 8,
+                float(min_xyz[0]), float(min_xyz[1]), float(min_xyz[2]),
+                float(max_xyz[0]), float(max_xyz[1]), float(max_xyz[2]),
+                max_rad,
+            )
+
+        upgraded[uhex] = PatchEntryPayload(
+            file_id=orig_ent.file_id,
+            type_id=orig_ent.type_id,
+            toc_data=bytes(toc),
+            stream_data=orig_ent.stream_data,
+            gpu_data=bytes(gpu),
+            unk1=orig_ent.unk1,
+            unk2=orig_ent.unk2,
+            unk3=orig_ent.unk3,
+            unk4=orig_ent.unk4,
+        )
+        logs.append(
+            f"Upgraded IAS Unit {uhex} ({'Helmet' if is_helmet else 'Body/Outfit'}): "
+            f"verts={st0_verts}, transform_nodes={new_t_cnt}, skin_palette={nb_pal}, extra_phys={len(needed_extra_names)}"
+        )
+
+    return upgraded, logs

@@ -1,0 +1,19 @@
+# docs/agent 索引与维护约定
+
+现行双管线口径（2026-11-29）：路线 A（纯 Python 天际自建素体 → Source VPK → `vpk2patch` → `ias_rig.py`）与路线 B（无头 Blender 5.3 + `hd2sdk_ce` 提取现成 HD2 角色身体 → 拟合天际服装 → `hd2_base_ias_rig.py`）并存，默认 `--mode both` 同时输出 IAS 自定义女性骨骼双包与单组原生替换包。具体模块拓扑与最新基线见 `status-and-handover.md`，底层二进制不变量见 `constraints-and-protocols.md`。
+
+## 两类文档的更新纪律
+
+本目录把高频改动的现行事实与按时间沉淀的排障快照拆开维护，避免根目录 `AGENTS.md` 和 `README.md` 堆积过程记录而失真。
+
+第一类是每次改动必更的活文档，共两份：`status-and-handover.md` 记录当前有效成品基线、模块职责与体积、`out/` 目录状态、待验收边界与变更台账，凡增删改 `skyrim_to_hd2/` 模块、调整配置默认值或重跑基线产物后必须在同一轮同步改写；`constraints-and-protocols.md` 记录已验证的 NIF、`.jslot`、Blender、Stingray Unit 与 IAS 二进制契约，凡新踩出底层坑或修改导出协议后必须同步更新。
+
+第二类是历史快照文档，统一按 `<主题>-<YYYYMMDD>.md` 命名，记录某次大型架构演进、实机排障或专项实验在写作当时的取证与判断。历史快照遵循归档不改写原则：若某条旧判断后续被推翻，保留原文逐字不动，单句在紧邻下行补一行 `> [已过时 YYYY-MM-DD]：<现行口径>`，整节则在上方加声明并用 `<details><summary>原文（保留备查，勿照此实现）</summary> ... </details>` 包裹，整篇失效在篇首加 `> [状态 YYYY-MM-DD]：...` 横幅，并把新增快照登记到下方索引表。代码注释引用本目录文档时写相对根路径，例如 `docs/agent/constraints-and-protocols.md`。
+
+## 文档清单索引
+
+| 文档 | 类型与维护方式 | 内容范围 |
+| --- | --- | --- |
+| `status-and-handover.md` | 活文档（每次改代码/配置/基线必更） | 双路线当前有效基线指标、管线数据流、20 个核心模块清单、`out/` 目录台账、待实机验收项与近期变更记录 |
+| `constraints-and-protocols.md` | 活文档（每次新踩坑/改协议必更） | 天际 SE/LE NIF、`.jslot`/`MuErinRace`、骨架绕序、材质法线、Blender 拟合与高跟裸脚重摆、原生包与 IAS 二进制及伴随装配硬约束 |
+| `pipeline-evolution-20261129.md` | 历史快照（2026-11-29，归档不改写） | 汇总建仓至双管线成型共 11 轮会话的演进脉络、实机报错根因以及被推翻的早期方案（含 `shoulder_drop_m = 0.040`、`a_ch.min() < 245`、脚部面片直接裁切等反例） |

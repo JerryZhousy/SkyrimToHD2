@@ -1,0 +1,2084 @@
+"""HD2 Integrated Armor System (IAS) dual-package exporter & native C++ DLL validator.
+
+Produces the two IAS packages directly from our vpk2patch Units while preserving native output:
+1. `<out_dir>/<name>_ias_patch/`:
+   - `<body_archive>.patch_0` (+ `.gpu_resources`): Stingray `.package` + published body Units + hidden dummies
+   - `<helmet_archive>.patch_0` (+ `.gpu_resources`): Stingray `.package` + published head Unit
+   - `9ba626afa44a3aa3.patch_0` (+ `.gpu_resources`): All converted textures & materials
+2. `<out_dir>/<name>.hd2irpack.zip`:
+   - `mod_group.json` (`HD2RuntimeGroup1`, exact SHA256 manifest)
+   - `HD2IndependentRig/<project>.<archive>.rigbin` (`HD2IRG1`, CRC32 verified)
+   - `HD2IndependentRig/<project>.<archive>.<Slot>.<unit>.hd2phys` (`HD2PHY1`, CRC32 verified)
+   - `HD2IndependentRig/owned_<id>.isolation.ini` (body & helmet independent unit isolation routes)
+
+Automatically validates the generated `.hd2irpack.zip` against IAS's own native C++ runtime DLL
+(`hd2ias_native_bridge_pluginw64_release.dll` via `Core` + `PanelCatalog`) when available.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from typing import Any
+import uuid
+import zipfile
+import zlib
+import numpy as np
+
+from .config import ProjectConfig
+
+
+TYPE_UNIT = 0xE0A48D0BE9A7453F
+TYPE_PACKAGE = 0xAD9C6D9ED1E5E77A
+PATCH_TOC_MAGIC = 4026531857
+PATCH_ENTRY_SIZE = 80
+PATCH_TYPE_SIZE = 32
+PATCH_ALIGN = 64
+
+# Map HD2ModManager custom-model slot index -> IAS part slot name
+CUSTOM_MODEL_SLOT_TO_IAS = {
+    0: "Head",
+    2: "Torso",
+    3: "Hips",
+    4: "LeftLeg",
+    5: "RightLeg",
+    6: "LeftArm",
+    7: "RightArm",
+}
+
+
+def murmur64_hd2(name: str) -> int:
+    """Full 64-bit Stingray MurmurHash64A (matches Hd2NameHash.Hash64)."""
+    data = name.encode("utf-8")
+    length = len(data)
+    mix = 0xC6A4A7935BD1E995
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    h = (length * mix) & mask64
+    off = 0
+    while off + 8 <= length:
+        w = struct.unpack_from("<Q", data, off)[0]
+        w = (w * mix) & mask64
+        w ^= w >> 47
+        h ^= (w * mix) & mask64
+        h = (h * mix) & mask64
+        off += 8
+    if off < length:
+        tail = 0
+        for i in range(length - off):
+            tail |= data[off + i] << (i * 8)
+        h ^= tail
+        h = (h * mix) & mask64
+    h ^= h >> 47
+    h = (h * mix) & mask64
+    h ^= h >> 47
+    return h
+
+
+def fnv1a_64(name: str) -> int:
+    """Standard 64-bit FNV-1a hash used by IAS HD2PHY1 joint records."""
+    h = 0xCBF29CE484222325
+    for b in name.encode("utf-8"):
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def murmur32_hd2(name: str) -> int:
+    """HD2 / Stingray bone name hash = high 32 bits of Stingray MurmurHash64A (matches Hd2NameHash.Of)."""
+    return (murmur64_hd2(name) >> 32) & 0xFFFFFFFF
+
+
+def _stable_u64(seed: str) -> int:
+    d = hashlib.sha256(seed.encode("utf-8")).digest()
+    val = struct.unpack_from("<Q", d, 0)[0]
+    # Keep non-zero and distinct from low integers
+    return val | 0x0100000000000001
+
+
+# ── Patch TOC Reader & Writer (matches HD2ModManager PatchArchiveWriter.cs) ──
+
+@dataclass
+class PatchEntryPayload:
+    file_id: int
+    type_id: int
+    toc_data: bytes
+    stream_data: bytes = b""
+    gpu_data: bytes = b""
+    unk1: int = 0
+    unk2: int = 0
+    unk3: int = 0
+    unk4: int = 0
+
+
+def parse_patch_toc(patch_path: Path) -> tuple[bytes, int, list[PatchEntryPayload]]:
+    """Read an HD2 `.patch_0` triad into (raw_header_prefix, type_offset, entries)."""
+    toc = patch_path.read_bytes()
+    stream_p = Path(str(patch_path) + ".stream")
+    gpu_p = Path(str(patch_path) + ".gpu_resources")
+    stream_bytes = stream_p.read_bytes() if stream_p.is_file() else b""
+    gpu_bytes = gpu_p.read_bytes() if gpu_p.is_file() else b""
+
+    magic, num_types, num_files = struct.unpack_from("<III", toc, 0)
+    if magic != PATCH_TOC_MAGIC:
+        raise ValueError(f"Invalid HD2 patch TOC magic in {patch_path}: {magic}")
+
+    def _score(type_off: int) -> int:
+        ent_off = type_off + num_types * PATCH_TYPE_SIZE
+        if len(toc) < ent_off + num_files * PATCH_ENTRY_SIZE:
+            return -(1 << 60)
+        declared = 0
+        types_seen = set()
+        for i in range(num_types):
+            o = type_off + i * PATCH_TYPE_SIZE
+            types_seen.add(struct.unpack_from("<Q", toc, o + 8)[0])
+            declared += struct.unpack_from("<Q", toc, o + 16)[0]
+        sc = 1000 if declared == num_files else 0
+        for i in range(num_files):
+            o = ent_off + i * PATCH_ENTRY_SIZE
+            if struct.unpack_from("<Q", toc, o + 8)[0] in types_seen:
+                sc += 10
+        return sc
+
+    type_off = 72 if (num_types > 0 and _score(72) >= _score(60)) else 60
+    ent_off = type_off + num_types * PATCH_TYPE_SIZE
+
+    out: list[PatchEntryPayload] = []
+    for i in range(num_files):
+        o = ent_off + i * PATCH_ENTRY_SIZE
+        fid, tid, toff, soff, goff, u1, u2 = struct.unpack_from("<7Q", toc, o)
+        tsz, ssz, gsz, u3, u4, _eidx = struct.unpack_from("<6I", toc, o + 56)
+        out.append(PatchEntryPayload(
+            file_id=fid,
+            type_id=tid,
+            toc_data=toc[toff : toff + tsz],
+            stream_data=stream_bytes[soff : soff + ssz] if ssz else b"",
+            gpu_data=gpu_bytes[goff : goff + gsz] if gsz else b"",
+            unk1=u1,
+            unk2=u2,
+            unk3=u3,
+            unk4=u4,
+        ))
+    return toc[:type_off], type_off, out
+
+
+def write_patch_triad(
+    output_patch_path: Path,
+    header_prefix: bytes,
+    entries: list[PatchEntryPayload],
+    type_template: bytes | None = None,
+) -> Path:
+    """Write a clean HD2 `.patch_0` (+ `.gpu_resources` / `.stream`) triad matching PatchArchiveWriter.cs."""
+    # Group entries by type_id in deterministic order (package first, then sorted)
+    type_order: list[int] = []
+    seen_t: set[int] = set()
+    for e in sorted(entries, key=lambda x: (0 if x.type_id == TYPE_PACKAGE else 1, x.type_id, x.file_id)):
+        if e.type_id not in seen_t:
+            seen_t.add(e.type_id)
+            type_order.append(e.type_id)
+
+    ordered: list[PatchEntryPayload] = []
+    for tid in type_order:
+        group = [e for e in entries if e.type_id == tid]
+        group.sort(key=lambda x: x.file_id)
+        ordered.extend(group)
+
+    num_types = len(type_order)
+    num_files = len(ordered)
+    type_off = len(header_prefix)
+
+    hdr = bytearray(type_off + num_types * PATCH_TYPE_SIZE)
+    hdr[:type_off] = header_prefix
+    struct.pack_into("<II", hdr, 4, num_types, num_files)
+
+    counts = {tid: sum(1 for e in ordered if e.type_id == tid) for tid in type_order}
+    for i, tid in enumerate(type_order):
+        trec = bytearray(type_template if (type_template and len(type_template) == PATCH_TYPE_SIZE) else PATCH_TYPE_SIZE)
+        struct.pack_into("<QQII", trec, 8, tid, counts[tid], 16, 64)
+        hdr[type_off + i * PATCH_TYPE_SIZE : type_off + (i + 1) * PATCH_TYPE_SIZE] = trec
+
+    ent_off = len(hdr)
+    toc_buf = bytearray(ent_off + num_files * PATCH_ENTRY_SIZE)
+    toc_buf[:ent_off] = hdr
+
+    stream_buf = bytearray()
+    gpu_buf = bytearray()
+    gpu_dedup: dict[tuple[int, bytes], int] = {}
+
+    def _pad64(buf: bytearray) -> None:
+        rem = len(buf) % PATCH_ALIGN
+        if rem:
+            buf.extend(b"\x00" * (PATCH_ALIGN - rem))
+
+    for idx, e in enumerate(ordered):
+        t_pos = len(toc_buf)
+        toc_buf.extend(e.toc_data)
+
+        s_pos = 0
+        if e.stream_data:
+            _pad64(stream_buf)
+            s_pos = len(stream_buf)
+            stream_buf.extend(e.stream_data)
+
+        g_pos = 0
+        if e.gpu_data:
+            g_key = (len(e.gpu_data), hashlib.sha256(e.gpu_data).digest())
+            if g_key in gpu_dedup:
+                g_pos = gpu_dedup[g_key]
+            else:
+                _pad64(gpu_buf)
+                g_pos = len(gpu_buf)
+                gpu_buf.extend(e.gpu_data)
+                gpu_dedup[g_key] = g_pos
+
+        eo = ent_off + idx * PATCH_ENTRY_SIZE
+        struct.pack_into(
+            "<7Q6I",
+            toc_buf,
+            eo,
+            e.file_id,
+            e.type_id,
+            t_pos,
+            s_pos,
+            g_pos,
+            e.unk1,
+            e.unk2,
+            len(e.toc_data),
+            len(e.stream_data),
+            len(e.gpu_data),
+            e.unk3,
+            e.unk4,
+            idx + 1,
+        )
+
+    min_toc = num_files * 256
+    if len(toc_buf) < min_toc:
+        toc_buf.extend(b"\x00" * (min_toc - len(toc_buf)))
+
+    output_patch_path.parent.mkdir(parents=True, exist_ok=True)
+    output_patch_path.write_bytes(bytes(toc_buf))
+
+    gpu_path = Path(str(output_patch_path) + ".gpu_resources")
+    stream_path = Path(str(output_patch_path) + ".stream")
+    if gpu_buf:
+        gpu_path.write_bytes(bytes(gpu_buf))
+    elif gpu_path.exists():
+        gpu_path.unlink()
+    if stream_buf:
+        stream_path.write_bytes(bytes(stream_buf))
+    elif stream_path.exists():
+        stream_path.unlink()
+
+    return output_patch_path
+
+
+def build_stingray_package_bytes(existing_assets: list[tuple[int, int]], extra_unit_ids: list[int]) -> bytes:
+    """Build a Stingray `.package` (0xad9c6d9ed1e5e77a) entry appending our published Unit IDs."""
+    pairs = list(existing_assets)
+    seen = set(pairs)
+    for uid in extra_unit_ids:
+        key = (TYPE_UNIT, uid)
+        if key not in seen:
+            seen.add(key)
+            pairs.append(key)
+    buf = bytearray(16 + len(pairs) * 16)
+    struct.pack_into("<IIQ", buf, 0, 1, 0x3D2D9524, len(pairs))
+    for i, (tid, fid) in enumerate(pairs):
+        struct.pack_into("<QQ", buf, 16 + i * 16, tid, fid)
+    return bytes(buf)
+
+
+# ── Unit TransformInfo Reader (matches UnitMeshReader.cs) ───────────────────
+
+@dataclass
+class UnitNodeTransform:
+    index: int
+    name_hash: int
+    parent_idx: int
+    local_rot3x3: tuple[float, ...]  # 9 floats (row-major)
+    local_pos: tuple[float, float, float]
+    world_mat16: tuple[float, ...]   # 16 floats (row-vector, pos at 12,13,14)
+
+
+def read_unit_transform_info(unit_toc: bytes) -> list[UnitNodeTransform]:
+    """Read TransformInfo nodes from an HD2 Stingray Unit `toc.bin`."""
+    if len(unit_toc) < 0x38:
+        return []
+    t_off = struct.unpack_from("<I", unit_toc, 0x34)[0]
+    if t_off == 0 or t_off == 0xFFFFFFFF or t_off + 16 > len(unit_toc):
+        return []
+    count = struct.unpack_from("<I", unit_toc, t_off)[0]
+    local_off = t_off + 16
+    mat_off = local_off + count * 64
+    ent_off = mat_off + count * 64
+    hash_off = ent_off + count * 4
+    if hash_off + count * 4 > len(unit_toc):
+        return []
+
+    nodes: list[UnitNodeTransform] = []
+    for i in range(count):
+        lo = local_off + i * 64
+        lvals = struct.unpack_from("<16f", unit_toc, lo)
+        rot9 = lvals[:9]
+        pos3 = (lvals[9], lvals[10], lvals[11])
+        mo = mat_off + i * 64
+        w16 = struct.unpack_from("<16f", unit_toc, mo)
+        _inc, parent_idx = struct.unpack_from("<HH", unit_toc, ent_off + i * 4)
+        nhash = struct.unpack_from("<I", unit_toc, hash_off + i * 4)[0]
+        nodes.append(UnitNodeTransform(
+            index=i,
+            name_hash=nhash,
+            parent_idx=parent_idx,
+            local_rot3x3=rot9,
+            local_pos=pos3,
+            world_mat16=w16,
+        ))
+    return nodes
+
+
+# ── IAS Armor Catalog & Reference Source Table ──────────────────────────────
+
+@dataclass
+class IasArmorTarget:
+    code: str
+    body_label: str
+    body_archive: str
+    body_equipment: str
+    helmet_label: str
+    helmet_archive: str
+    helmet_equipment: str
+    body_slots: dict[str, list[str]]   # slot_name -> [vanilla_unit_hex, ...]
+    helmet_slots: dict[str, list[str]]  # "Head" -> [vanilla_unit_hex, ...]
+
+
+def _find_ias_armor_assets_zip(cfg: ProjectConfig) -> Path:
+    ias_root = Path(cfg.paths.ias_root)
+    zp = ias_root / "ExternalRuntime" / "ArmorAssets.zip"
+    if not zp.is_file():
+        raise FileNotFoundError(f"IAS ArmorAssets.zip not found at {zp}")
+    return zp
+
+
+def list_ias_armors(cfg: ProjectConfig) -> list[dict[str, Any]]:
+    """List vanilla HD2 armors with clean 1-body-archive + 1-helmet-archive IAS layouts."""
+    zp = _find_ias_armor_assets_zip(cfg)
+    with zipfile.ZipFile(zp) as zf:
+        eq = json.loads(zf.read("metadata/equipment.json").decode("utf-8"))
+        parts = json.loads(zf.read("metadata/parts.json").decode("utf-8"))
+        sc = json.loads(zf.read("metadata/source_catalog.json").decode("utf-8"))
+
+    stock_arch = sc["stock_source_archives"]
+    results = []
+    for code, p_item in sorted(parts["items"].items()):
+        b_eq = next((x for x in eq["body"] if x["label"].startswith(code + " ") or x["label"] == code), None)
+        h_eq = next((x for x in eq["helmet"] if x["label"].startswith(code + " ") or x["label"] == code), None)
+        if not b_eq or not h_eq:
+            continue
+        b_arch = b_eq["archive"].lower()
+        h_arch = h_eq["archive"].lower()
+        body_u = []
+        head_u = []
+        for sname, sents in p_item.get("slots", {}).items():
+            for ent in sents:
+                uhex = f"{int(ent['unit_id']):016x}"
+                a = stock_arch.get(uhex, "").lower()
+                if sname == "Head" and a == h_arch:
+                    head_u.append(uhex)
+                elif sname != "Head" and a == b_arch:
+                    body_u.append(uhex)
+        if body_u and head_u:
+            results.append({
+                "code": code,
+                "body_label": b_eq["label"],
+                "body_archive": b_arch,
+                "body_key": b_eq["key"],
+                "body_units": len(body_u),
+                "helmet_label": h_eq["label"],
+                "helmet_archive": h_arch,
+                "helmet_key": h_eq["key"],
+                "helmet_units": len(head_u),
+            })
+    return results
+
+
+def resolve_ias_armor(cfg: ProjectConfig, armor_code: str) -> IasArmorTarget:
+    """Resolve a target vanilla armor (e.g., 'DP-8', 'AC-1', 'B-08') into exact IAS archives & unit slots."""
+    zp = _find_ias_armor_assets_zip(cfg)
+    with zipfile.ZipFile(zp) as zf:
+        eq = json.loads(zf.read("metadata/equipment.json").decode("utf-8"))
+        parts = json.loads(zf.read("metadata/parts.json").decode("utf-8"))
+        sc = json.loads(zf.read("metadata/source_catalog.json").decode("utf-8"))
+
+    stock_arch = sc["stock_source_archives"]
+    want = armor_code.strip().upper()
+    matched_code = None
+    for code in parts["items"]:
+        if code.upper() == want:
+            matched_code = code
+            break
+    if matched_code is None:
+        for code in parts["items"]:
+            if want in code.upper():
+                matched_code = code
+                break
+    if matched_code is None:
+        raise ValueError(f"Unknown IAS target armor code {armor_code!r}. Run `list-ias-armors` to see valid codes.")
+
+    b_eq = next((x for x in eq["body"] if x["label"].upper().startswith(matched_code.upper() + " ") or x["label"].upper() == matched_code.upper()), None)
+    h_eq = next((x for x in eq["helmet"] if x["label"].upper().startswith(matched_code.upper() + " ") or x["label"].upper() == matched_code.upper()), None)
+    if not b_eq or not h_eq:
+        raise ValueError(f"Armor {matched_code!r} does not have both body and helmet entries in IAS equipment.json.")
+
+    b_arch = b_eq["archive"].lower()
+    h_arch = h_eq["archive"].lower()
+    body_slots: dict[str, list[str]] = {}
+    helmet_slots: dict[str, list[str]] = {}
+
+    for sname, sents in parts["items"][matched_code].get("slots", {}).items():
+        for ent in sents:
+            uhex = f"{int(ent['unit_id']):016x}"
+            a = stock_arch.get(uhex, "").lower()
+            if sname == "Head":
+                if a == h_arch:
+                    helmet_slots.setdefault("Head", []).append(uhex)
+            else:
+                if a == b_arch:
+                    body_slots.setdefault(sname, []).append(uhex)
+
+    # Deduplicate unit lists preserving order
+    for d in (body_slots, helmet_slots):
+        for k in list(d.keys()):
+            d[k] = list(dict.fromkeys(d[k]))
+
+    if not body_slots or not helmet_slots:
+        raise ValueError(f"Armor {matched_code!r} has missing archive-matched units (body={body_slots}, helmet={helmet_slots}).")
+
+    return IasArmorTarget(
+        code=matched_code,
+        body_label=b_eq["label"],
+        body_archive=b_arch,
+        body_equipment=b_eq["key"].lower(),
+        helmet_label=h_eq["label"],
+        helmet_archive=h_arch,
+        helmet_equipment=h_eq["key"].lower(),
+        body_slots=body_slots,
+        helmet_slots=helmet_slots,
+    )
+
+
+def _load_ias_source_table_63(cfg: ProjectConfig) -> tuple[bytes, list[str], dict[int, int]]:
+    """Load the authoritative 63-bone HD2 avatar source table (63 x 120 bytes) & hash->source_idx map.
+
+    Reads the canonical 7,560-byte source block from an existing IAS `.rigbin` in IAS Runtime,
+    or falls back to constructing it from `ArmorAssets.zip` `metadata/source_catalog.json`.
+    """
+    zp = _find_ias_armor_assets_zip(cfg)
+    with zipfile.ZipFile(zp) as zf:
+        sc = json.loads(zf.read("metadata/source_catalog.json").decode("utf-8"))
+    names: list[str] = list(sc["names"])
+    hashes: list[int] = [int(h) for h in sc["hashes"]]
+    hash_to_src_idx = {h: i for i, h in enumerate(hashes)}
+
+    # Locate any valid HD2IRG1 .rigbin in IAS Runtime to copy the exact 63 x 120B avatar rest table
+    ias_root = Path(cfg.paths.ias_root)
+    for rb in sorted((ias_root / "Runtime").rglob("*.rigbin")):
+        try:
+            raw = rb.read_bytes()
+            if len(raw) >= 32 + 63 * 120 and raw[:8] == b"HD2IRG1\x00":
+                n_src = struct.unpack_from("<I", raw, 16)[0]
+                if n_src == 63:
+                    return raw[32 : 32 + 63 * 120], names, hash_to_src_idx
+        except OSError:
+            continue
+
+    # Fallback: construct 63 x 120B source block with identity matrices
+    buf = bytearray()
+    for i, nm in enumerate(names):
+        nb = nm.encode("ascii")[:63]
+        entry = bytearray(120)
+        entry[: len(nb)] = nb
+        struct.pack_into("<iI", entry, 64, -1, 1 if i == 0 else 0)
+        struct.pack_into("<12f", entry, 72, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0)
+        buf.extend(entry)
+    return bytes(buf), names, hash_to_src_idx
+
+
+def _load_bone_name_by_hash(cfg: ProjectConfig, extra_names: list[str]) -> dict[int, str]:
+    out: dict[int, str] = {}
+    # 1. IAS 63 canonical source names
+    zp = _find_ias_armor_assets_zip(cfg)
+    with zipfile.ZipFile(zp) as zf:
+        sc = json.loads(zf.read("metadata/source_catalog.json").decode("utf-8"))
+    for nm, h in zip(sc["names"], sc["hashes"]):
+        out[int(h)] = str(nm)
+
+    # 2. HD2ModManager bonehash.txt
+    bh = Path(cfg.paths.hd2_manager_root) / "data" / "resources" / "bonehash.txt"
+    if bh.is_file():
+        for line in bh.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                try:
+                    hv = int(parts[0], 16)
+                    out.setdefault(hv, parts[1])
+                except ValueError:
+                    pass
+
+    # 3. Our generated custom/jigglebone names
+    for nm in extra_names:
+        out[murmur32_hd2(nm)] = nm
+    return out
+
+
+# ── Binary Builders for HD2IRG1 (.rigbin) & HD2PHY1 (.hd2phys) ──────────────
+
+@dataclass
+class RigTargetSpec:
+    name: str
+    parent_target_idx: int
+    source_idx: int
+    unit_node_idx: int
+    flags: int
+    local_3x4: tuple[float, ...]  # 12 floats (column-vector 3x4 matching HD2IRG1!)
+    world_pos: tuple[float, float, float]
+    name_hash: int
+    is_custom_physics: bool
+
+
+def _build_profile_targets_from_unit(
+    unit_nodes: list[UnitNodeTransform],
+    hash_to_src_idx: dict[int, int],
+    hash_to_name: dict[int, str],
+    custom_jiggle_hashes: set[int],
+) -> tuple[list[RigTargetSpec], int]:
+    """Build topological HD2IRG1 targets from a Unit's TransformInfo.
+
+    Includes:
+    - All 63-source-mapped bones present in the Unit's TransformInfo (flags=0x0421)
+    - All custom jigglebones present in the Unit's TransformInfo (flags=0x0120, source=nearest mapped ancestor!)
+    """
+    palette_slots = len(unit_nodes)
+    node_by_idx = {n.index: n for n in unit_nodes}
+
+    def find_source_ancestor(n_idx: int) -> int:
+        cur = n_idx
+        seen = set()
+        while cur not in seen and cur in node_by_idx:
+            seen.add(cur)
+            nd = node_by_idx[cur]
+            if nd.name_hash in hash_to_src_idx:
+                return hash_to_src_idx[nd.name_hash]
+            if nd.parent_idx == cur or nd.parent_idx >= len(unit_nodes):
+                break
+            cur = nd.parent_idx
+        return 0  # boss
+
+    # Collect included node indices: every node that is a known source bone OR a custom jigglebone, plus ancestors!
+    included: set[int] = set()
+    for nd in unit_nodes:
+        if nd.name_hash in hash_to_src_idx or nd.name_hash in custom_jiggle_hashes:
+            cur = nd.index
+            seen = set()
+            while cur not in seen and cur in node_by_idx:
+                seen.add(cur)
+                if node_by_idx[cur].name_hash in hash_to_src_idx or node_by_idx[cur].name_hash in custom_jiggle_hashes:
+                    included.add(cur)
+                p = node_by_idx[cur].parent_idx
+                if p == cur or p >= len(unit_nodes):
+                    break
+                cur = p
+
+    # Topological order (parent before child; TransformInfo is already parent-before-child)
+    ordered_nodes = [nd for nd in unit_nodes if nd.index in included]
+    unit_idx_to_tgt_idx: dict[int, int] = {}
+    targets: list[RigTargetSpec] = []
+
+    for nd in ordered_nodes:
+        # Walk up to nearest included parent
+        p_tgt = -1
+        cur_p = nd.parent_idx
+        seen = {nd.index}
+        while cur_p not in seen and cur_p in node_by_idx:
+            seen.add(cur_p)
+            if cur_p in unit_idx_to_tgt_idx:
+                p_tgt = unit_idx_to_tgt_idx[cur_p]
+                break
+            nxt = node_by_idx[cur_p].parent_idx
+            if nxt == cur_p:
+                break
+            cur_p = nxt
+
+        is_src = nd.name_hash in hash_to_src_idx
+        src_idx = hash_to_src_idx[nd.name_hash] if is_src else find_source_ancestor(nd.index)
+        is_custom = (not is_src) and (nd.name_hash in custom_jiggle_hashes)
+        flags = 0x0421 if is_src else 0x0120
+        name = hash_to_name.get(nd.name_hash, f"node_{nd.index}")
+
+        # Convert row-vector local (rot9, pos3) -> column-vector 3x4 for HD2IRG1:
+        # Note: HD2 Unit LocalTransform stores row-vector rot3x3 R_row (v' = v * R_row + t),
+        # whereas HD2IRG1 stores column-vector 3x4 (R_col = R_row^T, translation in column 3)!
+        r = nd.local_rot3x3
+        tx, ty, tz = nd.local_pos
+        local_3x4 = (
+            r[0], r[3], r[6], tx,
+            r[1], r[4], r[7], ty,
+            r[2], r[5], r[8], tz,
+        )
+        w16 = nd.world_mat16
+        wpos = (w16[12], w16[13], w16[14])
+
+        tgt_idx = len(targets)
+        unit_idx_to_tgt_idx[nd.index] = tgt_idx
+        targets.append(RigTargetSpec(
+            name=name,
+            parent_target_idx=p_tgt,
+            source_idx=src_idx,
+            unit_node_idx=nd.index,
+            flags=flags,
+            local_3x4=local_3x4,
+            world_pos=wpos,
+            name_hash=nd.name_hash,
+            is_custom_physics=is_custom,
+        ))
+
+    return targets, palette_slots
+
+
+def build_rigbin_bytes(
+    source_block_63: bytes,
+    profiles: list[tuple[int, int, list[RigTargetSpec]]],  # (published_unit_id, palette_slots, targets)
+) -> bytes:
+    """Serialize a standalone HD2IRG1 `.rigbin` binary with CRC32."""
+    body = bytearray(source_block_63)
+    for unit_id, palette_slots, targets in profiles:
+        # Profile header (28 bytes)
+        body.extend(struct.pack("<QIIIII", unit_id, len(targets), 16, 0, palette_slots, 8))
+        # Targets (132 bytes each)
+        for t in targets:
+            rec = bytearray(132)
+            nb = t.name.encode("utf-8")[:63]
+            rec[: len(nb)] = nb
+            struct.pack_into("<iiIIf", rec, 64, t.parent_target_idx, t.source_idx, t.unit_node_idx, t.flags, 1.0)
+            struct.pack_into("<12f", rec, 84, *t.local_3x4)
+            body.extend(rec)
+        # Profile trailer (16 zero bytes)
+        body.extend(b"\x00" * 16)
+
+    crc = zlib.crc32(body) & 0xFFFFFFFF
+    hdr = b"HD2IRG1\x00" + struct.pack("<6I", 1, 32, 63, len(profiles), crc, 2)
+    return hdr + bytes(body)
+
+
+def compute_skeleton_fingerprint(palette_slots: int, targets: list[RigTargetSpec]) -> int:
+    """Compute the exact 64-bit IAS HD2PHY1 skeleton fingerprint matching hd2ias_native_bridge_plugin."""
+    rows: list[tuple[int, int, bytes]] = []
+    for t in targets:
+        pnode = targets[t.parent_target_idx].unit_node_idx if t.parent_target_idx >= 0 else 0xFFFFFFFF
+        rows.append((t.unit_node_idx, pnode, t.name.encode("utf-8")))
+    rows.sort(key=lambda r: (r[0], r[1]))
+
+    prime = 0x100000001B3
+    mask = 0xFFFFFFFFFFFFFFFF
+    h = 0xFD5E31BFADC838A7
+
+    def feed(data: bytes) -> None:
+        nonlocal h
+        for b in data:
+            h = ((h ^ b) * prime) & mask
+
+    feed(struct.pack("<II", palette_slots, len(rows)))
+    for node, pnode, nm in rows:
+        feed(struct.pack("<II", node, pnode))
+        feed(nm)
+        h = (h * prime) & mask
+    return h
+
+
+def build_hd2phys_bytes(
+    unit_id: int,
+    palette_slots: int,
+    targets: list[RigTargetSpec],
+    stiffness: float = 4.0,
+    drag: float = 0.15,
+    limit_angle_deg: float = 30.0,
+    include_body_colliders: bool = True,
+    slot_name: str = "",
+) -> bytes | None:
+    """Serialize an HD2PHY1 `.hd2phys` file from custom physics chains (+ optional body sphere colliders) inside `targets`.
+
+    Returns None if this unit has no custom physics bones.
+    """
+    custom_idxs = [i for i, t in enumerate(targets) if t.is_custom_physics]
+    if not custom_idxs:
+        return None
+
+    # Group custom bones into linear chains rooted at their non-custom parent anchor
+    children_of: dict[int, list[int]] = {}
+    for i in custom_idxs:
+        p = targets[i].parent_target_idx
+        if p >= 0:
+            children_of.setdefault(p, []).append(i)
+
+    # Chain roots: if dedicated `*_rt` custom anchor bones exist, each `*_rt` is Joint[0] (`sim=0`)
+    # and its child is Joint[1] (`sim=1`), matching VRC IAS `Breast_root.L`! Otherwise fall back to
+    # custom bones whose parent is canonical.
+    anchor_roots = [i for i in custom_idxs if targets[i].name.endswith("_rt") and i in children_of]
+    if anchor_roots:
+        chains_nodes_list: list[tuple[str, list[int]]] = []
+        claimed_sim: set[int] = set()
+        for anc_i in anchor_roots:
+            for first_sim in children_of.get(anc_i, []):
+                def _walk_rt(cur: int, path: list[int]) -> None:
+                    ch = [c for c in children_of.get(cur, []) if c not in claimed_sim]
+                    if not ch:
+                        if len(path) >= 3:
+                            sim_part = path[1:]
+                            if not any(x in claimed_sim for x in sim_part):
+                                claimed_sim.update(sim_part)
+                                chains_nodes_list.append((f"{targets[path[1]].name}_chain", path))
+                    else:
+                        _walk_rt(ch[0], path + [ch[0]])
+                _walk_rt(first_sim, [anc_i, first_sim])
+        chains_nodes = chains_nodes_list
+    else:
+        chain_roots = [i for i in custom_idxs if targets[i].parent_target_idx >= 0 and not targets[targets[i].parent_target_idx].is_custom_physics]
+        if not chain_roots:
+            return None
+        chains_nodes = []
+        claimed_sim = set()
+        for root_i in chain_roots:
+            anchor_i = targets[root_i].parent_target_idx
+
+            def walk_branch(cur: int, path: list[int]) -> None:
+                ch = [c for c in children_of.get(cur, []) if c not in claimed_sim]
+                if not ch:
+                    if len(path) >= 3:
+                        sim_part = path[1:]
+                        if not any(x in claimed_sim for x in sim_part):
+                            claimed_sim.update(sim_part)
+                            chains_nodes.append((f"{targets[path[1]].name}_chain", path))
+                else:
+                    walk_branch(ch[0], path + [ch[0]])
+            walk_branch(root_i, [anchor_i, root_i])
+
+    # IAS HD2PHY1 requires chains to be strictly sorted by name (UTF-8 lexicographical order)
+    chains_nodes.sort(key=lambda item: item[0].encode("utf-8"))
+    # Cap to avoid giant configs if a model has dozens of chains
+    chains_nodes = chains_nodes[:32]
+    if not chains_nodes:
+        return None
+
+    base_limit_deg = max(5.0, min(85.0, float(limit_angle_deg)))
+    body = bytearray()
+
+    # Precompute exact world rotation matrix for every target bone (column-vector 3x3)
+    target_world_R: list[np.ndarray] = [np.eye(3, dtype=np.float64) for _ in targets]
+    for idx_t, t_spec in enumerate(targets):
+        m34 = np.array(t_spec.local_3x4, dtype=np.float64).reshape(3, 4)
+        p_i = t_spec.parent_target_idx
+        if 0 <= p_i < idx_t:
+            target_world_R[idx_t] = target_world_R[p_i] @ m34[:, :3]
+        else:
+            target_world_R[idx_t] = m34[:, :3].copy()
+
+    # Build chain table (120 bytes each) and node table (164 bytes each)
+    chain_recs = bytearray()
+    node_recs = bytearray()
+    node_cursor = 0
+    sim_joint_spheres: list[tuple[np.ndarray, float]] = []
+
+    for cname, t_indices in chains_nodes:
+        is_soft_body = any(k in cname.lower() for k in ("breast", "boob", "butt"))
+        c_stiff = max(6.5, float(stiffness) * 1.50) if is_soft_body else float(stiffness)
+        c_drag = max(0.22, float(drag) * 1.40) if is_soft_body else float(drag)
+        c_grav_z = -0.85 if is_soft_body else -1.80
+        c_lim_rad = float(np.radians(min(base_limit_deg, 18.0) if is_soft_body else base_limit_deg))
+        j_radius = 0.022 if is_soft_body else 0.028
+
+        crec = bytearray(120)
+        cb = cname.encode("utf-8")[:63]
+        crec[: len(cb)] = cb
+        struct.pack_into(
+            "<IIff3f3fIIII",
+            crec,
+            64,
+            node_cursor,
+            len(t_indices),
+            c_stiff,
+            c_drag,
+            0.0, 0.0, c_grav_z,
+            0.0, 0.0, 0.0,
+            1,
+            0x7FFFFFFF,
+            0,
+            0,
+        )
+        chain_recs.extend(crec)
+
+        for pos_in_chain, ti in enumerate(t_indices):
+            t = targets[ti]
+            cur_pos = np.array(t.world_pos, dtype=np.float64)
+            if pos_in_chain > 0:
+                sim_joint_spheres.append((cur_pos, j_radius))
+            # Outgoing rest direction in `t`'s local frame for ALL joints (including anchor pos_in_chain == 0
+            # so canonical anchors like hips/chest/head orient their cone limit strictly toward Joint[1]!)
+            if pos_in_chain + 1 < len(t_indices):
+                nxt_pos = np.array(targets[t_indices[pos_in_chain + 1]].world_pos, dtype=np.float64)
+                d_world = nxt_pos - cur_pos
+            elif pos_in_chain > 0:
+                prv_pos = np.array(targets[t_indices[pos_in_chain - 1]].world_pos, dtype=np.float64)
+                d_world = cur_pos - prv_pos
+            else:
+                d_world = np.zeros(3, dtype=np.float64)
+            n = float(np.linalg.norm(d_world))
+            if n > 1e-6:
+                rdir = target_world_R[ti].T @ (d_world / n)
+            else:
+                rdir = np.array([0.0, 1.0, 0.0])
+
+            nrec = bytearray(164)
+            nb = t.name.encode("utf-8")[:63]
+            nrec[: len(nb)] = nb
+            is_sim = 0 if pos_in_chain == 0 else 1
+            stiff_lo = c_lim_rad if pos_in_chain == 0 else (c_lim_rad * (0.25 if pos_in_chain == 1 else 0.75))
+            wx, wy, wz = t.world_pos
+            h64 = fnv1a_64(t.name)
+            struct.pack_into(
+                "<QIfIff5f3fII3f3ffI",
+                nrec,
+                64,
+                h64,
+                t.unit_node_idx,
+                j_radius,
+                is_sim,
+                stiff_lo,
+                c_lim_rad,
+                1.0, 0.0, 0.0, 1.0, 1.0,
+                wx, wy, wz,
+                0,
+                2 if is_sim else 0,
+                float(rdir[0]), float(rdir[1]), float(rdir[2]),
+                0.0, 0.0, 0.0,
+                1.0,
+                0,
+            )
+            node_recs.extend(nrec)
+            node_cursor += 1
+
+    # Optional 188-byte sphere body guard colliders, automatically shrunk/clamped against rest-pose
+    # simulated joints so zero joints start inside a collider sphere at frame 0!
+    collider_recs = bytearray()
+    collider_count = 0
+    if include_body_colliders and sim_joint_spheres:
+        fixed_by_name = {
+            (idx_t, t.name): (idx_t, t)
+            for idx_t, t in enumerate(targets)
+            if (not t.is_custom_physics) and (t.flags & 0x400) and t.name != "root"
+        }
+        by_nm = {nm: (idx_t, t) for (idx_t, nm), (_, t) in fixed_by_name.items()}
+        if slot_name == "Head":
+            want_cols = [
+                ("col_01_head", "head", (0.07, 0.0, 0.02), 0.075),
+                ("col_02_chest", "chest", (0.05, 0.0, 0.02), 0.085),
+            ]
+        else:
+            want_cols = [
+                ("col_01_l_thigh", "l_thigh", (0.18, 0.0, 0.0), 0.072),
+                ("col_02_r_thigh", "r_thigh", (0.18, 0.0, 0.0), 0.072),
+            ]
+
+        for col_nm, bone_nm, (ox, oy, oz), max_rad in want_cols:
+            pair = by_nm.get(bone_nm)
+            if pair is None:
+                continue
+            bt_idx, bt = pair
+            col_world = np.array(bt.world_pos, dtype=np.float64) + target_world_R[bt_idx] @ np.array([ox, oy, oz], dtype=np.float64)
+            # Ensure strictly positive clearance vs every rest-pose simulated joint!
+            safe_rad = float(max_rad)
+            for j_pos, j_rad in sim_joint_spheres:
+                clearance = float(np.linalg.norm(col_world - j_pos)) - j_rad - 0.008
+                if clearance < safe_rad:
+                    safe_rad = clearance
+            if safe_rad < 0.025:
+                continue
+            crec_col = bytearray(188)
+            cnb = col_nm.encode("utf-8")[:63]
+            bnb = bone_nm.encode("utf-8")[:63]
+            crec_col[: len(cnb)] = cnb
+            crec_col[64 : 64 + len(bnb)] = bnb
+            struct.pack_into(
+                "<QIIIII3f3fff",
+                crec_col,
+                128,
+                fnv1a_64(bone_nm),
+                bt.unit_node_idx,
+                0,
+                1,
+                0x7FFFFFFF,
+                0,
+                float(ox), float(oy), float(oz),
+                0.0, 0.0, 1.0,
+                float(safe_rad),
+                0.0,
+            )
+            collider_recs.extend(crec_col)
+            collider_count += 1
+
+    body.extend(chain_recs)
+    body.extend(node_recs)
+    body.extend(collider_recs)
+
+    total_size = 80 + len(body)
+    crc = zlib.crc32(body) & 0xFFFFFFFF
+    prof_hash = compute_skeleton_fingerprint(palette_slots, targets)
+    hdr = bytearray(80)
+    hdr[:8] = b"HD2PHY1\x00"
+    struct.pack_into(
+        "<IIIIQQIIIIIIIfII",
+        hdr,
+        8,
+        1,
+        80,
+        total_size,
+        crc,
+        unit_id,
+        prof_hash,
+        palette_slots,
+        len(targets),
+        len(chains_nodes),
+        node_cursor,
+        collider_count,
+        0,
+        0,
+        1.0 / 60.0,
+        0x001,  # capabilities: standard chains + optional sphere colliders
+        0,
+    )
+    return bytes(hdr) + bytes(body)
+
+
+def _fetch_vanilla_archive_assets(cfg: ProjectConfig, archive_hex: str) -> list[tuple[int, int]]:
+    """Query `hd2mod gamedata extract list all <archive>` for vanilla (typeId, fileId) pairs."""
+    hd2mod_exe = Path(cfg.paths.hd2mod_exe)
+    manager_root = Path(cfg.paths.hd2_manager_root)
+    game_data = _resolve_game_data_dir(cfg)
+    if not hd2mod_exe.is_file() or not game_data:
+        return []
+    pairs: list[tuple[int, int]] = []
+    offset = 0
+    while True:
+        cmd = [
+            str(hd2mod_exe), "gamedata", "extract", "list", "all", archive_hex,
+            "--game-data", str(game_data),
+            "--manager-root", str(manager_root),
+            "--limit", "500",
+            "--json",
+        ]
+        if offset > 0:
+            cmd += ["--cursor", str(offset)]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(manager_root) if manager_root.is_dir() else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        s = proc.stdout
+        i = s.find("{")
+        if proc.returncode != 0 or i < 0:
+            break
+        data = json.loads(s[i:])
+        ext = data.get("extraction") or {}
+        items = ext.get("items") or []
+        for it in items:
+            tid = int(str(it["typeId"]), 16)
+            fid = int(str(it["fileId"]), 16)
+            pairs.append((tid, fid))
+        nxt = ext.get("nextCursor")
+        if not nxt or not items:
+            break
+        offset = int(nxt)
+    return pairs
+
+
+def _resolve_game_data_dir(cfg: ProjectConfig) -> Path | None:
+    if cfg.paths.hd2_game_data and Path(cfg.paths.hd2_game_data).is_dir():
+        return Path(cfg.paths.hd2_game_data)
+    # Read from HD2ModManager settings.json
+    settings_p = Path(cfg.paths.hd2_manager_root) / "settings.json"
+    if settings_p.is_file():
+        try:
+            st = json.loads(settings_p.read_text(encoding="utf-8-sig"))
+            for k in ("GameDataPath", "Helldivers2DataPath", "GamePath", "gameDataPath"):
+                v = st.get(k)
+                if v and Path(v).is_dir():
+                    cand = Path(v)
+                    if (cand / "data").is_dir():
+                        return cand / "data"
+                    return cand
+        except Exception:
+            pass
+    env_gd = os.environ.get("SKYRIM_TO_HD2_HD2_GAME_DATA", "").strip()
+    if env_gd and Path(env_gd).is_dir():
+        return Path(env_gd)
+    default_gd = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Helldivers 2\data")
+    return default_gd if default_gd.is_dir() else None
+
+
+def _ias_isolation_id(project_id: str, archive_hex: str) -> str:
+    """Compute the exact IAS `owned_<24hex>` isolation ID required by `declared_assembly.py`."""
+    arch = archive_hex.lower()
+    digest = hashlib.blake2s(f"{project_id}\0{arch}".encode("utf-8"), digest_size=12).hexdigest()
+    return f"owned_{digest}"
+
+
+def _ias_sdk_point_unit_id(project_id: str, archive_hex: str, source_hex: str) -> int:
+    """Compute the deterministic 64-bit FileId required by IAS `declared_assembly.py` for non-rig SDK point Units."""
+    arch = archive_hex.lower()
+    src_dec = str(int(source_hex, 16))
+    payload = f"HD2ArmorPoint1\0{project_id}\0{arch}\0{src_dec}".encode("utf-8")
+    digest = hashlib.blake2b(payload, digest_size=8, person=b"HD2Point").digest()
+    return int.from_bytes(digest, "little")
+
+
+def stabilize_unit_lod_and_culling_bounds(
+    unit_toc: bytes,
+    prefer_head: bool = False,
+) -> bytes:
+    """Re-anchor Stingray `LODGroup` (`0x30`) bounding volumes onto an animated skeleton bone
+    (`head` for helmets, `hips` for body/garments), raise LOD0 `max_screen_height` to `10000.0`,
+    and expand `LODGroup` + `MeshInfo` culling bounds to an isotropic full-body guard cube.
+
+    Fixes the in-game bug where looking from the side or upward from below pushes the floor
+    origin `(0, 0, 0)` out of the camera frustum (or pushes screen projection ratio > 1.0),
+    causing Stingray to frustum-cull Head, Torso, Jacket, or Arms whose `LODGroup` bounding
+    volume was left attached to a reset `(0, 0, 0)` mesh/culling node!
+    """
+    if len(unit_toc) < 160:
+        return unit_toc
+    out = bytearray(unit_toc)
+    t_at = struct.unpack_from("<I", out, 0x34)[0]
+    if t_at < 0x38 or t_at + 16 > len(out):
+        return unit_toc
+    ncnt = struct.unpack_from("<I", out, t_at)[0]
+    if not (2 <= ncnt <= 256) or t_at + 16 + ncnt * 136 > len(out):
+        return unit_toc
+
+    names_off = t_at + 16 + ncnt * 132
+    node_hashes = struct.unpack_from(f"<{ncnt}I", out, names_off)
+    hash_to_idx = {h: i for i, h in enumerate(node_hashes)}
+
+    preferred_bones = (
+        ("head", "neck", "chest", "hips", "boss")
+        if prefer_head
+        else ("hips", "spine1", "chest", "boss", "head")
+    )
+    anchor_idx = 0
+    for bnm in preferred_bones:
+        bh = murmur32_hd2(bnm)
+        if bh in hash_to_idx:
+            anchor_idx = hash_to_idx[bh]
+            break
+
+    half_ext = 1.65
+    guard_rad = 2.86  # >= sqrt(3 * 1.65^2) = 2.8579
+
+    # 1. Update `UnreversedLODGroupListData` (`0x30`): LODStep[0] max_screen & BoundingVolume anchor/box
+    lod_off = struct.unpack_from("<I", out, 0x30)[0]
+    following = [
+        struct.unpack_from("<I", out, ho)[0]
+        for ho in (0x34, 0x4C, 0x50, 0x54, 0x58, 0x5C, 0x64, 0x70)
+    ]
+    lod_end = min((x for x in following if x > lod_off and x <= len(out)), default=len(out))
+    if 0x40 <= lod_off < lod_end and (lod_end - lod_off) >= 40:
+        g_cnt = struct.unpack_from("<I", out, lod_off)[0]
+        if 1 <= g_cnt <= 8 and lod_off + 4 + 4 * g_cnt <= lod_end:
+            for gi in range(g_cnt):
+                g_rel = struct.unpack_from("<I", out, lod_off + 4 + 4 * gi)[0]
+                g_at = lod_off + g_rel
+                if g_at + 20 > lod_end:
+                    continue
+                n_bv, n_steps = struct.unpack_from("<II", out, g_at + 12)
+                if not (1 <= n_bv <= 16 and 1 <= n_steps <= 16):
+                    continue
+                if g_at + 20 + 4 * (n_steps + n_bv) > lod_end:
+                    continue
+                step_offs = struct.unpack_from(f"<{n_steps}I", out, g_at + 20)
+                bv_offs = struct.unpack_from(f"<{n_bv}I", out, g_at + 20 + 4 * n_steps)
+
+                for si, so in enumerate(step_offs):
+                    s_at = g_at + so
+                    if s_at + 16 <= lod_end:
+                        s_max, s_min = struct.unpack_from("<ff", out, s_at)
+                        if si == 0 and np.isfinite(s_max):
+                            struct.pack_into("<f", out, s_at, max(float(s_max), 10000.0))
+                        if si == n_steps - 1 and np.isfinite(s_min):
+                            struct.pack_into("<f", out, s_at + 4, 0.0)
+
+                for bo in bv_offs:
+                    bv_at = g_at + bo
+                    if bv_at + 44 <= lod_end:
+                        cur_bscale = struct.unpack_from("<f", out, bv_at + 32)[0]
+                        safe_bscale = float(cur_bscale) if (np.isfinite(cur_bscale) and 0.5 <= cur_bscale <= 10.0) else 1.0
+                        struct.pack_into(
+                            "<7fIf",
+                            out,
+                            bv_at,
+                            -half_ext, -half_ext, -half_ext,
+                            +half_ext, +half_ext, +half_ext,
+                            guard_rad,
+                            int(anchor_idx),
+                            safe_bscale,
+                        )
+
+    # 2. Conservatively union all `MeshInfo.CullingBounds` (both visual LODs & lod=-1 culling proxies)
+    mesh_at = struct.unpack_from("<I", out, 0x64)[0]
+    if 128 <= mesh_at <= len(out) - 12:
+        mcount = struct.unpack_from("<I", out, mesh_at)[0]
+        if 1 <= mcount <= 4096 and mesh_at + 4 + mcount * 8 <= len(out):
+            for mi in range(mcount):
+                moff = struct.unpack_from("<I", out, mesh_at + 4 + mi * 4)[0]
+                m_pos = mesh_at + moff
+                if m_pos + 64 <= len(out):
+                    cb = struct.unpack_from("<7f", out, m_pos + 8)
+                    if all(np.isfinite(v) for v in cb):
+                        nx0 = min(float(cb[0]), -half_ext)
+                        ny0 = min(float(cb[1]), -half_ext)
+                        nz0 = min(float(cb[2]), -half_ext)
+                        nx1 = max(float(cb[3]), +half_ext)
+                        ny1 = max(float(cb[4]), +half_ext)
+                        nz1 = max(float(cb[5]), +2.55)
+                        nrad = max(float(cb[6]), 3.40)
+                    else:
+                        nx0, ny0, nz0 = -half_ext, -half_ext, -half_ext
+                        nx1, ny1, nz1, nrad = +half_ext, +half_ext, +2.55, 3.40
+                    struct.pack_into("<7f", out, m_pos + 8, nx0, ny0, nz0, nx1, ny1, nz1, nrad)
+
+    return bytes(out)
+
+
+def _normalize_ias_unit_topology(
+    unit_toc: bytes,
+    unique_mesh_tag: str | None = None,
+    protected_hashes: set[int] | None = None,
+    stabilize_culling: bool = True,
+    prefer_head: bool = False,
+) -> bytes:
+    """Normalize Stingray Unit TransformInfo links for IAS `scene_catalog.unit_schema` & `unit_geometry.inspect`.
+
+    - Ensures root node 0 (`StingrayEntityRoot`) has `link = 0` (`inc=0, parent=0`).
+    - Re-parents any self-linked mesh transform node (`i > 0` with `inc=1, parent=i` emitted by `vpk2patch`)
+      to root node 0 (`link = 1`, `inc=1, parent=0`, Identity world transform).
+    - Optionally stamps a unique non-zero Murmur32 hash onto the first non-skeleton mesh transform node
+      when multiple slots (`Stocky` + `Slim`) share one `vpk2patch` Unit so `visual_assets.compile_assets`
+      produces distinct copied Unit aliases.
+    - When `stabilize_culling=True`, re-anchors `LODGroup` bounding volumes onto `head`/`hips` and
+      expands culling bounds so camera angle/distance changes never cull visible body parts.
+    """
+    if len(unit_toc) < 128:
+        return unit_toc
+    t_at = struct.unpack_from("<I", unit_toc, 0x34)[0]
+    if t_at < 0x38 or t_at + 16 > len(unit_toc):
+        return unit_toc
+    ncnt = struct.unpack_from("<I", unit_toc, t_at)[0]
+    if not (2 <= ncnt <= 256) or t_at + 16 + ncnt * 136 > len(unit_toc):
+        return unit_toc
+
+    out = bytearray(unit_toc)
+    links_off = t_at + 16 + ncnt * 128
+    names_off = t_at + 16 + ncnt * 132
+
+    struct.pack_into("<I", out, links_off, 0)
+    for i in range(1, ncnt):
+        lnk = struct.unpack_from("<I", out, links_off + i * 4)[0]
+        inc = lnk & 0xFFFF
+        par = lnk >> 16
+        if inc > 1 or (inc == 1 and (par >= ncnt or par == i)):
+            struct.pack_into("<I", out, links_off + i * 4, 1)
+
+    if unique_mesh_tag:
+        mesh_at = struct.unpack_from("<I", out, 100)[0]
+        if 128 <= mesh_at <= len(out) - 12:
+            mcount = struct.unpack_from("<I", out, mesh_at)[0]
+            if 1 <= mcount <= 4096 and mesh_at + 4 + mcount * 8 <= len(out):
+                protected = protected_hashes or set()
+                for mi in range(mcount):
+                    moff = struct.unpack_from("<I", out, mesh_at + 4 + mi * 4)[0]
+                    mat_pos = mesh_at + moff
+                    if mat_pos + 64 <= len(out):
+                        xf = struct.unpack_from("<I", out, mat_pos + 48)[0]
+                        if 0 < xf < ncnt:
+                            cur_h = struct.unpack_from("<I", out, names_off + xf * 4)[0]
+                            if cur_h not in protected:
+                                new_h = murmur32_hd2(f"{unique_mesh_tag}_m{mi}") or 1
+                                while new_h in protected:
+                                    new_h = (new_h + 1) & 0xFFFFFFFF or 1
+                                struct.pack_into("<I", out, names_off + xf * 4, new_h)
+                                break
+    res_bytes = bytes(out)
+    if stabilize_culling:
+        res_bytes = stabilize_unit_lod_and_culling_bounds(res_bytes, prefer_head=prefer_head)
+    return res_bytes
+
+
+def _convert_unit_to_ias_point(unit_toc: bytes, unit_gpu: bytes) -> tuple[bytes, bytes]:
+    """Convert a hidden dummy Unit into a strict IAS `validated_point` Unit (`actual=1, face_count=1, all_zero=True`)."""
+    toc = bytearray(_normalize_ias_unit_topology(unit_toc, stabilize_culling=False))
+    gpu = bytearray(unit_gpu)
+    if len(toc) < 128 or not gpu:
+        return bytes(toc), bytes(gpu)
+
+    ver = struct.unpack_from("<I", toc, 44)[0]
+    stream_at = struct.unpack_from("<I", toc, 92)[0]
+    mesh_at = struct.unpack_from("<I", toc, 100)[0]
+    fmt_sizes = {0: 4, 1: 8, 2: 12, 3: 16, 4: 4, 24: 16, 28: 4, 29: 4, 30: 4, 33: 4, 35: 8}
+
+    scount = struct.unpack_from("<I", toc, stream_at)[0]
+    soffs = struct.unpack_from(f"<{scount}I", toc, stream_at + 4)
+    streams_info: list[tuple[int, int, int, int, int, int]] = []
+    for so in soffs:
+        at = stream_at + so
+        cnt = struct.unpack_from("<Q", toc, at + 328)[0]
+        _verts, stride = struct.unpack_from("<II", toc, at + 352)
+        vo, vs, io, isz = struct.unpack_from("<IIII", toc, at + 416)
+        cursor = 0
+        pos_off = 0
+        pos_sz = 12
+        for k in range(cnt):
+            kind, fmt, _idx, _ = struct.unpack_from("<IIIQ", toc, at + 8 + 20 * k)
+            if ver in (1, 10800436, 10800437) and fmt > 16:
+                fmt += 4
+            sz = fmt_sizes.get(fmt, 4)
+            if kind == 0:
+                pos_off = cursor
+                pos_sz = sz
+            cursor += sz
+        # Zero all index bytes so every triangle references local vertex 0 `(0, 0, 0)` (`highest=0 -> actual=1`)
+        if 0 <= io <= len(gpu) - isz and isz > 0:
+            gpu[io : io + isz] = b"\x00" * isz
+        streams_info.append((stride, vo, vs, pos_off, pos_sz, isz))
+
+    # Ensure each mesh has vertex 0 position == 0 and total face_count == 1 across sections
+    mcount = struct.unpack_from("<I", toc, mesh_at)[0]
+    moffs = struct.unpack_from(f"<{mcount}I", toc, mesh_at + 4)
+    for mo in moffs:
+        at = mesh_at + mo
+        slot = struct.unpack_from("<I", toc, at + 60)[0]
+        secs, sec_off = struct.unpack_from("<II", toc, at + 120)
+        if slot < len(streams_info) and secs >= 1:
+            stride, vo, vs, pos_off, pos_sz, _ = streams_info[slot]
+            v_off = struct.unpack_from("<I", toc, at + sec_off + 4)[0]
+            p_start = vo + v_off * stride + pos_off
+            if 0 <= p_start <= len(gpu) - pos_sz:
+                gpu[p_start : p_start + pos_sz] = b"\x00" * pos_sz
+            # Force section 0 count=3 (1 face) and remaining sections count=0
+            for si in range(secs):
+                s_at = at + sec_off + 24 * si
+                mat_i, sv_off, s_decl, si_off, s_cnt, s_unk = struct.unpack_from("<6I", toc, s_at)
+                want_cnt = 3 if si == 0 else 0
+                if s_cnt != want_cnt:
+                    struct.pack_into("<6I", toc, s_at, mat_i, sv_off, s_decl, 0 if si > 0 else si_off, want_cnt, s_unk)
+
+    return bytes(toc), bytes(gpu)
+
+
+def _load_ias_stock_closure_units(
+    cfg: ProjectConfig,
+    domain: str,
+    archive_hex: str,
+    equip_hex: str,
+) -> list[str]:
+    """Return authoritative stock Unit hex IDs for `(domain, archive_hex, equip_hex)` from IAS `ArmorAssets.zip`."""
+    arch = archive_hex.lower()
+    eq_key = equip_hex.lower()
+    try:
+        zp = _find_ias_armor_assets_zip(cfg)
+        with zipfile.ZipFile(zp) as zf:
+            bindings = json.loads(zf.read("metadata/bindings.json").decode("utf-8"))
+            stock_asm = json.loads(zf.read("metadata/stock-assembly.json").decode("utf-8"))
+
+        closure: set[str] | None = None
+        tgt = bindings.get("targets", {}).get(arch)
+        if tgt:
+            eq_rows = [e for e in tgt.get("equipment", []) if str(e.get("key", "")).lower() == eq_key]
+            if eq_rows:
+                closure = set.intersection(*({u.lower() for u in e.get("unit_ids", [])} for e in eq_rows))
+
+        contract_units: list[str] = []
+        for c in stock_asm.get("stock_contracts", []):
+            if (
+                str(c.get("domain", "")).lower() == domain.lower()
+                and str(c.get("archive", "")).lower() == arch
+                and eq_key in {str(a).lower() for a in c.get("appearances", [])}
+            ):
+                for u in c.get("units", []):
+                    src = str(u.get("source", "")).lower()
+                    if src and (closure is None or src in closure):
+                        contract_units.append(src)
+        if contract_units:
+            return list(dict.fromkeys(contract_units))
+    except Exception:
+        pass
+    return _fetch_vanilla_archive_units(cfg, archive_hex)
+
+
+def _make_hidden_dummy_unit(
+    cfg: ProjectConfig,
+    donor_patch: Path,
+    donor_unit_id: int,
+    ias_point: bool = False,
+) -> tuple[bytes, bytes]:
+    """Use `hd2mod patch hide-unit` on one donor Unit to obtain a clean, engine-valid hidden dummy Unit."""
+    hd2mod_exe = Path(cfg.paths.hd2mod_exe)
+    manager_root = Path(cfg.paths.hd2_manager_root)
+    with tempfile.TemporaryDirectory(prefix="hd2_hidden_dummy_") as tmp:
+        out_dir = Path(tmp)
+        key = f"0x{TYPE_UNIT:016x}:0x{donor_unit_id:016x}"
+        proc = subprocess.run(
+            [
+                str(hd2mod_exe), "patch", "hide-unit", str(donor_patch),
+                "--keys", key,
+                "--output", str(out_dir), "--overwrite",
+                "--manager-root", str(manager_root), "--json",
+            ],
+            cwd=str(manager_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode == 0:
+            patches = list(out_dir.glob("*.patch_*"))
+            patches = [p for p in patches if not str(p).endswith((".gpu_resources", ".stream"))]
+            if patches:
+                _, _, ents = parse_patch_toc(patches[0])
+                for e in ents:
+                    if e.type_id == TYPE_UNIT and e.file_id == donor_unit_id:
+                        if ias_point:
+                            return _convert_unit_to_ias_point(e.toc_data, e.gpu_data)
+                        return e.toc_data, e.gpu_data
+    return b"", b""
+
+
+# ── Native IAS C++ & Companion Metadata Validator ───────────────────────────
+
+def validate_irpack_with_ias_dll(
+    cfg: ProjectConfig,
+    irpack_zip: Path,
+    ias_patch_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Validate `.hd2irpack.zip` (+ optional `ias_patch_dir`) end-to-end against IAS's native C++ DLL
+    AND IAS's full companion assembly/metadata/geometry compiler (`library_catalog` + `declared_assembly`
+    + `scene_catalog` + `runtime_bundle` + `unit_geometry`).
+    """
+    ias_root = Path(cfg.paths.ias_root)
+    gen_zip = ias_root / "ExternalRuntime" / "Generator.zip"
+    assets_zip = ias_root / "ExternalRuntime" / "ArmorAssets.zip"
+    dll_cands = list((ias_root / "Runtime").rglob("hd2ias_native_bridge_pluginw64_release.dll"))
+    if not gen_zip.is_file() or not dll_cands:
+        return {"ok": False, "skipped": True, "reason": "IAS Generator.zip or native validator DLL not found"}
+
+    dll_path = dll_cands[0]
+    dll_sha = hashlib.sha256(dll_path.read_bytes()).hexdigest()
+
+    with tempfile.TemporaryDirectory(prefix="ias_validate_") as tmp:
+        td = Path(tmp)
+        gen_dir = td / "gen"
+        with zipfile.ZipFile(gen_zip) as zf:
+            for fn in zf.namelist():
+                if fn.startswith("runtime/"):
+                    zf.extract(fn, gen_dir)
+
+        meta_dir = td / "meta"
+        meta_dir.mkdir()
+        has_assets_meta = assets_zip.is_file()
+        if has_assets_meta:
+            with zipfile.ZipFile(assets_zip) as azf:
+                for fn in (
+                    "assets.json",
+                    "metadata/equipment.json",
+                    "metadata/parts.json",
+                    "metadata/bindings.json",
+                    "metadata/source_catalog.json",
+                    "metadata/stock-assembly.json",
+                ):
+                    if fn in azf.namelist():
+                        out_p = meta_dir / Path(fn).name
+                        out_p.write_bytes(azf.read(fn))
+
+        # Materialize a clean CAS library matching IAS ManagerData/Library layout
+        lib_dir = td / "library"
+        blobs_dir = lib_dir / "blobs"
+        blobs_dir.mkdir(parents=True)
+        rig_check_dir = td / "rig_raw"
+        rig_check_dir.mkdir()
+
+        bundle_files: list[dict[str, str]] = []
+        with zipfile.ZipFile(irpack_zip) as zf:
+            mg = json.loads(zf.read("mod_group.json").decode("utf-8"))
+            for n in sorted(zf.namelist()):
+                if n.startswith("HD2IndependentRig/") and not n.endswith("/"):
+                    raw = zf.read(n)
+                    fname = Path(n).name
+                    (rig_check_dir / fname).write_bytes(raw)
+                    bsha = hashlib.sha256(raw).hexdigest()
+                    (blobs_dir / bsha).write_bytes(raw)
+                    bundle_files.append({"path": f"bin/HD2IndependentRig/{fname}", "sha256": bsha})
+
+        # Verify mod_group.json SHA256 integrity
+        for mem in mg.get("members", []):
+            for frow in mem.get("files", []):
+                fp = rig_check_dir / Path(frow["path"]).name
+                if not fp.is_file():
+                    return {"ok": False, "error": f"Missing member file {frow['path']} in irpack"}
+                actual = hashlib.sha256(fp.read_bytes()).hexdigest()
+                if actual != frow["sha256"]:
+                    return {"ok": False, "error": f"SHA256 mismatch for {frow['path']}"}
+
+        mod_lib = {
+            "schema": "HD2ModLibrary1",
+            "entries": [{
+                "id": f"sdkgroup.{mg.get('id', 'validate')}",
+                "enabled": True,
+                "error": None,
+                "bundle": {
+                    "schema": "HD2ManagedBundle1",
+                    "id": f"sdkgroup.{mg.get('id', 'validate')}",
+                    "name": mg.get("name", "validate"),
+                    "files": bundle_files,
+                    "icon_sha256": None,
+                },
+            }],
+        }
+        idx_path = td / "mod_library.json"
+        idx_path.write_text(json.dumps(mod_lib, ensure_ascii=False, indent=2), encoding="utf-8")
+        core_cfg_path = td / "core.json"
+        core_cfg_path.write_text(json.dumps({"dll": {"path": str(dll_path), "sha256": dll_sha}}), encoding="utf-8")
+
+        patch_dir_str = str(ias_patch_dir.resolve()) if (ias_patch_dir and ias_patch_dir.is_dir()) else ""
+        comp_root_str = str((gen_dir / "runtime" / "companion").resolve())
+
+        # Run IAS native C++ validator + companion declared_assembly & unit_geometry in a clean subprocess
+        check_script = td / "_run_check.py"
+        check_script.write_text(
+            "import ctypes, hashlib, json, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {comp_root_str!r})\n"
+            "from core import Core, Catalog\n"
+            "from selection import Selection\n"
+            "import library_catalog, assembly_catalog, declared_assembly, scene_catalog, runtime_bundle, unit_geometry, archive_payloads\n"
+            f"td = Path({str(td)!r})\n"
+            f"meta_dir = Path({str(meta_dir)!r})\n"
+            f"dll_path = {str(dll_path)!r}\n"
+            f"dll_sha = {dll_sha!r}\n"
+            f"has_meta = {bool(has_assets_meta)!r}\n"
+            f"patch_dir = {patch_dir_str!r}\n"
+            "out_lib = td / 'out_lib'\n"
+            "sc = json.loads((meta_dir / 'source_catalog.json').read_text(encoding='utf-8')) if has_meta else None\n"
+            "lib_rep = library_catalog.materialize(td / 'mod_library.json', td / 'library', out_lib, td / 'core.json', sc['names'] if sc else None)\n"
+            "catalog = json.loads((out_lib / 'catalog.json').read_text(encoding='utf-8'))\n"
+            "profiles = json.loads((out_lib / 'profiles.json').read_text(encoding='utf-8'))\n"
+            "core = Core(dll_path, out_lib / 'rig', dll_sha)\n"
+            "live_frame_ok = False\n"
+            "try:\n"
+            "    selections = assembly_catalog.enumerate_selections(catalog, out_lib / 'rig', Selection(core))\n"
+            "    rb_files = sorted((out_lib / 'rig').glob('*.rigbin'))\n"
+            "    if rb_files and core.profiles:\n"
+            "        import struct as _st\n"
+            "        rb_raw = rb_files[0].read_bytes()\n"
+            "        src_rest = []\n"
+            "        for _bi in range(63):\n"
+            "            src_rest.extend(_st.unpack_from('<12f', rb_raw, 32 + _bi * 120 + 72))\n"
+            "        ident12 = [1.,0.,0.,0., 0.,1.,0.,0., 0.,0.,1.,0.]\n"
+            "        pkeys = sorted(core.profiles.keys())[:64]\n"
+            "        f1 = core.frame(1, [{'instance': 1, 'incarnation': 1, 'actor_class': 1, 'gait_weight': 0.0, 'root': ident12, 'bones': src_rest}], [{'resource': k, 'instance': idx + 10, 'avatar': 1, 'root': ident12, 'animation': src_rest} for idx, k in enumerate(pkeys)])\n"
+            "        if not all(r['ok'] for r in f1):\n"
+            "            bad = next(r for r in f1 if not r['ok'])\n"
+            "            raise ValueError(f'IAS live rest frame retarget failed: {bad}')\n"
+            "        name_idx = {nm: i for i, nm in enumerate(core.names)}\n"
+            "        rh = list(src_rest[name_idx['r_hand'] * 12 : (name_idx['r_hand'] + 1) * 12])\n"
+            "        lh = list(src_rest[name_idx['l_hand'] * 12 : (name_idx['l_hand'] + 1) * 12])\n"
+            "        rh[3], rh[7], rh[11] = +0.12, +0.32, 1.32\n"
+            "        lh[3], lh[7], lh[11] = -0.05, +0.52, 1.34\n"
+            "        f2 = core.frame(2, [{'instance': 1, 'incarnation': 1, 'actor_class': 1, 'gait_weight': 0.85, 'root': ident12, 'bones': src_rest}], [{'resource': k, 'instance': idx + 10, 'avatar': 1, 'root': ident12, 'animation': src_rest, 'action': 1, 'contacts': {0: rh, 1: lh}} for idx, k in enumerate(pkeys)])\n"
+            "        if not all(r['ok'] for r in f2):\n"
+            "            bad = next(r for r in f2 if not r['ok'])\n"
+            "            raise ValueError(f'IAS live gait+rifle IK frame retarget failed: {bad}')\n"
+            "        live_frame_ok = True\n"
+            "    status = core.status()\n"
+            "finally:\n"
+            "    core.close()\n"
+            "assemblies_cnt = 0\n"
+            "checked_units = 0\n"
+            "if has_meta:\n"
+            "    assets_req = json.loads((meta_dir / 'assets.json').read_text(encoding='utf-8'))['request']\n"
+            "    equipment_bytes = (meta_dir / 'equipment.json').read_bytes()\n"
+            "    parts = json.loads((meta_dir / 'parts.json').read_text(encoding='utf-8'))\n"
+            "    bindings = json.loads((meta_dir / 'bindings.json').read_text(encoding='utf-8'))\n"
+            "    stock = json.loads((meta_dir / 'stock-assembly.json').read_text(encoding='utf-8'))\n"
+            "    assembly = declared_assembly.compile(catalog, profiles, selections, stock['stock_contracts'], bindings, parts, stock['host'], out_lib / 'rig')\n"
+            "    assemblies_cnt = len(assembly['contracts'])\n"
+            "    claimed = {(o['domain'], k) for o in catalog['ownership'] for k in o['appearances']}\n"
+            "    stock_rows = []\n"
+            "    for row in stock['stock_contracts']:\n"
+            "        keys = [k for k in row['appearances'] if (row['domain'], k) not in claimed]\n"
+            "        if keys:\n"
+            "            stock_rows.append(dict(row, appearances=keys, recipes=[r for r in row['recipes'] if r['key'] in keys]))\n"
+            "    assembly.update(host=stock['host'], selections=selections, stock_contracts=stock_rows, stock_descriptions=stock['stock_descriptions'], source_fallbacks=stock.get('source_fallbacks', []))\n"
+            "    catalog['stock_descriptions'] = stock['stock_descriptions']\n"
+            "    cat_bytes = (json.dumps(catalog, ensure_ascii=False, separators=(',', ':')) + '\\n').encode('utf-8')\n"
+            "    domains = {r: o['domain'] for o in catalog['ownership'] for r in o.get('required_profiles', [])}\n"
+            "    for o in catalog['ownership']:\n"
+            "        for row in o['units']:\n"
+            "            if row['published'] in profiles:\n"
+            "                domains[row['published']] = o['domain']\n"
+            "    prof_filtered = {k: profiles[k] for k in domains}\n"
+            "    mapping = {'mapping': {k: k for k in prof_filtered}, 'profiles': prof_filtered, 'dependencies': [{'kind': 'unit', 'hash': k} for k in prof_filtered], 'direct_models': True}\n"
+            "    map_sha = hashlib.sha256((json.dumps(mapping, ensure_ascii=False, separators=(',', ':')) + '\\n').encode('utf-8')).hexdigest()\n"
+            "    scene_catalog.compile_catalog(sc['hashes'], [{'shadow': k, 'original': k, 'domain': 0 if domains[k] == 'body' else 1, 'profile': prof_filtered[k]} for k in sorted(prof_filtered)], direct=True)\n"
+            "    runtime_bundle.metadata_files(cat_bytes, equipment_bytes, prof_filtered, assembly, mapping, map_sha, {'schema': 1, 'icons': {}}, str(assets_req.get('build', '1')))\n"
+            "    if patch_dir:\n"
+            "        UNIT_KIND = 0xe0a48d0be9a7453f\n"
+            "        payloads = {}\n"
+            "        for pf in sorted(Path(patch_dir).glob('*.patch_0')):\n"
+            "            payloads.update(archive_payloads.read(pf))\n"
+            "        direct_false_rows = []\n"
+            "        seen_visual_aliases = set()\n"
+            "        for o in catalog['ownership']:\n"
+            "            for row in o['units']:\n"
+            "                pub = row['published']\n"
+            "                ukey = (int(pub, 16), UNIT_KIND)\n"
+            "                if ukey not in payloads:\n"
+            "                    raise ValueError(f'Published Unit {pub} missing from IAS patch archive')\n"
+            "                m_b, g_b, s_b = payloads[ukey]\n"
+            "                prof = profiles.get(pub)\n"
+            "                insp = unit_geometry.inspect(m_b, g_b, s_b, prof)\n"
+            "                expected_kind = 'rig' if prof is not None else 'validated_point'\n"
+            "                if insp['kind'] != expected_kind:\n"
+            "                    raise ValueError(f'Unit {pub} geometry kind={insp[\"kind\"]} != {expected_kind}')\n"
+            "                checked_units += 1\n"
+            "                if prof is not None:\n"
+            "                    alias = int.from_bytes(hashlib.sha256(b'hd2ias-copy-unit-v1' + m_b).digest()[:8], 'little')\n"
+            "                    if alias in seen_visual_aliases:\n"
+            "                        raise ValueError(f'Duplicate visual Unit copy alias for {pub}')\n"
+            "                    seen_visual_aliases.add(alias)\n"
+            "                    fake_sh = f'{(int(pub, 16) ^ 0x1111111111111111):016x}'\n"
+            "                    direct_false_rows.append({'shadow': fake_sh, 'original': pub, 'domain': 0 if o['domain'] == 'body' else 1, 'unit': m_b, 'profile': prof})\n"
+            "        if direct_false_rows:\n"
+            "            scene_catalog.compile_catalog(sc['hashes'], sorted(direct_false_rows, key=lambda r: r['original']), direct=False)\n"
+            "print(json.dumps({'ok': True, 'status': status, 'live_frame_retarget_ok': live_frame_ok, 'profiles': len(profiles), 'assemblies': assemblies_cnt, 'checked_units': checked_units, 'owned_domains': [o['domain'] for o in catalog['ownership']]}))\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.run([sys.executable, str(check_script)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            return {"ok": False, "error": (proc.stderr or proc.stdout).strip()[:1600]}
+        s = proc.stdout.strip()
+        idx = s.find("{")
+        return json.loads(s[idx:]) if idx >= 0 else {"ok": True, "raw": s}
+
+
+# ── Main IAS Dual-Package Export Orchestrator ───────────────────────────────
+
+def package_patch_dir_to_zip(
+    patch_dir: Path,
+    output_zip: Path,
+    mod_name: str,
+    description: str,
+    guid_seed: str,
+    preview_png: Path | None = None,
+) -> Path:
+    """Package an HD2 patch directory into a directly-importable HD2ModManager .zip with manifest.json."""
+    manifest: dict[str, Any] = {
+        "Version": 1,
+        "Guid": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"skyrim2hd2.{guid_seed}")),
+        "Name": mod_name,
+        "Description": description,
+    }
+    has_icon = preview_png is not None and preview_png.is_file()
+    if has_icon:
+        manifest["IconPath"] = "preview.png"
+
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+        if has_icon and preview_png is not None:
+            zf.write(preview_png, "preview.png")
+        for f in sorted(patch_dir.rglob("*")):
+            if f.is_file() and f.name.lower() != "manifest.json":
+                rel = f.relative_to(patch_dir).as_posix()
+                zf.write(f, rel)
+    return output_zip
+
+
+def _fetch_vanilla_archive_units(cfg: ProjectConfig, archive_hex: str) -> list[str]:
+    """Return ALL vanilla unit FileIds (16-char lowercase hex) belonging to `archive_hex`."""
+    assets = _fetch_vanilla_archive_assets(cfg, archive_hex)
+    return [f"{fid:016x}" for tid, fid in assets if tid == TYPE_UNIT]
+
+
+def export_native_armor_patch(
+    cfg: ProjectConfig,
+    vpk2patch_mod_dir: Path,
+    out_dir: Path,
+    work_dir: Path | None = None,
+    preview_png: Path | None = None,
+) -> tuple[Path, Path | None, list[str]]:
+    """Rekey vpk2patch's 7 custom-model Units directly onto a vanilla armor's exact Unit FileIds
+    (default DP-8) + hide all remaining vanilla armor/pauldron/pouch units + merge textures/materials
+    into ONE single `9ba626afa44a3aa3.patch_0` so installing the ZIP immediately replaces the armor
+    in-game without needing IAS or manual Armor Registry mapping!
+    """
+    logs: list[str] = []
+    armor = resolve_ias_armor(cfg, cfg.hd2.ias_armor)
+    cm_path = vpk2patch_mod_dir / "custom-model.json"
+    unit_patch_path = vpk2patch_mod_dir / "9ba626afa44a3aa3.patch_0"
+    mat_patch_path = vpk2patch_mod_dir / "9ba626afa44a3aa3.patch_1"
+    if not cm_path.is_file() or not unit_patch_path.is_file():
+        raise FileNotFoundError(f"Missing vpk2patch outputs in {vpk2patch_mod_dir}")
+
+    cm = json.loads(cm_path.read_text(encoding="utf-8"))
+    slot_to_vpk_unit_hex: dict[str, str] = {}
+    for piece in cm.get("pieces", []):
+        slot_name = CUSTOM_MODEL_SLOT_TO_IAS.get(int(piece.get("slot", -1)))
+        uhex = str(piece.get("unit", "")).lower()
+        if slot_name and uhex and slot_name not in slot_to_vpk_unit_hex:
+            slot_to_vpk_unit_hex[slot_name] = uhex
+
+    hdr_prefix, _toff, vpk_entries = parse_patch_toc(unit_patch_path)
+    vpk_unit_by_hex: dict[str, PatchEntryPayload] = {
+        f"{e.file_id:016x}": e for e in vpk_entries if e.type_id == TYPE_UNIT
+    }
+    first_vpk_unit = next(iter(vpk_unit_by_hex.values()))
+    hidden_toc, hidden_gpu = _make_hidden_dummy_unit(cfg, unit_patch_path, first_vpk_unit.file_id)
+
+    # Collect ALL vanilla units of body_archive and helmet_archive from GameData so zero pauldrons/pouches remain!
+    all_body_units = _fetch_vanilla_archive_units(cfg, armor.body_archive)
+    all_helmet_units = _fetch_vanilla_archive_units(cfg, armor.helmet_archive)
+
+    # Map known visible vanilla unit hex -> our corresponding vpk2patch Unit
+    vanilla_to_slot: dict[str, str] = {}
+    for sname, ulist in armor.body_slots.items():
+        if sname in slot_to_vpk_unit_hex:
+            for uhex in ulist:
+                vanilla_to_slot[uhex.lower()] = sname
+    for sname, ulist in armor.helmet_slots.items():
+        if sname in slot_to_vpk_unit_hex:
+            for uhex in ulist:
+                vanilla_to_slot[uhex.lower()] = sname
+
+    # Union of all vanilla units (GameData complete list + parts.json slots)
+    target_unit_hexes = list(dict.fromkeys(
+        all_body_units
+        + all_helmet_units
+        + [u.lower() for ul in armor.body_slots.values() for u in ul]
+        + [u.lower() for ul in armor.helmet_slots.values() for u in ul]
+    ))
+
+    merged_entries: list[PatchEntryPayload] = []
+    replaced_count = 0
+    hidden_count = 0
+
+    for uhex in target_unit_hexes:
+        uid_int = int(uhex, 16)
+        slot_name = vanilla_to_slot.get(uhex)
+        vpk_entry = vpk_unit_by_hex.get(slot_to_vpk_unit_hex[slot_name]) if (slot_name and slot_name in slot_to_vpk_unit_hex) else None
+        if vpk_entry is not None:
+            stab_toc = stabilize_unit_lod_and_culling_bounds(
+                vpk_entry.toc_data,
+                prefer_head=(slot_name == "Head"),
+            )
+            merged_entries.append(PatchEntryPayload(
+                file_id=uid_int,
+                type_id=TYPE_UNIT,
+                toc_data=stab_toc,
+                stream_data=vpk_entry.stream_data,
+                gpu_data=vpk_entry.gpu_data,
+                unk1=vpk_entry.unk1,
+                unk2=vpk_entry.unk2,
+                unk3=vpk_entry.unk3,
+                unk4=vpk_entry.unk4,
+            ))
+            replaced_count += 1
+        elif hidden_toc:
+            merged_entries.append(PatchEntryPayload(
+                file_id=uid_int,
+                type_id=TYPE_UNIT,
+                toc_data=hidden_toc,
+                gpu_data=hidden_gpu,
+            ))
+            hidden_count += 1
+
+    # Merge all materials & textures from 9ba626afa44a3aa3.patch_1 into the SAME single 9ba626afa44a3aa3.patch_0!
+    mat_count = 0
+    if mat_patch_path.is_file():
+        _, _, mat_entries = parse_patch_toc(mat_patch_path)
+        seen_keys = {(e.type_id, e.file_id) for e in merged_entries}
+        for me in mat_entries:
+            k = (me.type_id, me.file_id)
+            if k not in seen_keys:
+                seen_keys.add(k)
+                merged_entries.append(me)
+                mat_count += 1
+
+    safe_name = "".join(c if (c.isalnum() or c in "_-") else "_" for c in cfg.name).strip("_") or "skyrim_native"
+    safe_armor = "".join(c if (c.isalnum() or c in "_-") else "_" for c in armor.code).strip("_")
+    staging_root = out_dir if cfg.hd2.keep_unpacked else (work_dir or (out_dir / "_work"))
+    native_dir = staging_root / f"{safe_name}_{safe_armor}_native"
+    native_dir.mkdir(parents=True, exist_ok=True)
+
+    out_patch = native_dir / "9ba626afa44a3aa3.patch_0"
+    write_patch_triad(out_patch, hdr_prefix, merged_entries)
+    logs.append(
+        f"Built direct-replacement native patch for {armor.code}: {out_patch} "
+        f"(replaced={replaced_count} units, hidden={hidden_count} vanilla armor parts, materials/textures={mat_count})"
+    )
+
+    # Carry physbone-rig.bin & embed HD2PBX01 container into the rekeyed patch if present
+    rig_bin = vpk2patch_mod_dir / "physbone-rig.bin"
+    if cfg.hd2.embed_physbones and rig_bin.is_file():
+        shutil.copy2(rig_bin, native_dir / "physbone-rig.bin")
+        hd2mod_exe = Path(cfg.paths.hd2mod_exe)
+        manager_root = Path(cfg.paths.hd2_manager_root)
+        p_emb = subprocess.run(
+            [str(hd2mod_exe), "physbone", "embed-mod", str(native_dir), "--manager-root", str(manager_root), "--json"],
+            cwd=str(manager_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if p_emb.returncode == 0:
+            logs.append("Embedded HD2PBX01 physbone spring rig into native armor patch.")
+
+    zip_path: Path | None = None
+    if cfg.hd2.package_as_zip:
+        zip_path = out_dir / f"{safe_name}_{safe_armor}_native.zip"
+        package_patch_dir_to_zip(
+            patch_dir=native_dir,
+            output_zip=zip_path,
+            mod_name=f"{cfg.name} (替换 {armor.code} 原生骨架)",
+            description=f"SkyrimToHD2 native-skeleton direct replacement for {armor.body_label} + {armor.helmet_label}. Install and equip {armor.code} in-game.",
+            guid_seed=f"{cfg.name}.{armor.code}.native_direct",
+            preview_png=preview_png,
+        )
+        logs.append(f"Packaged directly-importable native armor ZIP: {zip_path}")
+
+    return native_dir, zip_path, logs
+
+
+@dataclass
+class IasExportResult:
+    ok: bool
+    armor_code: str
+    ias_patch_dir: Path | None = None
+    ias_patch_zip_path: Path | None = None
+    irpack_zip_path: Path | None = None
+    body_archive: str = ""
+    helmet_archive: str = ""
+    published_units: dict[str, str] = field(default_factory=dict)
+    physics_files: list[str] = field(default_factory=list)
+    validation: dict[str, Any] = field(default_factory=dict)
+    logs: list[str] = field(default_factory=list)
+
+
+def export_ias_dual_packages(
+    cfg: ProjectConfig,
+    vpk2patch_mod_dir: Path,
+    out_dir: Path,
+    jiggle_bone_names: list[str],
+    work_dir: Path | None = None,
+    preview_png: Path | None = None,
+    custom_rig_data: Any | None = None,
+) -> IasExportResult:
+    """Export both IAS packages (`<name>_<armor>_patch.zip` + `<name>_<armor>.hd2irpack.zip`) from vpk2patch output."""
+    armor = resolve_ias_armor(cfg, cfg.hd2.ias_armor)
+    res = IasExportResult(
+        ok=False,
+        armor_code=armor.code,
+        body_archive=armor.body_archive,
+        helmet_archive=armor.helmet_archive,
+    )
+
+    # 1. Read vpk2patch custom-model.json & 9ba626afa44a3aa3.patch_0 (+ patch_1 materials)
+    cm_path = vpk2patch_mod_dir / "custom-model.json"
+    unit_patch_path = vpk2patch_mod_dir / "9ba626afa44a3aa3.patch_0"
+    mat_patch_path = vpk2patch_mod_dir / "9ba626afa44a3aa3.patch_1"
+    if not cm_path.is_file() or not unit_patch_path.is_file():
+        res.logs.append(f"Missing custom-model.json or 9ba626afa44a3aa3.patch_0 in {vpk2patch_mod_dir}")
+        return res
+
+    cm = json.loads(cm_path.read_text(encoding="utf-8"))
+    slot_to_vpk_unit_hex: dict[str, str] = {}
+    for piece in cm.get("pieces", []):
+        slot_name = CUSTOM_MODEL_SLOT_TO_IAS.get(int(piece.get("slot", -1)))
+        uhex = str(piece.get("unit", "")).lower()
+        if slot_name and uhex and slot_name not in slot_to_vpk_unit_hex:
+            slot_to_vpk_unit_hex[slot_name] = uhex
+
+    hdr_prefix, _toff, vpk_entries = parse_patch_toc(unit_patch_path)
+    vpk_unit_by_hex: dict[str, PatchEntryPayload] = {
+        f"{e.file_id:016x}": e for e in vpk_entries if e.type_id == TYPE_UNIT
+    }
+
+    # Prepare one clean IAS-validated point Unit for unused vanilla slots (e.g., Torso_Armor)
+    first_vpk_unit = next(iter(vpk_unit_by_hex.values()))
+    hidden_toc, hidden_gpu = _make_hidden_dummy_unit(cfg, unit_patch_path, first_vpk_unit.file_id, ias_point=True)
+
+    # Load IAS 63-bone source table & bone name hash lookup
+    source_block_63, _src_names, hash_to_src_idx = _load_ias_source_table_63(cfg)
+
+    # Upgrade IAS Units in-memory to genuine Skyrim female custom skeleton & posture when enabled!
+    if custom_rig_data is not None:
+        from .ias_rig import rewrite_vpk2patch_units_for_ias_rig
+        vpk_unit_by_hex, rig_logs = rewrite_vpk2patch_units_for_ias_rig(
+            vpk2patch_mod_dir=vpk2patch_mod_dir,
+            unit_by_hex=vpk_unit_by_hex,
+            rig_data=custom_rig_data,
+            source_names_63=_src_names,
+        )
+        res.logs.extend(custom_rig_data.diagnostics)
+        res.logs.extend(rig_logs)
+        jiggle_bone_names = list(custom_rig_data.jiggle_bone_names)
+
+    hash_to_name = _load_bone_name_by_hash(cfg, jiggle_bone_names)
+    jiggle_hashes = {murmur32_hd2(n) for n in jiggle_bone_names}
+    protected_bone_hashes = set(hash_to_src_idx.keys()) | jiggle_hashes
+
+    project_id = hashlib.md5(f"skyrim2hd2|{cfg.name}|{armor.code}".encode("utf-8")).hexdigest()
+    safe_name = "".join(c if (c.isalnum() or c in "_-") else "_" for c in cfg.name).strip("_") or "skyrim_ias"
+    safe_armor = "".join(c if (c.isalnum() or c in "_-") else "_" for c in armor.code).strip("_")
+
+    staging_root = (out_dir if cfg.hd2.keep_unpacked else (work_dir or (out_dir / "_work")))
+    ias_patch_dir = staging_root / f"{safe_name}_{safe_armor}_ias_patch"
+    ias_patch_dir.mkdir(parents=True, exist_ok=True)
+    res.ias_patch_dir = ias_patch_dir
+
+    # ── 2. Build Body & Helmet published units, patches, rigbins, hd2phys, isolation.ini ──
+    irpack_files: dict[str, bytes] = {}
+    members_meta: list[dict[str, Any]] = []
+
+    def process_domain(
+        domain: str,
+        archive_hex: str,
+        equip_hex: str,
+        slots_map: dict[str, list[str]],
+    ) -> None:
+        archive_hex = archive_hex.lower()
+        equip_hex = equip_hex.lower()
+        patch_entries: list[PatchEntryPayload] = []
+        iso_unit_lines: list[str] = []
+        iso_profile_lines: list[str] = []
+        rig_profiles: list[tuple[int, int, list[RigTargetSpec]]] = []
+        member_paths: list[str] = []
+        extra_unit_ids: list[int] = []
+
+        # Include all remaining stock equipment closure units of this archive (e.g., shoulder pads/pouches/collar)
+        # using IAS's authoritative stock-assembly.json + bindings.json closure so zero vanilla armor parts poke through!
+        known_src_hexes = {u.lower() for ul in slots_map.values() for u in ul}
+        all_closure_units = _load_ias_stock_closure_units(cfg, domain, archive_hex, equip_hex)
+        extra_hide_units = [u for u in all_closure_units if u not in known_src_hexes]
+        full_slots_map: dict[str, list[str]] = {k: [u.lower() for u in ul] for k, ul in slots_map.items()}
+        if extra_hide_units:
+            full_slots_map["_VanillaExtraHide"] = extra_hide_units
+
+        # Reserve all source IDs and deterministic SDK point IDs upfront to prevent collisions
+        used_ids: set[int] = set()
+        for s_name, u_hexes in full_slots_map.items():
+            has_rig = slot_to_vpk_unit_hex.get(s_name) in vpk_unit_by_hex
+            for u_h in u_hexes:
+                used_ids.add(int(u_h, 16))
+                if not has_rig:
+                    used_ids.add(_ias_sdk_point_unit_id(project_id, archive_hex, u_h))
+
+        for slot_name, vanilla_unit_hexes in full_slots_map.items():
+            vpk_uhex = slot_to_vpk_unit_hex.get(slot_name)
+            vpk_entry = vpk_unit_by_hex.get(vpk_uhex) if vpk_uhex else None
+
+            for idx_u, src_hex in enumerate(vanilla_unit_hexes):
+                if vpk_entry is not None:
+                    pub_int = _stable_u64(f"{project_id}|{archive_hex}|{slot_name}|{src_hex}|{idx_u}")
+                    while pub_int in used_ids or pub_int == 0:
+                        pub_int = (pub_int ^ 0x5A5A5A5A5A5A5A5A) & 0xFFFFFFFFFFFFFFFF
+                        if pub_int in used_ids or pub_int == 0:
+                            pub_int = (pub_int + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+                    used_ids.add(pub_int)
+                else:
+                    # Non-rig route MUST use IAS's deterministic blake2b SDK point identity (`declared_assembly.py`)
+                    pub_int = _ias_sdk_point_unit_id(project_id, archive_hex, src_hex)
+
+                pub_hex = f"{pub_int:016x}"
+                extra_unit_ids.append(pub_int)
+                iso_unit_lines.append(f"unit=0x{src_hex.upper()},0x{pub_hex.upper()}")
+                res.published_units[f"{domain}:{slot_name}:{src_hex}"] = pub_hex
+
+                if vpk_entry is not None:
+                    # Visible slot: normalize TransformInfo topology (+ distinct mesh node hash on secondary variant)
+                    norm_toc = _normalize_ias_unit_topology(
+                        vpk_entry.toc_data,
+                        unique_mesh_tag=(f"ias_{pub_hex}" if idx_u > 0 else None),
+                        protected_hashes=protected_bone_hashes,
+                        prefer_head=(domain == "helmet" or slot_name == "Head"),
+                    )
+                    patch_entries.append(PatchEntryPayload(
+                        file_id=pub_int,
+                        type_id=TYPE_UNIT,
+                        toc_data=norm_toc,
+                        stream_data=vpk_entry.stream_data,
+                        gpu_data=vpk_entry.gpu_data,
+                        unk1=vpk_entry.unk1,
+                        unk2=vpk_entry.unk2,
+                        unk3=vpk_entry.unk3,
+                        unk4=vpk_entry.unk4,
+                    ))
+                    unit_nodes = read_unit_transform_info(norm_toc)
+                    targets, pal_slots = _build_profile_targets_from_unit(
+                        unit_nodes, hash_to_src_idx, hash_to_name, jiggle_hashes
+                    )
+                    rig_profiles.append((pub_int, pal_slots, targets))
+                    iso_profile_lines.append(f"rig_profile=0x{pub_hex.upper()}")
+
+                    if cfg.rig.export_jigglebones and jiggle_hashes:
+                        phys_bytes = build_hd2phys_bytes(
+                            unit_id=pub_int,
+                            palette_slots=pal_slots,
+                            targets=targets,
+                            stiffness=max(1.0, min(12.0, cfg.rig.jiggle_stiffness / 45.0)),
+                            drag=max(0.03, min(0.50, cfg.rig.jiggle_damping / 80.0)),
+                            limit_angle_deg=cfg.rig.jiggle_pitch_limit,
+                            include_body_colliders=bool(cfg.rig.ias_body_colliders),
+                            slot_name=slot_name,
+                        )
+                        if phys_bytes is not None:
+                            phys_rel = f"HD2IndependentRig/{project_id}.{archive_hex}.{slot_name}.{pub_hex}.hd2phys"
+                            irpack_files[phys_rel] = phys_bytes
+                            member_paths.append(phys_rel)
+                            res.physics_files.append(phys_rel)
+                else:
+                    # Unused vanilla slot (e.g. Torso_Armor): hide cleanly with IAS validated_point Unit!
+                    if hidden_toc:
+                        patch_entries.append(PatchEntryPayload(
+                            file_id=pub_int,
+                            type_id=TYPE_UNIT,
+                            toc_data=hidden_toc,
+                            gpu_data=hidden_gpu,
+                        ))
+
+        # Build Stingray `.package` entry for this archive
+        vanilla_assets = _fetch_vanilla_archive_assets(cfg, archive_hex)
+        pkg_bytes = build_stingray_package_bytes(vanilla_assets, extra_unit_ids)
+        patch_entries.insert(0, PatchEntryPayload(
+            file_id=int(archive_hex, 16),
+            type_id=TYPE_PACKAGE,
+            toc_data=pkg_bytes,
+        ))
+
+        # Write `<archive_hex>.patch_0` (+ `.gpu_resources`) into ias_patch_dir
+        out_patch = ias_patch_dir / f"{archive_hex}.patch_0"
+        write_patch_triad(out_patch, hdr_prefix, patch_entries)
+        res.logs.append(f"Wrote IAS {domain} patch: {out_patch} ({len(patch_entries)} entries)")
+
+        # Write `<project>.<archive>.rigbin`
+        rig_bytes = build_rigbin_bytes(source_block_63, rig_profiles)
+        rig_rel = f"HD2IndependentRig/{project_id}.{archive_hex}.rigbin"
+        irpack_files[rig_rel] = rig_bytes
+        member_paths.append(rig_rel)
+
+        # Write `owned_<iso_id>.isolation.ini` using exact IAS blake2s(project_id + '\0' + archive) identity
+        iso_id = _ias_isolation_id(project_id, archive_hex)
+        iso_lines = (
+            [
+                "isolation_version=1",
+                f"isolation_id={iso_id}",
+                f"domain={domain}",
+                f"archive=0x{archive_hex.upper()}",
+                f"equipment=0x{equip_hex.upper()}",
+            ]
+            + sorted(iso_unit_lines)
+            + sorted(iso_profile_lines)
+        )
+        iso_rel = f"HD2IndependentRig/{iso_id}.isolation.ini"
+        irpack_files[iso_rel] = ("\n".join(iso_lines) + "\n").encode("utf-8")
+        member_paths.append(iso_rel)
+
+        members_meta.append({
+            "archive": archive_hex,
+            "project": project_id,
+            "files": [
+                {
+                    "path": mp,
+                    "sha256": hashlib.sha256(irpack_files[mp]).hexdigest(),
+                }
+                for mp in sorted(member_paths)
+            ],
+        })
+
+    process_domain("body", armor.body_archive, armor.body_equipment, armor.body_slots)
+    process_domain("helmet", armor.helmet_archive, armor.helmet_equipment, armor.helmet_slots)
+
+    # ── 3. Copy shared material & texture patch (`9ba626afa44a3aa3.patch_1` -> `.patch_0`) ──
+    if mat_patch_path.is_file():
+        dst_mat = ias_patch_dir / "9ba626afa44a3aa3.patch_0"
+        shutil.copy2(mat_patch_path, dst_mat)
+        for ext in (".gpu_resources", ".stream"):
+            src_ext = Path(str(mat_patch_path) + ext)
+            if src_ext.is_file():
+                shutil.copy2(src_ext, Path(str(dst_mat) + ext))
+        res.logs.append(f"Wrote IAS material/texture patch: {dst_mat}")
+
+    # ── 4. Package IAS Patch ZIP (`<name>_<armor>_patch.zip`) & IRPack (`<name>_<armor>.hd2irpack.zip`) ──
+    if cfg.hd2.package_as_zip:
+        patch_zip = out_dir / f"{safe_name}_{safe_armor}_patch.zip"
+        package_patch_dir_to_zip(
+            patch_dir=ias_patch_dir,
+            output_zip=patch_zip,
+            mod_name=f"{cfg.name} (IAS {armor.code})",
+            description=f"SkyrimToHD2 IAS patch package replacing {armor.body_label} + {armor.helmet_label}. Pair with {safe_name}_{safe_armor}.hd2irpack.zip.",
+            guid_seed=f"{cfg.name}.{armor.code}.ias_patch",
+            preview_png=preview_png,
+        )
+        res.ias_patch_zip_path = patch_zip
+        res.logs.append(f"Packaged directly-importable IAS patch zip: {patch_zip}")
+
+    mod_group = {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "id": hashlib.md5(f"group|{project_id}".encode()).hexdigest(),
+        "members": members_meta,
+        "name": f"{cfg.name} ({armor.code})",
+        "schema": "HD2RuntimeGroup1",
+    }
+    mod_group_bytes = (json.dumps(mod_group, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    irpack_path = out_dir / f"{safe_name}_{safe_armor}.hd2irpack.zip"
+    with zipfile.ZipFile(irpack_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mod_group.json", mod_group_bytes)
+        for rel_p in sorted(irpack_files.keys()):
+            zf.writestr(rel_p, irpack_files[rel_p])
+
+    res.irpack_zip_path = irpack_path
+    res.logs.append(f"Wrote IAS companion package: {irpack_path} ({len(irpack_files) + 1} files)")
+
+    # ── 5. Self-validate with IAS's own native C++ validator DLL & companion assembly compiler! ──
+    val = validate_irpack_with_ias_dll(cfg, irpack_path, ias_patch_dir=ias_patch_dir)
+    res.validation = val
+    if val.get("ok"):
+        res.ok = True
+        res.logs.append(
+            f"IAS C++ DLL & Assembly validation PASSED: profiles={val.get('profiles')}, "
+            f"assemblies={val.get('assemblies')}, checked_units={val.get('checked_units')}, "
+            f"domains={val.get('owned_domains')}, physics={val.get('status', {}).get('physics_configs')}"
+        )
+    elif val.get("skipped"):
+        res.ok = True
+        res.logs.append(f"IAS C++ DLL validation skipped: {val.get('reason')}")
+    else:
+        res.ok = False
+        res.logs.append(f"IAS C++ DLL validation FAILED: {val.get('error')}")
+
+    return res

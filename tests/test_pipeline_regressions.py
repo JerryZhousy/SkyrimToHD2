@@ -1,0 +1,652 @@
+"""Regression tests for MO2 discovery, BodySlide, skeleton/armpit smoothing, IAS diffeomorphism, preview Z-buffer, and CLI/config."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+import numpy as np
+from PIL import Image
+
+from skyrim_to_hd2.bodyslide import DiffCache, _parse_weight_fraction, find_outfit_slidersets
+from skyrim_to_hd2.cli import _build_parser, _load_or_make_config
+from skyrim_to_hd2.config import ProjectConfig
+from skyrim_to_hd2.hd2_base_mod import _is_material_pack_dir_name
+from skyrim_to_hd2.hd2_base_ias_rig import (
+    _apply_spatial_physics_weights,
+    _lock_garment_armpit_weights_to_skin,
+    _synchronize_girdle_and_strip_sockets,
+    build_base_mod_ias_custom_rig,
+    eval_feminine_ias_diffeomorphism,
+    eval_feminine_ias_normals,
+)
+from skyrim_to_hd2.ias_exporter import murmur32_hd2, stabilize_unit_lod_and_culling_bounds
+from skyrim_to_hd2.mo2 import _apply_weight_variant, _is_ignored_nif, _nif_weight_suffix, parse_esp_outfit_variants
+from skyrim_to_hd2.nif_reader import NifFile, NifShader, NifShape
+from skyrim_to_hd2.preview import _render_panel
+from skyrim_to_hd2.selector import apply_outfit_texture_selection, find_sibling_texture_variants
+from skyrim_to_hd2.skeleton import (
+    SkyrimSkeleton,
+    _dqs_skin,
+    align_shape_to_skeleton,
+    smooth_armpit_weight_cliffs,
+)
+
+
+def _dummy_skeleton() -> SkyrimSkeleton:
+    mats: dict[str, np.ndarray] = {}
+    parents: dict[str, str | None] = {}
+    positions = {
+        "NPC Pelvis [Pelv]": [0.0, 0.0, 68.0],
+        "NPC Spine2 [Spn2]": [0.0, -5.0, 92.0],
+        "NPC Head [Head]": [0.0, 0.0, 120.0],
+        "NPC L Clavicle [LClv]": [-2.0, 0.0, 108.0],
+        "NPC L UpperArm [LUar]": [-13.0, -5.0, 106.0],
+        "NPC L UpperarmTwist1 [LUt1]": [-13.0, -5.0, 106.0],
+        "NPC R Clavicle [RClv]": [2.0, 0.0, 108.0],
+        "NPC R UpperArm [RUar]": [13.0, -5.0, 106.0],
+    }
+    for name, pos in positions.items():
+        m = np.eye(4, dtype=np.float64)
+        m[:3, 3] = pos
+        mats[name] = m
+        parents[name] = None
+    nf = NifFile("dummy.nif", 12, 100, {}, {}, [])
+    return SkyrimSkeleton(nf, mats, parents)
+
+
+class TestMo2AndBodySlideRegressions(unittest.TestCase):
+    def test_is_ignored_nif_does_not_exclude_female_folder(self) -> None:
+        self.assertFalse(_is_ignored_nif(Path(r"C:\MO2\mods\Test\meshes\armor\set\female\jacket_1.nif")))
+        self.assertFalse(_is_ignored_nif(Path("meshes/armor/set/female/dress_1.nif")))
+        self.assertTrue(_is_ignored_nif(Path(r"C:\MO2\mods\Test\meshes\armor\set\male\jacket_1.nif")))
+        self.assertTrue(_is_ignored_nif(Path("meshes/armor/set/male/jacket_1.nif")))
+        self.assertTrue(_is_ignored_nif(Path(r"meshes\armor\set\jacket_gnd.nif")))
+        self.assertTrue(_is_ignored_nif(Path(r"meshes\armor\set\1stpersonjacket.nif")))
+
+    def test_continuous_weight_nif_suffix_normalization(self) -> None:
+        self.assertEqual(_nif_weight_suffix("0"), "0")
+        self.assertEqual(_nif_weight_suffix("1"), "1")
+        self.assertEqual(_nif_weight_suffix("100"), "1")
+        self.assertEqual(_nif_weight_suffix("50"), "1")
+        self.assertEqual(_nif_weight_suffix("20"), "0")
+        self.assertEqual(_nif_weight_suffix("0.25"), "0")
+        self.assertEqual(_nif_weight_suffix("0.75"), "1")
+        self.assertEqual(_apply_weight_variant("meshes\\armor\\jacket_1.nif", "20")[0], "meshes\\armor\\jacket_0.nif")
+        self.assertAlmostEqual(_parse_weight_fraction("50"), 0.5)
+        self.assertAlmostEqual(_parse_weight_fraction("1"), 1.0)
+        self.assertAlmostEqual(_parse_weight_fraction("0"), 0.0)
+
+    def test_find_outfit_slidersets_keeps_female_output_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "CalienteTools" / "BodySlide" / "SliderSets"
+            sdir.mkdir(parents=True)
+            osp = sdir / "test.osp"
+            osp.write_text(
+                "<SliderSetInfo version='1'>"
+                "<SliderSet name='FemaleDress'><DataFolder>D</DataFolder><SourceFile>d.nif</SourceFile>"
+                "<OutputPath>meshes\\armor\\mod\\female</OutputPath><OutputFile>dress</OutputFile></SliderSet>"
+                "<SliderSet name='MaleArmor'><DataFolder>M</DataFolder><SourceFile>m.nif</SourceFile>"
+                "<OutputPath>meshes\\armor\\mod\\male</OutputPath><OutputFile>cuirass</OutputFile></SliderSet>"
+                "</SliderSetInfo>",
+                encoding="utf-8",
+            )
+            sets = find_outfit_slidersets(Path(tmp))
+            names = [s.name for s in sets]
+            self.assertIn("FemaleDress", names)
+            self.assertNotIn("MaleArmor", names)
+
+    def test_osd_and_bsd_binary_diff_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            osd_p = Path(tmp) / "test.osd"
+            block_nm = b"TestMorph"
+            rec = struct.pack("<Hfff", 3, 1.5, -2.0, 0.25)
+            osd_p.write_bytes(b"\x00DSO" + struct.pack("<II", 1, 1) + bytes([len(block_nm)]) + block_nm + struct.pack("<H", 1) + rec)
+
+            bsd_p = Path(tmp) / "test.bsd"
+            bsd_p.write_bytes(b"BSD\x00" + struct.pack("<II", 1, 1) + rec)
+
+            dc = DiffCache()
+            blocks = dc.load_osd(osd_p)
+            self.assertIn("TestMorph", blocks)
+            self.assertEqual(int(blocks["TestMorph"]["i"][0]), 3)
+            self.assertAlmostEqual(float(blocks["TestMorph"]["dx"][0]), 1.5, places=5)
+
+            bsd_arr = dc.load_bsd(bsd_p)
+            self.assertEqual(len(bsd_arr), 1)
+            self.assertAlmostEqual(float(bsd_arr["dy"][0]), -2.0, places=5)
+
+
+class TestSkeletonAndArmpitSmoothing(unittest.TestCase):
+    def test_align_shape_to_skeleton_keeps_40_unit_guard(self) -> None:
+        skel = _dummy_skeleton()
+        # LE-style head already at z=120 with identity inv_bind MUST NOT be lifted to z=240
+        verts_world = np.array([[0.0, 0.0, 118.0], [1.0, 0.0, 122.0]], dtype=np.float64)
+        sh = NifShape(
+            name="HeadLE",
+            source_nif="head.nif",
+            vertices=verts_world.copy(),
+            normals=np.tile([[0.0, 1.0, 0.0]], (2, 1)),
+            uvs=np.zeros((2, 2)),
+            triangles=np.zeros((0, 3), dtype=np.int32),
+            colors=None,
+            bone_names=["NPC Head [Head]"],
+            bone_indices=np.array([[0, -1, -1, -1], [0, -1, -1, -1]], dtype=np.int32),
+            bone_weights=np.array([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            shader=NifShader(),
+            bone_inv_binds=[np.eye(4, dtype=np.float64)],
+        )
+        align_shape_to_skeleton(sh, skel)
+        np.testing.assert_allclose(sh.vertices, verts_world, atol=1e-6)
+
+        # CharGen bone-local eyes near z=0 SHOULD be lifted to z=120
+        sh_local = NifShape(
+            name="EyesLocal",
+            source_nif="eyes.nif",
+            vertices=np.array([[0.0, 2.0, 0.0], [1.0, 2.0, 0.5]], dtype=np.float64),
+            normals=np.tile([[0.0, 1.0, 0.0]], (2, 1)),
+            uvs=np.zeros((2, 2)),
+            triangles=np.zeros((0, 3), dtype=np.int32),
+            colors=None,
+            bone_names=["NPC Head [Head]"],
+            bone_indices=np.array([[0, -1, -1, -1], [0, -1, -1, -1]], dtype=np.int32),
+            bone_weights=np.array([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            shader=NifShader(),
+            bone_inv_binds=[np.eye(4, dtype=np.float64)],
+        )
+        align_shape_to_skeleton(sh_local, skel)
+        self.assertAlmostEqual(float(sh_local.vertices[:, 2].mean()), 120.25, places=4)
+
+    def test_smooth_armpit_weight_cliffs_feathers_jump_and_leaves_clean_mesh_untouched(self) -> None:
+        skel = _dummy_skeleton()
+        # 5-vertex strip right under left armpit (near [-13, -5, 106]) with a sharp 0.90 Spine2 -> 0.90 UpperArm cliff
+        verts = np.array([
+            [-11.0, -3.0, 97.0],
+            [-11.5, -3.0, 97.0],
+            [-12.0, -3.5, 96.5],
+            [-12.5, -4.0, 96.0],
+            [-13.0, -4.5, 95.5],
+            [-11.5, -2.0, 98.0],
+        ], dtype=np.float64)
+        tris = np.array([[0, 1, 5], [1, 2, 5], [2, 3, 5], [3, 4, 5]], dtype=np.int32)
+        bi = np.tile(np.array([[0, 1, -1, -1]], dtype=np.int32), (6, 1))
+        bw_cliff = np.array([
+            [0.95, 0.05, 0.0, 0.0],
+            [0.90, 0.10, 0.0, 0.0],
+            [0.10, 0.90, 0.0, 0.0],
+            [0.05, 0.95, 0.0, 0.0],
+            [0.05, 0.95, 0.0, 0.0],
+            [0.85, 0.15, 0.0, 0.0],
+        ], dtype=np.float32)
+        sh = NifShape(
+            name="JacketTest",
+            source_nif="jacket.nif",
+            vertices=verts,
+            normals=np.tile([[0.0, 1.0, 0.0]], (6, 1)),
+            uvs=np.zeros((6, 2)),
+            triangles=tris,
+            colors=None,
+            bone_names=["NPC Spine2 [Spn2]", "NPC L UpperarmTwist1 [LUt1]"],
+            bone_indices=bi.copy(),
+            bone_weights=bw_cliff.copy(),
+            shader=NifShader(),
+        )
+        n_mod = smooth_armpit_weight_cliffs(sh, skel)
+        self.assertGreater(n_mod, 0)
+        # Edge (1, 2) originally jumped by 0.80; after feathering it must be far smoother
+        arm_w = np.where(sh.bone_indices == 1, sh.bone_weights, 0.0).sum(axis=1)
+        self.assertLess(abs(float(arm_w[1] - arm_w[2])), 0.45)
+        # Weights still normalized to 1.0
+        np.testing.assert_allclose(sh.bone_weights.sum(axis=1), 1.0, atol=1e-4)
+
+        # Clean smooth mesh (every edge has |delta_w| <= 0.25 < 0.35) MUST remain untouched
+        bw_smooth = np.array([
+            [0.80, 0.20, 0.0, 0.0],
+            [0.70, 0.30, 0.0, 0.0],
+            [0.60, 0.40, 0.0, 0.0],
+            [0.50, 0.50, 0.0, 0.0],
+            [0.40, 0.60, 0.0, 0.0],
+            [0.60, 0.40, 0.0, 0.0],
+        ], dtype=np.float32)
+        sh_clean = NifShape(
+            name="CleanMesh",
+            source_nif="clean.nif",
+            vertices=verts,
+            normals=np.tile([[0.0, 1.0, 0.0]], (6, 1)),
+            uvs=np.zeros((6, 2)),
+            triangles=tris,
+            colors=None,
+            bone_names=["NPC Spine2 [Spn2]", "NPC L UpperarmTwist1 [LUt1]"],
+            bone_indices=bi.copy(),
+            bone_weights=bw_smooth.copy(),
+            shader=NifShader(),
+        )
+        self.assertEqual(smooth_armpit_weight_cliffs(sh_clean, skel), 0)
+        np.testing.assert_array_equal(sh_clean.bone_weights, bw_smooth)
+
+    def test_dqs_skin_rigid_translation_and_rotation(self) -> None:
+        v = np.array([[1.0, 2.0, 3.0]], dtype=np.float64)
+        n = np.array([[0.0, 1.0, 0.0]], dtype=np.float64)
+        M = np.eye(4, dtype=np.float64)
+        M[:3, :3] = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        M[:3, 3] = [10.0, -5.0, 2.0]
+        vp, np_ = _dqs_skin(v, n, np.array([[0, -1, -1, -1]]), np.array([[1.0, 0.0, 0.0, 0.0]]), np.array([M]))
+        np.testing.assert_allclose(vp[0], [8.0, -4.0, 5.0], atol=1e-6)
+        np.testing.assert_allclose(np_[0], [-1.0, 0.0, 0.0], atol=1e-6)
+
+
+class TestBaseModIasRigAndPreview(unittest.TestCase):
+    def test_diffeomorphism_rigid_regions_and_skirt_physics_weights(self) -> None:
+        # Head (z>1.59) and boot sole (z<=0.18) must translate rigidly without local distortion
+        head_pts = np.array([[0.0, 0.0, 1.65], [0.05, 0.03, 1.72]], dtype=np.float64)
+        head_out = eval_feminine_ias_diffeomorphism(head_pts, z_ground_shift=0.05, posture_strength=1.0)
+        np.testing.assert_allclose(head_out[:, 0], head_pts[:, 0], atol=1e-4)
+        np.testing.assert_allclose(head_out[:, 2], head_pts[:, 2] + 0.05, atol=1e-6)
+
+        sole_pts = np.array([[-0.18, 0.0, 0.05], [-0.18, 0.10, 0.12]], dtype=np.float64)
+        sole_out = eval_feminine_ias_diffeomorphism(sole_pts, z_ground_shift=0.02, posture_strength=1.0)
+        # Rigid distance preserved inside sole zone
+        self.assertAlmostEqual(
+            float(np.linalg.norm(sole_out[1] - sole_out[0])),
+            float(np.linalg.norm(sole_pts[1] - sole_pts[0])),
+            places=5,
+        )
+
+        nrms = eval_feminine_ias_normals(head_pts, np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]), 0.05, 1.0)
+        np.testing.assert_allclose(np.linalg.norm(nrms, axis=1), 1.0, atol=1e-5)
+
+        # Build synthetic 63-bone source block and verify skirt chains receive real non-zero weights!
+        names = [
+            "root", "boss", "hips", "spine1", "spine2", "chest", "neck", "head",
+            "l_shoulder", "r_shoulder", "l_elbow", "r_elbow", "l_hand", "r_hand",
+            "l_thigh", "r_thigh", "l_knee", "r_knee", "l_foot", "r_foot",
+        ] + [f"extra_{i}" for i in range(43)]
+        pos_map = {
+            "root": (0, 0, 0), "boss": (0, -0.02, 0.97), "hips": (0, 0, 0.98),
+            "spine1": (0, 0, 1.08), "spine2": (0, 0, 1.20), "chest": (0, 0, 1.32),
+            "neck": (0, 0, 1.50), "head": (0, 0, 1.62),
+            "l_shoulder": (-0.21, 0, 1.44), "r_shoulder": (0.21, 0, 1.44),
+            "l_elbow": (-0.48, 0, 1.32), "r_elbow": (0.48, 0, 1.32),
+            "l_hand": (-0.74, 0, 1.20), "r_hand": (0.74, 0, 1.20),
+            "l_thigh": (-0.11, 0, 0.92), "r_thigh": (0.11, 0, 0.92),
+            "l_knee": (-0.15, 0, 0.50), "r_knee": (0.15, 0, 0.50),
+            "l_foot": (-0.19, 0, 0.10), "r_foot": (0.19, 0, 0.10),
+        }
+        buf = bytearray(63 * 120)
+        for idx, nm in enumerate(names):
+            px, py, pz = pos_map.get(nm, (0.0, 0.0, 0.0))
+            struct.pack_into("<12f", buf, idx * 120 + 72, 1, 0, 0, px, 0, 1, 0, py, 0, 0, 1, pz)
+
+        cfg = ProjectConfig()
+        rig = build_base_mod_ias_custom_rig(cfg, bytes(buf), names, min_sole_z=0.0, has_boots=True)
+        hips_h = murmur32_hd2("hips")
+        chest_h = murmur32_hd2("chest")
+        extra_by_name = {eb.name: eb for eb in rig.extra_bones}
+
+        pts_test = np.array([
+            extra_by_name["phys_breast_l"].world_pos + np.array([0.0, 0.02, 0.0]),
+            extra_by_name["phys_butt_r"].world_pos + np.array([0.0, -0.02, 0.0]),
+            extra_by_name["phys_skirt_l"].world_pos + np.array([-0.03, 0.0, -0.02]),
+            extra_by_name["phys_skirt_r"].world_pos + np.array([+0.03, 0.0, -0.02]),
+        ], dtype=np.float64)
+        mh = np.array([
+            [chest_h, -1, -1, -1],
+            [hips_h, -1, -1, -1],
+            [hips_h, -1, -1, -1],
+            [hips_h, -1, -1, -1],
+        ], dtype=np.int64)
+        mw = np.array([[1.0, 0.0, 0.0, 0.0]] * 4, dtype=np.float64)
+        out_h, out_w = _apply_spatial_physics_weights(pts_test, mh, mw, is_helmet=False, rig=rig)
+        # Every vertex's quantized k/2048 weights must sum strictly to 1.0
+        np.testing.assert_allclose(out_w.sum(axis=1), 1.0, atol=1e-6)
+        # Verify breast, butt, AND skirt L/R all received non-zero physics weights!
+        self.assertIn(extra_by_name["phys_breast_l"].name_hash, out_h[0])
+        self.assertIn(extra_by_name["phys_butt_r"].name_hash, out_h[1])
+        self.assertIn(extra_by_name["phys_skirt_l"].name_hash, out_h[2])
+        self.assertIn(extra_by_name["phys_skirt_r"].name_hash, out_h[3])
+
+    def test_preview_zbuffer_exact_occlusion(self) -> None:
+        # Two overlapping triangles: RED in front (y=-1 in source coords), BLUE behind (y=+1),
+        # deliberately ordered RED first so naive painter's without Z-buffer would fail if unsorted.
+        verts = np.array([
+            [-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [0.0, -1.0, 1.0],  # front (closer to -Y camera)
+            [-1.0, +1.0, -1.0], [1.0, +1.0, -1.0], [0.0, +1.0, 1.0],  # back
+        ], dtype=np.float64)
+        tris = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+        cols = np.array([[255.0, 0.0, 0.0], [0.0, 0.0, 255.0]], dtype=np.float32)
+        img = _render_panel(verts, tris, cols, "front", 120, 120, coord_mode="source")
+        self.assertIsInstance(img, Image.Image)
+        arr = np.array(img)
+        center_px = arr[65, 60]
+        # Front red triangle must cleanly occlude back blue triangle
+        self.assertGreater(int(center_px[0]), 150)
+        self.assertLess(int(center_px[2]), 20)
+
+
+class TestConfigAndCli(unittest.TestCase):
+    def test_config_json_roundtrip(self) -> None:
+        cfg = ProjectConfig()
+        cfg.name = "unit_test_mod"
+        cfg.body.preset = "hd2_mod"
+        cfg.body.base_hd2_mod = "milltina"
+        cfg.rig.ias_posture_strength = 1.25
+        with tempfile.TemporaryDirectory() as tmp:
+            p = cfg.save(Path(tmp) / "cfg.json")
+            loaded = ProjectConfig.load(p)
+        self.assertEqual(loaded.name, "unit_test_mod")
+        self.assertEqual(loaded.body.preset, "hd2_mod")
+        self.assertEqual(loaded.body.base_hd2_mod, "milltina")
+        self.assertAlmostEqual(loaded.rig.ias_posture_strength, 1.25)
+
+    def test_cli_inspect_preserves_config_body_preset_and_accepts_hd2_mod(self) -> None:
+        parser = _build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ProjectConfig()
+            cfg.body.preset = "erin"
+            cfg_p = cfg.save(Path(tmp) / "erin.json")
+            args = parser.parse_args(["inspect", "-c", str(cfg_p)])
+            loaded = _load_or_make_config(args)
+            self.assertEqual(loaded.body.preset, "erin")
+
+        args_init = parser.parse_args([
+            "init-config", "-o", "dummy.json", "--body", "hd2_mod", "--base-hd2-mod", "milltina",
+        ])
+        cfg_init = _load_or_make_config(args_init)
+        self.assertEqual(cfg_init.body.preset, "hd2_mod")
+        self.assertEqual(cfg_init.body.base_hd2_mod, "milltina")
+        self.assertEqual(cfg_init.body.weight, "100")
+        self.assertEqual(cfg_init.outfit.weight, "100")
+
+    def test_default_weight_is_100_and_material_pack_suffixes(self) -> None:
+        from skyrim_to_hd2.bodyslide import resolve_preset
+        from skyrim_to_hd2.mo2 import Mo2Vfs
+
+        cfg = ProjectConfig()
+        self.assertEqual(cfg.body.preset, "hd2_mod")
+        self.assertEqual(cfg.body.base_hd2_mod, "milltina lune eclipse 替换dp-8 换弹中_AR693388")
+        self.assertEqual(cfg.body.bodyslide_preset, "Milltina Lune Eclipse")
+        self.assertEqual(cfg.body.weight, "100")
+        self.assertEqual(cfg.outfit.weight, "100")
+        self.assertEqual(cfg.preview.width, 720)
+        self.assertEqual(cfg.preview.height, 720)
+        self.assertEqual(_nif_weight_suffix("100"), "1")
+        self.assertAlmostEqual(_parse_weight_fraction("100"), 1.0)
+        # Repo built-in preset must resolve even with an empty MO2 root
+        cfg_nomo2 = ProjectConfig()
+        cfg_nomo2.paths.mo2_root = ""
+        pr_mill = resolve_preset("Milltina Lune Eclipse", Mo2Vfs(cfg_nomo2))
+        self.assertIsNotNone(pr_mill)
+        self.assertIn("BreastsFantasy", pr_mill.big)
+
+        # Loading a non-hd2_mod preset without base_hd2_mod must clear default base_hd2_mod
+        erin_cfg = ProjectConfig.from_dict({"body": {"preset": "erin"}})
+        self.assertEqual(erin_cfg.body.preset, "erin")
+        self.assertEqual(erin_cfg.body.base_hd2_mod, "")
+
+        self.assertTrue(_is_material_pack_dir_name("MyMod-材质包", "MyMod"))
+        self.assertTrue(_is_material_pack_dir_name("MyMod-material", "MyMod"))
+        self.assertTrue(_is_material_pack_dir_name("MyMod-materials", "MyMod"))
+        self.assertTrue(_is_material_pack_dir_name("MyMod_material", "MyMod"))
+        self.assertTrue(_is_material_pack_dir_name("MyMod-material-white", "MyMod"))
+        self.assertFalse(_is_material_pack_dir_name("OtherMod-material", "MyMod"))
+
+    def test_cli_full_step_flags_and_preserves_config_when_omitted(self) -> None:
+        parser = _build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ProjectConfig()
+            cfg.body.include_hands = False
+            cfg.head.head_scale = 1.19
+            cfg.materials.max_texture_size = 1024
+            cfg.rig.ias_breast_butt_physics = False
+            cfg_p = cfg.save(Path(tmp) / "custom.json")
+
+            # Omitting optional flags must NOT clobber config.json values
+            args_min = parser.parse_args(["build", "-c", str(cfg_p)])
+            loaded_min = _load_or_make_config(args_min)
+            self.assertFalse(loaded_min.body.include_hands)
+            self.assertAlmostEqual(loaded_min.head.head_scale, 1.19)
+            self.assertEqual(loaded_min.materials.max_texture_size, 1024)
+            self.assertFalse(loaded_min.rig.ias_breast_butt_physics)
+
+        # Explicit step overrides across Steps 1-7
+        args_full = parser.parse_args([
+            "build",
+            "--body", "erin",
+            "--no-hands",
+            "--no-feet",
+            "--cull-hidden-body",
+            "--weight", "50",
+            "--head-scale", "1.15",
+            "--skip-mouth",
+            "--exclude-nifs", "Overlay_1", "Cloak_1",
+            "--toggleable-parts", "jacket", "belt",
+            "--texture-override", "Top_1=esp:AltTopAA",
+            "--ias-scale", "1.05",
+            "--no-twist-bones",
+            "--max-texture-size", "4096",
+            "--flip-normal-green",
+            "--no-lift-sole",
+            "--preview-size", "640",
+        ])
+        cfg_full = _load_or_make_config(args_full)
+        self.assertEqual(cfg_full.body.preset, "erin")
+        self.assertEqual(cfg_full.body.base_hd2_mod, "")
+        self.assertFalse(cfg_full.body.include_hands)
+        self.assertFalse(cfg_full.body.include_feet)
+        self.assertTrue(cfg_full.body.cull_hidden_triangles)
+        self.assertEqual(cfg_full.body.weight, "50")
+        self.assertAlmostEqual(cfg_full.head.head_scale, 1.15)
+        self.assertTrue(cfg_full.head.skip_mouth_interior)
+        self.assertEqual(cfg_full.outfit.exclude_nifs, ["Overlay_1", "Cloak_1"])
+        self.assertEqual(cfg_full.outfit.toggleable_parts, ["jacket", "belt"])
+        self.assertEqual(cfg_full.outfit.texture_overrides, {"Top_1": "esp:AltTopAA"})
+        self.assertAlmostEqual(cfg_full.rig.ias_scale, 1.05)
+        self.assertFalse(cfg_full.rig.ias_preserve_twist_bones)
+        self.assertEqual(cfg_full.materials.max_texture_size, 4096)
+        self.assertTrue(cfg_full.materials.flip_normal_green)
+        self.assertFalse(cfg_full.hd2.lift_sole_to_ground)
+        self.assertEqual(cfg_full.preview.width, 640)
+        self.assertEqual(cfg_full.preview.height, 640)
+
+        # New query & wizard commands parse cleanly
+        for cmd_argv in (
+            ["list-outfits", "--filter", "dark"],
+            ["list-jslots", "--filter", "erin"],
+            ["select", "--full", "-o", "out.json"],
+            ["wizard", "-o", "out.json"],
+            ["interactive", "-o", "out.json"],
+        ):
+            self.assertIsNotNone(parser.parse_args(cmd_argv))
+
+    def test_esp_txst_and_subfolder_same_nif_variants(self) -> None:
+        from skyrim_to_hd2.mo2 import Mo2Vfs
+
+        def _sub(tag: str, payload: bytes) -> bytes:
+            return tag.encode("ascii") + struct.pack("<H", len(payload)) + payload
+
+        def _rec(sig: str, fid: int, subs: list[bytes]) -> bytes:
+            body = b"".join(subs)
+            return sig.encode("ascii") + struct.pack("<IIIII", len(body), 0, fid, 0, 0) + body
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = Path(tmp) / "TestOutfitMod"
+            tex_root = mod / "textures" / "TestOutfit"
+            (tex_root / "2").mkdir(parents=True)
+            def_diff = tex_root / "top.dds"
+            alt_diff = tex_root / "2" / "top.dds"
+            alt_nrm = tex_root / "2" / "top_n.dds"
+            other_garment = tex_root / "shoes01.dds"
+            for p in (def_diff, alt_diff, alt_nrm, other_garment):
+                p.write_bytes(b"DDS ")
+
+            # Mixed folder must NOT treat unrelated shoes01.dds as variant of top.dds,
+            # while subfolder 2/top.dds MUST be discovered.
+            sib_vars = find_sibling_texture_variants(def_diff)
+            self.assertIn("2/top", sib_vars)
+            self.assertNotIn("shoes01", sib_vars)
+
+            # Build synthetic ESP with TXST + ARMA sharing the same Top_1.nif
+            txst_rec = _rec(
+                "TXST",
+                0x00001001,
+                [
+                    _sub("EDID", b"TestTopAltTXST\x00"),
+                    _sub("TX00", b"TestOutfit\\2\\top.dds\x00"),
+                    _sub("TX01", b"TestOutfit\\2\\top_n.dds\x00"),
+                ],
+            )
+            sname = b"TopShape"
+            mo3s = struct.pack("<II", 1, len(sname)) + sname + struct.pack("<II", 0x00001001, 0)
+            arma_rec = _rec(
+                "ARMA",
+                0x00002001,
+                [
+                    _sub("EDID", b"TestTopAltAA\x00"),
+                    _sub("MOD3", b"Armor\\TestOutfit\\Top_1.nif\x00"),
+                    _sub("MO3S", mo3s),
+                ],
+            )
+            esp_path = mod / "TestOutfit.esp"
+            esp_path.write_bytes(txst_rec + arma_rec)
+
+            esp_vars = parse_esp_outfit_variants(esp_path)
+            self.assertEqual(len(esp_vars), 1)
+            self.assertEqual(esp_vars[0].arma_edid, "TestTopAltAA")
+            self.assertEqual(esp_vars[0].shape_textures["TopShape"][0], "textures\\TestOutfit\\2\\top.dds")
+
+            cfg = ProjectConfig()
+            cfg.paths.mo2_root = tmp
+            cfg.outfit.mod_dir = str(mod)
+            cfg.outfit.texture_overrides = {"Top_1": "esp:TestTopAltAA"}
+            vfs = Mo2Vfs(cfg)
+            sh = NifShape(
+                name="TopShape",
+                source_nif="Armor\\TestOutfit\\Top_1.nif",
+                vertices=np.zeros((3, 3)),
+                normals=np.zeros((3, 3)),
+                uvs=np.zeros((3, 2)),
+                triangles=np.array([[0, 1, 2]], dtype=np.int32),
+                colors=None,
+                bone_names=[],
+                bone_indices=np.zeros((3, 4), dtype=np.int32),
+                bone_weights=np.zeros((3, 4), dtype=np.float32),
+                shader=NifShader(textures=[str(def_diff), ""]),
+            )
+            note = apply_outfit_texture_selection(sh, "Top_1", cfg, vfs)
+            self.assertIsNotNone(note)
+            self.assertTrue(sh.shader.textures[0].lower().endswith("2\\top.dds"))
+            self.assertTrue(sh.shader.textures[1].lower().endswith("2\\top_n.dds"))
+
+    def test_stabilize_unit_lod_and_culling_bounds_reanchors_floor_bvs(self) -> None:
+        # Build a minimal Stingray Unit TOC with a 144B LODGroup (step0_max=1.0, tiny floor BV at node 2)
+        # + 4 TransformInfo nodes (0: root, 1: hips, 2: floor_cull, 3: head) + 1 MeshInfo record
+        lod_off = 160
+        lg = bytearray(144)
+        struct.pack_into("<II", lg, 0, 1, 8)
+        struct.pack_into("<IIIIII", lg, 8, 257, 207339792, 0, 1, 1, 28)
+        struct.pack_into("<I", lg, 32, 44)  # bv_rel_off = 44 -> lg + 52
+        struct.pack_into("<ffII", lg, 36, 1.0, 0.0, 1, 0)  # step0_max = 1.0
+        struct.pack_into("<7fIfII", lg, 52, -0.17, -0.13, -0.19, 0.17, 0.13, 0.19, 0.24, 2, 1.0, 0, 0xFFFFFFFF)
+
+        t_off = lod_off + len(lg)
+        ncnt = 4
+        t_buf = bytearray(16 + ncnt * 136)
+        struct.pack_into("<4I", t_buf, 0, ncnt, 0, 0, 0)
+        hashes = [1, murmur32_hd2("hips"), 0x800B8EA2, murmur32_hd2("head")]
+        for i, h in enumerate(hashes):
+            struct.pack_into("<9f3f3ff", t_buf, 16 + i * 64, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0)
+            struct.pack_into("<16f", t_buf, 16 + ncnt * 64 + i * 64, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+            struct.pack_into("<HH", t_buf, 16 + ncnt * 128 + i * 4, 0 if i == 0 else 1, 0)
+            struct.pack_into("<I", t_buf, 16 + ncnt * 132 + i * 4, h)
+
+        m_off = t_off + len(t_buf)
+        m_buf = bytearray(8 + 64)
+        struct.pack_into("<II", m_buf, 0, 1, 8)
+        struct.pack_into("<7f", m_buf, 8 + 8, -0.1, -0.1, -0.1, 0.1, 0.1, 0.1, 0.2)
+
+        toc = bytearray(lod_off) + lg + t_buf + m_buf
+        struct.pack_into("<I", toc, 0x2C, 10800438)
+        struct.pack_into("<I", toc, 0x30, lod_off)
+        struct.pack_into("<I", toc, 0x34, t_off)
+        struct.pack_into("<I", toc, 0x64, m_off)
+
+        fixed_body = stabilize_unit_lod_and_culling_bounds(bytes(toc), prefer_head=False)
+        self.assertEqual(len(fixed_body), len(toc))
+        self.assertGreaterEqual(struct.unpack_from("<f", fixed_body, lod_off + 36)[0], 10000.0)
+        bv_body = struct.unpack_from("<7fIf", fixed_body, lod_off + 52)
+        self.assertEqual(bv_body[7], 1)  # re-anchored onto `hips` (node 1)
+        self.assertLessEqual(bv_body[2], -1.60)
+        self.assertGreaterEqual(bv_body[5], 1.60)
+        cb_body = struct.unpack_from("<7f", fixed_body, m_off + 16)
+        self.assertGreaterEqual(cb_body[5], 2.50)
+
+        fixed_head = stabilize_unit_lod_and_culling_bounds(bytes(toc), prefer_head=True)
+        bv_head = struct.unpack_from("<7fIf", fixed_head, lod_off + 52)
+        self.assertEqual(bv_head[7], 3)  # re-anchored onto `head` (node 3)
+
+    def test_synchronize_girdle_and_strip_sockets_eliminates_seesaw_and_matches_layers(self) -> None:
+        chest_h = murmur32_hd2("chest")
+        spine1_h = murmur32_hd2("spine1")
+        l_sh_h = murmur32_hd2("l_shoulder")
+        sup_mg_h = murmur32_hd2("support_mg")
+        intel_h = murmur32_hd2("attach_intelpad")
+
+        # Point 0: skin at (-0.115, -0.02, 1.46) originally weighted to `chest + support_mg`
+        # Point 1: puffy jacket directly above (-0.118, -0.04, 1.46) originally mis-weighted 95% to `l_shoulder`!
+        # Point 2: arm-body seam (-0.220, -0.03, 1.40) weighted 100% to `l_shoulder`
+        # Point 3: waist point (0.10, -0.14, 1.12) weighted to `attach_intelpad`
+        pts = np.array([
+            [-0.115, -0.02, 1.46],
+            [-0.118, -0.04, 1.46],
+            [-0.220, -0.03, 1.40],
+            [+0.100, -0.14, 1.12],
+        ], dtype=np.float64)
+        mh = np.array([
+            [chest_h, sup_mg_h, -1, -1],
+            [l_sh_h, chest_h, -1, -1],
+            [l_sh_h, -1, -1, -1],
+            [intel_h, -1, -1, -1],
+        ], dtype=np.int64)
+        mw = np.array([
+            [0.55, 0.45, 0.0, 0.0],
+            [0.95, 0.05, 0.0, 0.0],
+            [1.00, 0.00, 0.0, 0.0],
+            [1.00, 0.00, 0.0, 0.0],
+        ], dtype=np.float64)
+
+        oh, ow = _synchronize_girdle_and_strip_sockets(pts, mh, mw)
+        # Zero equipment socket hashes remain anywhere
+        self.assertFalse(np.any((oh == sup_mg_h) & (ow > 0)))
+        self.assertFalse(np.any((oh == intel_h) & (ow > 0)))
+        self.assertTrue(np.any((oh[3] == spine1_h) & (ow[3] > 0.99)))
+
+        # Medial points 0 & 1 (`|X| < 0.125 m`) have ZERO `l_shoulder` seesaw weight and closely matched chest weights
+        sh_w0 = float(np.sum(ow[0][oh[0] == l_sh_h]))
+        sh_w1 = float(np.sum(ow[1][oh[1] == l_sh_h]))
+        self.assertAlmostEqual(sh_w0, 0.0, places=5)
+        self.assertAlmostEqual(sh_w1, 0.0, places=5)
+        ch_w0 = float(np.sum(ow[0][oh[0] == chest_h]))
+        ch_w1 = float(np.sum(ow[1][oh[1] == chest_h]))
+        self.assertLess(abs(ch_w0 - ch_w1), 0.05)
+
+        # Seam point 2 (`|X| = 0.220 m`) stays 100% `l_shoulder`
+        sh_w2 = float(np.sum(ow[2][oh[2] == l_sh_h]))
+        self.assertAlmostEqual(sh_w2, 1.0, places=5)
+
+        # Skin-to-garment lock locks puffy jacket at (-0.175, -0.04, 1.40) onto underlying skin weights
+        from scipy.spatial import cKDTree
+        s_pts = np.array([[-0.175, -0.02, 1.40]], dtype=np.float64)
+        s_h = np.array([[chest_h, l_sh_h]], dtype=np.int64)
+        s_w = np.array([[0.35, 0.65]], dtype=np.float64)
+        g_pts = np.array([[-0.175, -0.045, 1.40]], dtype=np.float64)
+        g_h = np.array([[l_sh_h, -1]], dtype=np.int64)
+        g_w = np.array([[1.00, 0.0]], dtype=np.float64)
+        lh, lw = _lock_garment_armpit_weights_to_skin(g_pts, None, g_h, g_w, cKDTree(s_pts), s_h, s_w)
+        locked_ch = float(np.sum(lw[0][lh[0] == chest_h]))
+        self.assertAlmostEqual(locked_ch, 0.35, places=3)
+
+
+if __name__ == "__main__":
+    unittest.main()

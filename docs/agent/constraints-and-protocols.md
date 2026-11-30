@@ -1,0 +1,53 @@
+# 底层二进制契约与硬约束事实
+
+最后更新：2026-11-30。本文件属于活文档，仅记录已在真机、C# 源码、Blender `hd2sdk_ce` 与 IAS 原生 DLL 上核实钉死的底层约束。多数约束一旦违反不会抛 Python 异常，只会表现为部署失败或游戏内静默错位。发现新坑或调整二进制协议后必须在同一轮同步更新本文件。
+
+## 1. 天际 NIF、RaceMenu `.jslot` 与 `ErinRace` 动态头模
+
+Skyrim SE (`stream == 100`) 的 `BSTriShape` 与 `NiSkinPartition` 顶点位置恒为 `float32[4]`（16 字节），不能按 `VF_FULLPREC` 标志切成 `float16`。CharGen 导出的 `BSDynamicTriShape` 雕刻顶点位于块尾 `r.end - n_verts * 16`，紧挨其前的 4 字节等于 `n_verts * 16`。LE 资产（如 `ninieyes\eyesfemale3.nif`，`stream == 83`）的 `NiAVObject` 标志段占 4 字节（`u16 flags + u16 unk`），没有旧版 `num_properties` 字段。
+
+CharGen 单骨部件常处于头骨局部原点（`z ≈ 0`），需乘 `skeleton_world[b] @ bone_inv_bind[b]` 搬回世界空间；但部分 LE 风格头模顶点已在 `z ≈ 120` 却带单位阵 `inv_bind`，因此 `skeleton.align_shape_to_skeleton` 必须保留 `abs(shape_z_mean - bone_z_mean) >= 40.0` 天际单位阈值，取消该门槛会把头二次抬高到 `z ≈ 240`。
+
+`.jslot` 脸型几何由五层数据叠加决定：`femaleheadraces.tri` 中的种族基底变形（例如 High Poly Head 以帝国人为底，部分 `.jslot` 预设的雕刻点建立在 `nordrace` 变形之上）、0-based 的 `morphs.default.presets`（必须加 1 后再去匹配 `NoseType1..N`、`LipType1..N`、`EyesType1..N`）、`morphs.default.morphs`（第 12、13 项在 `femaleheadchargen.tri` 内的真实键名是 `LipMoveDown`/`LipMoveUp` 与 `LipMoveIn`/`LipMoveOut`，写成 `LipsIn`/`LipsUp` 会漏掉 `-1.0` 收嘴滑条退化成宽嘴诺德脸）、`morphs.custom` 双向滑条以及 `morphs.sculpt`。加载 `.tri` 必须按 `(role, n_verts)` 与每部件 NIF 严格隔离 `face`/`eyes`/`brows`/`mouth`/`eyelash` 并剔除 `/Male/Beards/` 目录：`EFM\Male\Beards\humanbeardlong14chargen.tri` 恰好同为 `176` 顶点，一旦混入 `EyesFemale`（`176` 顶点）会冲掉 `EFM_Eyes_Height` 眼眶下移变形，导致蓝瞳和 3D 睫毛悬在额头高度。扫描结果缓存于 `_tri_slider_cache_v4.pkl`。
+
+针对 `MuErinRace`（`艾琳种族-Erin Race`），`jslot_head.py` 解析 `ErinRace.esm\morphs.ini` 扩展链与 `SKSE\Plugins\ErinRace\Preset\*.ini`，重建游戏运行时在内存动态分配的虚拟堆 FormID `0xC7FFxx`（含 `3DEyes.nif` + `3DEyeBase.nif` 双层凹面 3D 眼球、`4_0.ini` 的 `#2F1717` 3D 睫毛染色与 `.ec` 肤质），过滤运行时隐藏的 `EmoEyes*`、`Erinicon_*`、`Erin_AnimeNose` 表情网格与 `VirtualBody`/`VirtualHead`/`VirtualGround` 碰撞体，并将 648 根细丝组成的 `BrowsHighpoly.nif` 切换为同 UV 连续眉卡 `Brows.nif` 以消除二值镂空断眉。头模围绕 `NPC Head [Head]` 按 `head.head_scale * jslot_head_scale` 做蒙皮权重缩放时，必须同步缩放头部附属 SMP 物理骨的世界坐标原点，并将颈底边界锁死在 `1.0x` 后交由 `align_head_to_body_neck` 在 360° 斜向开边界上焊接顶点并平均法线。
+
+`tintInfo` 遮罩通道严禁使用 `a_ch.min() < 245` 判据：`lips_07.dds`、`BeautyMark_03.dds` 等灰度遮罩经 BC7 压缩后 Alpha 通道会出现 `216` 至 `231` 的压缩噪点。必须按透明背景像素占比 `(a_ch < 128).mean() > 0.50` 识别真正把形状存在 Alpha 的稀疏 Overlay，其余贴图均读取 RGB 均值；深色眼线（RGB 峰值 `< 0.18`，如 `FemaleNordEyeLinerStyle_01.dds`）无论来自哪一路都强制走正片叠底，缺失外部唇膜时回退 `FemaleHeadNord_Lips.dds`，烘焙成品同步输出 512px 核验副本至 `_work\_jslot_baked_face_512.png`。
+
+天际 NIF 发现（`mo2._is_ignored_nif`）与 BodySlide 扫描（`bodyslide.find_outfit_slidersets`）过滤男性目录时必须带前导路径分隔符匹配 `\\male\\` 或 `/male/`，禁止使用裸子串 `"male\\"`，否则会把所有含 `\female\` 子目录的女性服装误滤跳过；使用连续体重配置（如 `weight = "50"`）时，NIF 文件名后缀须先经 `_nif_weight_suffix` 归一为 `"0"` 或 `"1"`，仅在 `bodyslide.py` 变形插值阶段保留连续浮点权重。
+
+## 2. 骨骼重定向、肩臂比例与三角形绕序
+
+天际骨骼世界空间为 `+X` 右、`+Y` 前、`+Z` 上，Source L4D2 空间为 `+X` 左、`-Y` 前、`+Z` 上，两者严格差一个绕 `+Z` 轴的 180° 旋转（行列式 `+1`，不镜像）。天际默认绑定姿态手臂下垂 `65.6°` 且掌心朝内，路线 A 必须在折叠 `UpperarmTwist1/2` 与 `ForearmTwist1/2` 之前，先在原天际骨架上用 DQS 重摆到掌心朝 `-Z`、拇指朝 `+Y` 的水平 T-pose。对 Outfit Studio 在 A-pose 下自动刷权重产生腋下躯干/手臂断崖（单条焊接边两侧 `|Δtorso_w| > 0.35` 且 `|Δarm_w| > 0.35`）的宽松外套，必须在 DQS 抬臂前由 `skeleton.smooth_armpit_weight_cliffs` 仅对肩关节 `18` 天际单位内断崖邻域做局部拉普拉斯权重羽化，避免抬臂后出现 `12~18 cm` 腋下拉丝尖刺，同时保持无断崖网格零改动。路线 A 原生包轨随后由 `align_arms_to_ramune` 按 `Ramune-战术女仆(bill).vpk` 比例（`nx = 0.080`、上臂 `0.165`、小臂 `0.162`、`nz = 0.905`，锁骨与上臂同 `Y/Z`，手腕以外纯刚体平移）平滑重映射手臂，避免 `vpk2patch` 的 `BuildArmScratchPose` 把上臂袖子压皱或把肩头顶成猩猩肩。
+
+Source `.dx90.vtx` 按 Valve 惯例存顺时针 CW 索引，`HD2ModManager` 的 `RetargetedMeshBuilder.cs` 转换时会把每个三角形 `(A, B, C)` 翻成 `(A, C, B)`。因此 `source_writer.py` 写 VTX 时必须把天际 CCW 三角形翻为 `(0, 2, 1)`，否则进游戏全部正面被背面剔除、只能看到服装内壁。调用 `hd2mod.exe vpk2patch` 必须显式传 `--head-scale 1.0`，阻止其默认的 `8/7`（`1.1429`）仅放大主权重在 `head` 的顶点而撕裂跨 `Spine2`/`Head` 蒙皮的下颌与脖颈交界。
+
+## 3. 素体、高跟、材质与肤色对齐
+
+`body.cull_hidden_triangles` 默认必须保持 `False`：蕾丝镂空紧身衣与半指手套带 `alpha_test`，当成实心遮挡体会把皮肤和手掌裁空；即便手动开启裁剪，`body_cull.py` 与 `pipeline.py` 也强制跳过手脚并排除所有带透明通道的衣物。路线 A 检测到天际 37 号槽位靴子时自动跳过平脚 `femalefeet`、保留靴子内嵌的高跟弓脚网格，并在 `vpk2patch` 后由 `lift_patch_sole_to_ground` 对 `z < 0.88 m` 顶点做 smoothstep 抬升，抵消 `vpk2patch` 固定的 `-0.090 m` 下移使鞋跟落于 `z = +0.004 m`，同时原样保留 `gpu_resources` 尾部的 `HD2PBX01` 物理容器。
+
+皮肤与头模的原始模型空间法线 `_msn.dds`（`X=+R, Y=+B, Z=+G`）禁止直写 VMT `$bumpmap`：写实头模开启 `convert_msn_to_tsn` 时逆投射回未变形底模 UV 切线空间并做高通滤波以保留唇线鼻翼细节，Erin 动漫头模则直接跳过 `_msn` 使用平滑顶点法线，并按 Creation Engine 的 `SkinTone` 提亮曲线将脸部与 Erin 躯干、手、高跟弓脚贴图统一对齐且预留舰桥顶光余量。`texconv` 解码 `_SRGB` DXGI 格式（如 `dxgi = 99`）时须传 `R8G8B8A8_UNORM_SRGB` 保住原字节亮度；禁用将眼球环境反射遮罩 `EyeEnvironmentMask_M.dds` 导出为 `$selfillum`；3D 睫毛 Alpha 二值化后配 `$allowalphatocoverage 1` 走锐利 `alphaclip`；高明度银灰发色下眉毛保留原深棕底色并提亮 Alpha 走半透明。VTF 统一写出 80 字节头的 v7.2 `RGBA8888` 单 mip 无损格式。
+
+## 4. HD2 角色 Mod 基底与 Blender 无头拟合管线
+
+路线 B（`hd2_base_mod.py` + `blender_worker.py`）扫描 `HD2ModManager\mods` 时优先识别 `-本体` 模块化目录并自动挂载同前缀 `-材质包` 与 `-头` 补丁，原样保留原角色头模、皮肤着色器、4K/8K 贴图及 `.gpu_resources` 尾部 `HD2PBX01`。天际服装先经连通 FK DQS 与高斯 RBF 关节点形变对齐到基底骨架静息姿态，再送入无头 Blender 5.3（设置 `HD2SDK_HEADLESS=1`）。Blender 内按五解剖分区（躯干、左右臂、左右腿，包含跨区边界三角面消除分区裂口）构建 `BVHTree`，将 `3BA 参考体 -> HD2 基底身体` 的笼式位移场在焊接连通图上做拉普拉斯平滑防止 UV 接缝裂开，保持紧身衣、短裙、腰带、外套之间的原始层间距并叠加双向法线防穿模推离（默认 `3.2 mm`）。随后用 `DATA_TRANSFER`（`POLYINTERP_NEAREST`，限制 4 骨归一化）传递蒙皮权重，按 V 轴翻转 `(u, 1 - v_nif)` 生成 3 层 UV 与纯白顶点色层，写入基底护甲的空闲隐藏 Unit 槽位（成对覆盖 `Slim` 与 `Stocky`），写回目标槽位原 `UnreversedCustomizationData` 并外扩 `0.45 m` 视锥裁剪包围盒。
+
+遇到露趾、鱼嘴或交叉绑带高跟靴（如 `Dark Rebel` 的 `Boots_1.nif`）时，严禁裁除踝部以下的裸脚网格。多形状靴子（含绑带、扣件或左右分拆 NIF）在 `hd2_base_mod.py` 中必须按整靴最小 Z 统一计算贴地偏移并在 `blender_worker.py` 合并全部靴组几何，禁止逐子形状各自贴地导致鞋扣坠落地面。`blender_worker._pose_hd2_bare_feet_into_boots` 提取天际靴子内嵌的 `feetShape` 当作三维高跟鞋楦并与基底小腿中轴做刚体同轴校准，对基底模型自身的裸脚执行 `l/r_foot`（踝关节下压抬跟）与 `l_ball / r_ball`（跖趾关节回平脚趾）双铰链踮脚重摆，仅对实心靴皮与鞋底遮挡区域沿射线向内收拢 `1.6 mm`，完整露出开口处的原生裸脚皮肤与趾甲贴图。
+
+路线 B 的 IAS 自定义女性骨骼升级（`hd2_base_ias_rig.py`）禁止对各独立 Unit 分别套用逐顶点骨骼权重变形（否则不同 Unit 在颈口、肩袖、腰胯交界处会因权重差异裂开细缝），必须对头盔、身体、腿脚与全部拟合服装 Unit 统一施加双射光滑空间微分同胚 $F(x,y,z)$（头部 $z > 1.59\text{ m}$、手掌手指 $|x| > 0.62\text{ m}$ 与高跟鞋底 $z \le 0.19\text{ m}$ 保持纯刚体平移，八面体法线按 $J^{-T}$ 同步旋转），保证相邻 Unit 接缝误差恒为零且多层服装间隙不变；同时将高跟状态下的 `l/r_foot` 关节抬升 `+0.055 m` 至真实踝枢轴，并按三维空间场跨皮肤与衣物同步注入胸、臀、后发/侧发及外扩裙摆枪套（`phys_skirt_l/r`，横向门控 `|x| > 0.115..0.165 m` 以锁死大腿内侧皮肤）弹簧链权重（量化为 `k / 2048` 四槽和为 `1.0`）。在动态动画中消除腋下与肩胸连接处破皮（裸露皮肤穿透外套/紧身衣）还必须同时满足三条权重同步硬约束：其一，`_synchronize_girdle_and_strip_sockets` 必须把原版基底网格上残留的非解剖挂点骨 `support_mg` 剥离改挂至 `chest`、`attach_intelpad`/`attach_samplepouch` 改挂至 `spine1`，防止装备挂点随背包或支援武器动画拉扯腋下与腰际皮肤；其二，由于女性窄肩将 `l/r_shoulder` 枢轴内收至 `±0.178 m`，必须把位于肩枢轴内侧（`|x| < 0.212 m`、`z > 1.18 m`）的残留 `l/r_shoulder` 跷跷板权重平滑收归 `chest`（在 `|x| = 0.220 m` 处归零以锁死 `Torso <-> Arm` 接缝），避免垂臂或跨胸持枪时肩内侧顶点向上翘出 `2~3.8 cm`；其三，`upgrade_merged_units_to_ias_custom_rig` 必须按 `base_skin_hexes`（经 `0x` 前缀归一化）先处理全部基底皮肤 Unit 并构建同步权重 `cKDTree`，再由 `_lock_garment_armpit_weights_to_skin` 对上躯干/肩腋衣物（`z ∈ [1.18, 1.60] m`、`|x| < 0.36 m`）沿衣物法线向内偏移 `1.2 cm` 做 8-NN 高斯皮肤权重锁定，消除蓬松外套在凹陷腋窝处因 `POLYINTERP_NEAREST` 拾取错位臂骨权重产生的剪切断层。在 `hd2_base_mod.extract_world_lod0_meshes_from_patch` 调用 `hd2mod.exe unit show` 过滤重复 `Slim` 变体前必须先对补丁路径执行 `.resolve()`，避免因 `cwd` 指向 `hd2_manager_root` 导致相对路径解析失败。
+
+## 5. `hd2mod.exe`、原生替换包与 IAS 双包协议
+
+调用 `hd2mod.exe` 任何子命令（含 `gamedata extract list`、`unit show`、`vpk2patch`、`physbone`、`patch` 与 `import`）都必须显式带 `--manager-root <HD2_MANAGER_ROOT>` 且传入绝对路径；执行写库导入（`import apply`）前必须确认 `HD2ModManager.exe` 与 `helldivers2.exe` 均未运行。原生替换包（`*_native.zip`）必须查询目标护甲归档的全部原版 Unit 闭包（如 `DP-8` 共 `23` 个 Unit），替换可见部位并用 `hd2mod patch hide-unit` 隐藏其余原版肩甲、胸甲层与挂袋，连同材质合进单组 `9ba626afa44a3aa3.patch_0`，附上含固定 `Guid` 与 `IconPath: "preview.png"` 的 `manifest.json`。
+
+IAS 双包必须同时满足 `hd2ias_native_bridge_pluginw64_release.dll` 与 `Generator.zip` 伴随装配编译器的全部契约：
+
+`owned_<24hex>.isolation.ini` 的 `isolation_id` 必须等于 `"owned_" + blake2s(f"{project_id}\0{archive_hex}".encode("utf-8"), digest_size=12).hexdigest()`（误用 `sha256` 会触发 `SDK point declaration has no project metadata`）；每行 `unit=0x<SRC>,0x<PUB>` 强制 `source != published`；每个 `<archive>.patch_0` 头部必须写入追加了全部新增 `published` Unit ID 的 Stingray `.package`（类型 `0xad9c6d9ed1e5e77a`，`fileId = 0x<archive>`）；原版护甲待覆盖闭包优先从 `ArmorAssets.zip` 的 `metadata/stock-assembly.json` 与 `metadata/bindings.json` 读取。
+
+所有不带 `rig_profile` 的隐藏槽位（`sdk_point`）其 `published` 64 位 Unit ID 必须严格等于小端 `blake2b(f"HD2ArmorPoint1\0{project_id}\0{archive_hex}\0{int(source_hex, 16)}".encode("utf-8"), digest_size=8, person=b"HD2Point")`，且其 Unit 二进制须经 `_convert_unit_to_ias_point` 将索引缓冲与首顶点坐标归零、仅留首段 `1` 个退化三角面，使 `unit_geometry.inspect` 判定为 `validated_point`（`actual=1, face_count=1, all_zero=True`）。对于可见 `rig` Unit，`_normalize_ias_unit_topology` 必须保证 `TransformInfo` 根节点 `0` 的 `link == 0`，将 `vpk2patch` 导出的自指网格节点（`inc=1, parent=i`）重挂回根节点 `0`（`link = 1`），并在 `Stocky` 与 `Slim` 槽位共用同一源 Unit 时向首个非骨骼网格节点打入唯一 Murmur32 哈希，防止 `sha256(b"hd2ias-copy-unit-v1" + unit_toc)[:8]` 视觉副本别名碰撞。
+
+Stingray 引擎在读取 `MeshInfo.CullingBounds` 之前，会先依据 Unit 头 `0x30` 处的 `UnreversedLODGroupListData` 执行整组视锥剔除与屏幕高度占比 LOD 选择。每个 `LODGroup` 末尾包含 `n_bv` 条 44 字节 `BoundingVolume` 记录（`+0..27` 为 `min_xyz, max_xyz, radius` 共 7 个 `float32`，`+28` 为 `TransformInfo` 节点下标 `u32`，`+32` 为 `lod_scale`）。归一化网格节点到世界原点 `(0, 0, 0)` 或压缩重排 `TransformInfo` 后，若未同步重写 `BoundingVolume` 的 `bv_node_index`，头盔、躯干与肩袖槽位的 `0.17~0.51 m` 小剔除盒会滞留在鞋底 `(0, 0, 0)`，侧面平视或贴近仰视时一旦脚底移出相机视锥下沿，头、躯干与外套就会被整块裁隐，仅剩 `bv_node_index` 恰好落在 `hips`（`z ≈ 1.01 m`）上的裙子与紧身衣悬空保留。所有可见 Unit（含路线 A/B 的原生包与 IAS 包）必须经 `ias_exporter.stabilize_unit_lod_and_culling_bounds` 将全部 `LODGroup.BoundingVolume` 重挂至实时动画骨骼（头盔挂 `head`，身体与衣物挂 `hips`），写入旋转不变的各向同性包围盒 `[-1.65, +1.65]^3`（`radius = 2.86 m`），将 `LODStep[0].max_screen_height` 抬升至 `>= 10000.0`（防止贴脸视角投影占比超过 `1.0` 触发近距丢 LOD0），并与 `MeshInfo.CullingBounds` 做保守并集外扩。
+
+`.rigbin`（`HD2IRG1\0`）由 32 字节头、63 × 120 字节 HD2 源骨表及每个 profile `28 + ntgt * 132 + 16` 字节组成，CRC32 覆盖 `data[32:]`，`profile_flags = 0x8` 启用女性步态修正，目标局部矩阵存列向量 3×4（Unit `TransformInfo` 内为行向量，写出前转置旋转块）。自定义女性骨骼模式下，63 根映射目标骨（`flags = 0x0421`）的世界旋转矩阵必须与 `source_block_63` 严格对齐（夹角误差 `< 0.05°`），且 `boss` 世界坐标必须锁定在 `source_block_63['boss']`（`(0, -0.0215, +0.9735)`），腰高差与高跟贴地抬升量只允许写进 `hips` 及下属子骨局部平移。路线 A 的 `ias_rig.py` 原地重写 `vpk2patch` Unit 时，`Stream#0` 索引本身已是 `(0, 1, 2)` 顺序，禁止二次对调角点；跨部件共享材质段先按 `cos/sin(2π·uv)` 周期 UV 精确匹配，同 UV 双生铆钉面再用未认领标记、左右半轴符号与单调序号消歧；重写骨骼下标时同步更新全部 `bone_index#0..2` 组件，并在压缩 `TransformInfo` 后修正所有 `MeshInfo.TransformIndex`。
+
+`.hd2phys`（`HD2PHY1\0`）由 80 字节头、链记录（120 字节）、关节记录（164 字节）与可选球形碰撞体记录（188 字节）组成，CRC32 覆盖 `data[80:]`；无显式碰撞过滤表时，带或不带球形碰撞体 `+72` 处 capabilities 恒为 `0x001`。每条物理链首节 `Joint[0]`（`sim = 0`）固定拿自身世界 `+Y` 轴当锥角中心轴，严禁直接拿 `hips`/`chest`/`head` 充当首节，必须在链根插入世界 `+Y` 轴精确指向首节模拟骨的独立非模拟锚点骨 `*_rt`（`flags = 0x0120`），并对单节模拟链补齐末端骨 `*_tp` 保证链长 `>= 3`；全部物理链按名称 UTF-8 字节序严格升序排列；关节 `+64..71` 与碰撞体 `+128..135` 使用标准 64 位 FNV-1a；文件头 `+32..39` 骨架指纹使用预折叠种子 `0xFD5E31BFADC838A7` 的 FNV-1a。

@@ -1,0 +1,236 @@
+"""Hidden body triangle culling & neck-seam alignment utilities."""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+from .nif_reader import NifShape
+
+
+def is_body_skin_shape(shape: NifShape) -> bool:
+    """Heuristically identify embedded 3BA/CBBE/Erin skin body shapes inside an outfit NIF."""
+    low_name = shape.name.lower()
+    low_tex = shape.shader.diffuse_path.lower()
+    if any(k in low_name for k in ("vagina", "anus", "clit", "pussy")):
+        return True
+    if shape.shader.shader_type == 5 and (
+        "femalebody" in low_tex or "3ba" in low_name or "cbbe" in low_name or "softbody" in low_name or "erin" in low_name
+    ):
+        return True
+    return False
+
+
+def is_eye_overlay_or_helper_head_shape(shape: NifShape) -> bool:
+    """Identify transparent cornea/wet eye-env shells, runtime-hidden Erin emotion icons/overlays,
+    or duplicate KS Hairdos highlight layers that cause white/black opaque artifacts in Helldivers 2.
+    """
+    low_name = shape.name.lower()
+    low_tex = shape.shader.diffuse_path.lower()
+    # Cornea / wet eye reflection shells & Erin hidden emotion icons / cel-outline nose helper
+    if any(
+        k in low_name
+        for k in (
+            "cornea",
+            "wet",
+            "eyeenv",
+            "eyeshine",
+            "eyelash_shadow",
+            "tear",
+            "lacrimal",
+            "emoeye",
+            "erinicon",
+            "elinicon",
+            "animenose",
+            "virtualbody",
+            "virtualhead",
+            "virtualground",
+        )
+    ):
+        return True
+    if any(k in low_tex for k in ("eyeenvmask", "cubemap", "\\icon\\", "/icon/", "animenose\\nose_d", "animenose/nose_d")):
+        return True
+    # KS Hairdos duplicate _HL / _FHL / _HL1 additive highlight layer
+    if low_name.endswith("_hl") or low_name.endswith("_fhl") or "_hl" in low_name or "_fhl" in low_name:
+        return True
+    return False
+
+
+def align_head_to_body_neck(
+    head_shapes: list[NifShape],
+    body_shapes: list[NifShape],
+) -> np.ndarray:
+    """Align & smoothly weld the head's 360-degree sloped bottom neck boundary ring onto the body's
+    top neck ring, and blend vertex normals across the seam to eliminate visible gaps and neck creases.
+    """
+    if not head_shapes or not body_shapes:
+        return np.zeros(3, dtype=np.float64)
+
+    face_shapes = [
+        s for s in head_shapes
+        if (s.shader.shader_type in (4, 5) or "head" in s.name.lower())
+        and "hair" not in s.name.lower()
+        and "brow" not in s.name.lower()
+        and "eye" not in s.name.lower()
+        and len(s.vertices) > 500
+    ]
+    if not face_shapes:
+        return np.zeros(3, dtype=np.float64)
+    face_s = max(face_shapes, key=lambda s: len(s.vertices))
+    face_v = face_s.vertices
+
+    main_body_shapes = [s for s in body_shapes if len(s.vertices) > 500]
+    if not main_body_shapes:
+        return np.zeros(3, dtype=np.float64)
+    body_s = max(main_body_shapes, key=lambda s: float(s.vertices[:, 2].max()))
+    body_v = body_s.vertices
+
+    def _boundary_verts(shape: NifShape) -> np.ndarray:
+        t = shape.triangles
+        if len(t) == 0:
+            return np.zeros(len(shape.vertices), dtype=bool)
+        edges = np.vstack([
+            np.sort(t[:, [0, 1]], axis=1),
+            np.sort(t[:, [1, 2]], axis=1),
+            np.sort(t[:, [2, 0]], axis=1),
+        ])
+        uniq, counts = np.unique(edges, axis=0, return_counts=True)
+        b_edges = uniq[counts == 1]
+        mask = np.zeros(len(shape.vertices), dtype=bool)
+        if len(b_edges) > 0:
+            mask[b_edges[:, 0]] = True
+            mask[b_edges[:, 1]] = True
+        return mask
+
+    # Skyrim neck seam loops slope ~4.5 units from front throat (z ~ 109.9) up to back nape (z ~ 114.8).
+    # Mouth/eye open boundaries start above z ~ 116.8, and arm wrist boundaries are below z ~ 85.
+    head_zmin = float(face_v[:, 2].min())
+    body_zmax = float(body_v[:, 2].max())
+    b_bnd = _boundary_verts(body_s) & (body_v[:, 2] >= body_zmax - 4.8) & (np.abs(body_v[:, 0]) < 6.5)
+    h_bnd = _boundary_verts(face_s) & (face_v[:, 2] <= head_zmin + 5.2) & (np.abs(face_v[:, 0]) < 6.5)
+    if int(b_bnd.sum()) < 8 or int(h_bnd.sum()) < 8:
+        return np.zeros(3, dtype=np.float64)
+
+    b_idx = np.flatnonzero(b_bnd)
+    h_idx = np.flatnonzero(h_bnd)
+    b_ring_pos = body_v[b_idx]
+    h_ring_pos = face_v[h_idx]
+
+    # 1. Coarse translation alignment only if the 3D seam rings are genuinely offset as a whole
+    b_tree_init = cKDTree(b_ring_pos)
+    init_dists, init_nn = b_tree_init.query(h_ring_pos, k=1)
+    applied_delta = np.zeros(3, dtype=np.float64)
+    mean_offset = (b_ring_pos[init_nn] - h_ring_pos).mean(axis=0)
+    mean_offset[0] = 0.0
+    offset_norm = float(np.linalg.norm(mean_offset))
+    if 0.60 <= offset_norm <= 4.5 and float(np.median(init_dists)) > 0.60:
+        for s in head_shapes:
+            s.vertices = s.vertices + mean_offset[None, :]
+        applied_delta = mean_offset
+        face_v = face_s.vertices
+        head_zmin = float(face_v[:, 2].min())
+        h_ring_pos = face_v[h_idx]
+
+    b_ring_nrm = body_s.normals[b_idx]
+    b_tree = cKDTree(b_ring_pos)
+    dists, nn = b_tree.query(h_ring_pos, k=1)
+    if float(np.median(dists)) > 2.5:
+        return applied_delta
+
+    h_ring_delta = b_ring_pos[nn] - h_ring_pos  # exact snap displacement at seam edge
+
+    # 2. Smoothly propagate seam displacement up the lower neck (within 3.2 units of the sloped seam!)
+    blend_dist = 3.2
+    h_tree = cKDTree(h_ring_pos)
+    neck_cand = np.flatnonzero((face_v[:, 2] <= head_zmin + 7.5) & (np.abs(face_v[:, 0]) < 6.8))
+    if len(neck_cand) > 0:
+        k_nb = min(4, len(h_ring_pos))
+        d_k, i_k = h_tree.query(face_v[neck_cand], k=k_nb)
+        if k_nb == 1:
+            d_k = d_k[:, None]
+            i_k = i_k[:, None]
+        d_min = d_k[:, 0]
+        in_band = d_min <= blend_dist
+        if np.any(in_band):
+            sub_v = neck_cand[in_band]
+            sub_dk = d_k[in_band]
+            sub_ik = i_k[in_band]
+            w_idw = 1.0 / np.maximum(sub_dk, 1e-4) ** 2
+            w_idw /= w_idw.sum(axis=1, keepdims=True)
+            interp_delta = np.einsum("nk,nkd->nd", w_idw, h_ring_delta[sub_ik])
+            t_d = np.clip((sub_dk[:, 0] - 0.10) / max(blend_dist - 0.10, 0.5), 0.0, 1.0)
+            falloff = 1.0 - (t_d * t_d * (3.0 - 2.0 * t_d))
+            face_s.vertices[sub_v] = face_v[sub_v] + interp_delta * falloff[:, None]
+
+    # Exact snap on the boundary ring itself + average vertex normals across the seam to remove crease!
+    face_s.vertices[h_idx] = b_ring_pos[nn]
+    avg_n = face_s.normals[h_idx] + b_ring_nrm[nn]
+    avg_len = np.linalg.norm(avg_n, axis=1, keepdims=True)
+    avg_n = np.where(avg_len > 1e-6, avg_n / np.maximum(avg_len, 1e-6), b_ring_nrm[nn])
+    face_s.normals[h_idx] = avg_n
+    body_s.normals[b_idx[nn]] = avg_n
+
+    return applied_delta
+
+
+def cull_hidden_body_triangles(
+    body_shape: NifShape,
+    outfit_shapes: list[NifShape],
+    margin: float = 0.15,
+) -> tuple[NifShape, int]:
+    """Conservatively remove body skin triangles tightly covered underneath 100% opaque clothing.
+    Never uses cutout (alpha_test) or sheer (alpha_blend) garments as occluders.
+    """
+    cloth_pts_list = []
+    cloth_norms_list = []
+    for s in outfit_shapes:
+        if is_body_skin_shape(s):
+            continue
+        # NEVER cull skin underneath lace/cutout/sheer/fingerless garments!
+        if s.shader.has_alpha_blend or s.shader.has_alpha_test:
+            continue
+        if len(s.triangles) == 0:
+            continue
+        v = s.vertices
+        t = s.triangles
+        tri_c = (v[t[:, 0]] + v[t[:, 1]] + v[t[:, 2]]) / 3.0
+        tri_n = np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]])
+        nl = np.linalg.norm(tri_n, axis=1, keepdims=True)
+        tri_n = np.where(nl > 1e-9, tri_n / np.maximum(nl, 1e-9), 0.0)
+        cloth_pts_list.append(tri_c)
+        cloth_norms_list.append(tri_n)
+        cloth_pts_list.append(v)
+        cloth_norms_list.append(s.normals)
+
+    if not cloth_pts_list or len(body_shape.triangles) == 0:
+        return body_shape, 0
+
+    cloth_pts = np.vstack(cloth_pts_list)
+    cloth_norms = np.vstack(cloth_norms_list)
+    tree = cKDTree(cloth_pts)
+
+    bv = body_shape.vertices
+    bt = body_shape.triangles
+    dists, idxs = tree.query(bv, k=1, distance_upper_bound=0.75)
+    valid = np.isfinite(dists) & (idxs < len(cloth_pts))
+    covered = np.zeros(len(bv), dtype=bool)
+    if np.any(valid):
+        vi = np.flatnonzero(valid)
+        ci = idxs[vi]
+        vec = cloth_pts[ci] - bv[vi]
+        bn = body_shape.normals[vi]
+        cn = cloth_norms[ci]
+        outward = np.sum(vec * bn, axis=1)
+        same_side = np.sum(bn * cn, axis=1)
+        z_max = float(bv[:, 2].max())
+        not_neck = bv[vi, 2] < (z_max - 3.5)
+        covered[vi] = (outward > -margin) & (same_side > 0.35) & not_neck
+
+    tri_covered = covered[bt[:, 0]] & covered[bt[:, 1]] & covered[bt[:, 2]]
+    removed = int(tri_covered.sum())
+    if removed == 0:
+        return body_shape, 0
+
+    kept_tris = bt[~tri_covered]
+    body_shape.triangles = kept_tris
+    return body_shape, removed

@@ -1,0 +1,69 @@
+{
+  "name": "my_hd2mod_outfit",
+  "output_dir": "out/my_hd2mod_outfit",
+  "paths": {
+    "mo2_root": "",
+    "hd2_manager_root": "",
+    "hd2_game_data": "",
+    "ias_root": "",
+    "texconv": "",
+    "hd2mod_exe": "",
+    "hd2_mods_library": "",
+    "blender_exe": ""
+  },
+  "body": {
+    "preset": "hd2_mod",
+    "base_hd2_mod": "<HD2_CHARACTER_MOD_NAME_OR_PATH>",
+    "base_hd2_material_mod": "",
+    "surface_fit_strength": 1.0,
+    "clearance_mm": 3.2,
+    "bodyslide_preset": "Milltina Lune Eclipse",
+    "weight": "100",
+    "include_hands": true,
+    "include_feet": true,
+    "auto_hide_feet_for_boots": true,
+    "cull_hidden_triangles": false
+  },
+  "outfit": {
+    "mod_dir": "<PATH_TO_MO2>/mods/MyOutfitMod",
+    "bodyslide_preset": "",
+    "weight": "100",
+    "color_variant": "",
+    "texture_overrides": {},
+    "include_nifs": [],
+    "exclude_nifs": [],
+    "exclude_shapes": [],
+    "deduplicate_embedded_body": true
+  },
+  "rig": {
+    "ias_custom_skeleton": true,
+    "ias_scale": 1.0,
+    "ias_posture_strength": 1.0,
+    "ias_preserve_twist_bones": true,
+    "ias_breast_butt_physics": true,
+    "ias_body_colliders": true,
+    "export_jigglebones": true
+  },
+  "materials": {
+    "max_texture_size": 2048,
+    "convert_msn_to_tsn": true,
+    "include_normal_maps": true,
+    "semi_transparent_dither": true,
+    "alpha_test_threshold": 0.45
+  },
+  "hd2": {
+    "output_mode": "both",
+    "ias_armor": "DP-8",
+    "package_as_zip": true,
+    "keep_unpacked": false,
+    "run_vpk2patch": true,
+    "embed_physbones": true
+  },
+  "preview": {
+    "enabled": true,
+    "width": 720,
+    "height": 720,
+    "render_source_pose": true,
+    "render_hd2_post_retarget": true
+  }
+}

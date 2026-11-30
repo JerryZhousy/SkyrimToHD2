@@ -1,0 +1,78 @@
+{
+  "name": "my_erin_outfit",
+  "output_dir": "out/my_erin_outfit",
+  "paths": {
+    "mo2_root": "",
+    "mo2_profile": "",
+    "skyrim_data": "",
+    "hd2_manager_root": "",
+    "hd2_game_data": "",
+    "ias_root": "",
+    "texconv": "",
+    "hd2mod_exe": "",
+    "erin_mod": "",
+    "body_3ba_mod": "",
+    "xpmsse_mod": ""
+  },
+  "body": {
+    "preset": "erin",
+    "bodyslide_preset": "Vanta Luxe",
+    "weight": "100",
+    "include_hands": true,
+    "include_feet": true,
+    "auto_hide_feet_for_boots": true,
+    "cull_hidden_triangles": false
+  },
+  "head": {
+    "jslot": "<PATH_TO_MO2>/overwrite/SKSE/Plugins/CharGen/Presets/my_preset.jslot",
+    "hair_override_jslot": "",
+    "eye_diffuse_override": "",
+    "skip_eye_overlay": true,
+    "skip_mouth_interior": false,
+    "align_neck_seam": true,
+    "head_scale": 1.0
+  },
+  "outfit": {
+    "mod_dir": "<PATH_TO_MO2>/mods/MyOutfitMod",
+    "bodyslide_preset": "",
+    "weight": "100",
+    "color_variant": "",
+    "texture_overrides": {},
+    "include_nifs": [],
+    "exclude_nifs": [],
+    "exclude_shapes": [],
+    "deduplicate_embedded_body": true,
+    "toggleable_parts": []
+  },
+  "rig": {
+    "ias_custom_skeleton": true,
+    "ias_scale": 1.0,
+    "ias_posture_strength": 1.0,
+    "ias_preserve_twist_bones": true,
+    "ias_breast_butt_physics": true,
+    "ias_body_colliders": true,
+    "export_jigglebones": true
+  },
+  "materials": {
+    "max_texture_size": 2048,
+    "convert_msn_to_tsn": true,
+    "include_normal_maps": true,
+    "semi_transparent_dither": true,
+    "alpha_test_threshold": 0.45
+  },
+  "hd2": {
+    "output_mode": "both",
+    "ias_armor": "DP-8",
+    "package_as_zip": true,
+    "keep_unpacked": false,
+    "run_vpk2patch": true,
+    "embed_physbones": true
+  },
+  "preview": {
+    "enabled": true,
+    "width": 720,
+    "height": 720,
+    "render_source_pose": true,
+    "render_hd2_post_retarget": true
+  }
+}

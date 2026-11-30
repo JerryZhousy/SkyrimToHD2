@@ -1,0 +1,2023 @@
+"""Pipeline for extracting body + rig from an existing HD2 character mod via Blender
+(`HD2SDK-CommunityEdition`) and fitting + rigging a Skyrim outfit onto it.
+
+Preserves 100% of the base HD2 mod's head, hair, face, eyes, skin shaders, and 4K/8K textures,
+while compiling the Skyrim outfit's materials via `SourceMaterialConverter` (`vpk2patch`) and
+fitting/rigging/serializing the Skyrim outfit meshes in native HD2 space inside headless Blender.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import zipfile
+from typing import Any
+
+import numpy as np
+
+from .body_cull import is_body_skin_shape
+from .bodyslide import (
+    DiffCache,
+    SliderSetDef,
+    build_morphed_sliderset,
+    find_body_slidersets,
+    find_outfit_slidersets,
+    resolve_preset,
+)
+from .config import ProjectConfig
+from .hd2_bridge import _run_hd2mod, _try_parse_json, run_vpk2patch
+from .ias_exporter import (
+    IasExportResult,
+    PatchEntryPayload,
+    RigTargetSpec,
+    TYPE_PACKAGE,
+    TYPE_UNIT,
+    _build_profile_targets_from_unit,
+    _fetch_vanilla_archive_assets,
+    _ias_isolation_id,
+    _ias_sdk_point_unit_id,
+    _load_bone_name_by_hash,
+    _load_ias_source_table_63,
+    _load_ias_stock_closure_units,
+    _make_hidden_dummy_unit,
+    _normalize_ias_unit_topology,
+    _stable_u64,
+    build_hd2phys_bytes,
+    build_rigbin_bytes,
+    build_stingray_package_bytes,
+    murmur32_hd2,
+    package_patch_dir_to_zip,
+    parse_patch_toc,
+    read_unit_transform_info,
+    resolve_ias_armor,
+    stabilize_unit_lod_and_culling_bounds,
+    validate_irpack_with_ias_dll,
+    write_patch_triad,
+)
+from .materials import CompiledMaterial, MaterialCompiler, sanitize_mat_name
+from .mo2 import Mo2Vfs
+from .nif_reader import NifFile, NifShape, read_nif
+from .preview import render_hd2_units_preview_sheet
+from .selector import apply_outfit_texture_selection
+from .skeleton import (
+    SkyrimSkeleton,
+    _dqs_skin,
+    align_shape_to_skeleton,
+    build_source_rig_and_retarget,
+    smooth_armpit_weight_cliffs,
+)
+from .source_writer import compile_source_model, write_vpk
+
+TYPE_MATERIAL = 0xEAC0B497876ADEDF
+TYPE_TEXTURE = 0xCD4238C6A0C69E32
+
+REG_TORSO = 0
+REG_L_ARM = 1
+REG_R_ARM = 2
+REG_L_LEG = 3
+REG_R_LEG = 4
+
+# Skyrim XPMSSE bone name -> canonical HD2 avatar bone name
+SKYRIM_TO_HD2_BONE: dict[str, str] = {
+    "NPC Root [Root]": "hips",
+    "NPC COM [COM ]": "hips",
+    "NPC Pelvis [Pelv]": "hips",
+    "NPC L Butt": "hips",
+    "NPC R Butt": "hips",
+    "NPC L Pussy02": "hips",
+    "NPC R Pussy02": "hips",
+    "Clitoral1": "hips",
+    "Anal": "hips",
+    "VaginaB1": "hips",
+    "VaginaB2": "hips",
+    "NPC Belly": "spine1",
+    "NPC Spine [Spn0]": "spine1",
+    "NPC Spine1 [Spn1]": "spine2",
+    "NPC Spine2 [Spn2]": "chest",
+    "NPC L PreBreast": "chest",
+    "NPC R PreBreast": "chest",
+    "NPC L Breast": "chest",
+    "NPC R Breast": "chest",
+    "NPC L Breast01": "chest",
+    "NPC R Breast01": "chest",
+    "NPC L Breast1": "chest",
+    "NPC R Breast1": "chest",
+    "NPC L Breast2": "chest",
+    "NPC R Breast2": "chest",
+    "NPC L Breast3": "chest",
+    "NPC R Breast3": "chest",
+    "NPC Neck [Neck]": "neck",
+    "NPC Head [Head]": "head",
+    "NPC L Clavicle [LClv]": "l_clavicle",
+    "NPC L Pauldron": "l_clavicle",
+    "NPC L UpperArm [LUar]": "l_shoulder",
+    "NPC L UpperarmTwist1 [LUt1]": "l_shoulder_twist1",
+    "NPC L UpperarmTwist2 [LUt2]": "l_shoulder_twist2",
+    "NPC L Forearm [LLar]": "l_elbow",
+    "NPC L ForearmTwist1 [LLt1]": "l_hand_twist1",
+    "NPC L ForearmTwist2 [LLt2]": "l_hand_twist2",
+    "NPC L Hand [LHnd]": "l_hand",
+    "NPC R Clavicle [RClv]": "r_clavicle",
+    "NPC R Pauldron": "r_clavicle",
+    "NPC R UpperArm [RUar]": "r_shoulder",
+    "NPC R UpperarmTwist1 [RUt1]": "r_shoulder_twist1",
+    "NPC R UpperarmTwist2 [RUt2]": "r_shoulder_twist2",
+    "NPC R Forearm [RLar]": "r_elbow",
+    "NPC R ForearmTwist1 [RLt1]": "r_hand_twist1",
+    "NPC R ForearmTwist2 [RLt2]": "r_hand_twist2",
+    "NPC R Hand [RHnd]": "r_hand",
+    "NPC L Thigh [LThg]": "l_thigh",
+    "NPC L RearThigh": "l_thigh",
+    "NPC L FrontThigh": "l_thigh",
+    "NPC L Calf [LClf]": "l_knee",
+    "NPC L RearCalf": "l_knee",
+    "NPC L Foot [Lft ]": "l_foot",
+    "NPC L Toe0 [LToe]": "l_ball",
+    "NPC R Thigh [RThg]": "r_thigh",
+    "NPC R RearThigh": "r_thigh",
+    "NPC R FrontThigh": "r_thigh",
+    "NPC R Calf [RClf]": "r_knee",
+    "NPC R RearCalf": "r_knee",
+    "NPC R Foot [Rft ]": "r_foot",
+    "NPC R Toe0 [RToe]": "r_ball",
+}
+
+_FINGER_PREFIX = ["thumb", "index", "middle", "ring", "pinky"]
+for _side_sk, _side_hd in (("L", "l"), ("R", "r")):
+    for _fi in range(5):
+        for _ji in range(3):
+            SKYRIM_TO_HD2_BONE[f"NPC {_side_sk} Finger{_fi}{_ji} [{_side_sk}F{_fi}{_ji}]"] = (
+                f"{_side_hd}_{_FINGER_PREFIX[_fi]}_finger{_ji + 1}"
+            )
+
+
+@dataclass
+class UnitSlotRecord:
+    unit_id: int
+    unit_hex: str
+    slot: str
+    body_type: str
+    piece_type: str
+    num_vertices: int
+    total_bones: int
+    min_z_world: float = 999.0
+    max_z_world: float = -999.0
+
+
+@dataclass
+class ResolvedHd2BaseMod:
+    display_name: str
+    family_root_name: str
+    body_patch_path: Path
+    material_patch_paths: list[Path]
+    extra_head_patch_path: Path | None
+    detected_armor_code: str | None
+    units: list[UnitSlotRecord]
+    helmet_units: list[UnitSlotRecord]
+    visual_body_units: list[UnitSlotRecord]
+    spare_units: list[UnitSlotRecord]
+    pbx_tail_bytes: bytes = b""
+
+
+def _extract_pbx_tail(gpu_path: Path) -> bytes:
+    """Preserve any trailing HD2PBX01 spring-bone container appended to `.gpu_resources`."""
+    if not gpu_path.is_file():
+        return b""
+    raw = gpu_path.read_bytes()
+    idx = raw.rfind(b"HD2PBX01")
+    if idx < 0:
+        return b""
+    return raw[idx:]
+
+
+_MATERIAL_DIR_SUFFIXES = (
+    "-材质包",
+    "-材质",
+    "-materials",
+    "-material",
+    "_materials",
+    "_material",
+)
+
+
+def _is_material_pack_dir_name(name: str, family_prefix: str = "") -> bool:
+    """Return True if folder `name` is a material pack (overall or belonging to `family_prefix`)."""
+    low = name.lower()
+    if family_prefix:
+        fam_low = family_prefix.lower()
+        for suf in _MATERIAL_DIR_SUFFIXES:
+            if low == fam_low + suf or low.startswith(fam_low + suf + "-") or low.startswith(fam_low + suf + "_"):
+                return True
+        return False
+    return any(low.endswith(suf) or (suf + "-") in low or (suf + "_") in low for suf in _MATERIAL_DIR_SUFFIXES)
+
+
+def discover_hd2_base_mods(mods_root: Path, filter_str: str = "") -> list[dict[str, Any]]:
+    """Scan `HD2ModManager\\mods` for existing character mods suitable as body bases."""
+    if not mods_root.is_dir():
+        return []
+    filt = filter_str.strip().lower()
+    dirs = sorted([d for d in mods_root.iterdir() if d.is_dir() and not d.name.startswith(".")], key=lambda p: p.name.lower())
+
+    results: list[dict[str, Any]] = []
+    seen_families: set[str] = set()
+
+    for d in dirs:
+        nm = d.name
+        # Prefer `-本体` modular roots first
+        if nm.endswith("-本体"):
+            fam = nm[: -len("-本体")]
+            if filt and filt not in nm.lower() and filt not in fam.lower():
+                continue
+            patches = sorted(d.glob("*.patch_0"))
+            if not patches:
+                continue
+            try:
+                _, _, ents = parse_patch_toc(patches[0])
+            except Exception:
+                continue
+            units = [e for e in ents if e.type_id == TYPE_UNIT]
+            vis = [e for e in units if len(e.gpu_data) > 5000]
+            spare = [e for e in units if len(e.gpu_data) <= 5000]
+            if not vis:
+                continue
+            mat_dirs = [
+                cand for cand in dirs
+                if _is_material_pack_dir_name(cand.name, fam)
+            ]
+            head_dirs = [cand for cand in dirs if cand.name == fam + "-头"]
+            seen_families.add(fam)
+            results.append({
+                "name": fam,
+                "kind": "modular_body",
+                "body_dir": str(d),
+                "body_patch": str(patches[0]),
+                "material_dirs": [str(x) for x in mat_dirs],
+                "head_dir": str(head_dirs[0]) if head_dirs else None,
+                "total_units": len(units),
+                "visual_units": len(vis),
+                "spare_units": len(spare),
+            })
+
+    # Also include standalone single-folder character mods with >= 5 units and visual meshes
+    for d in dirs:
+        nm = d.name
+        if any(nm.startswith(fam + "-") or nm == fam for fam in seen_families):
+            continue
+        if _is_material_pack_dir_name(nm):
+            continue
+        if filt and filt not in nm.lower():
+            continue
+        patches = sorted(d.glob("*.patch_0"))
+        if not patches:
+            continue
+        try:
+            _, _, ents = parse_patch_toc(patches[0])
+        except Exception:
+            continue
+        units = [e for e in ents if e.type_id == TYPE_UNIT]
+        vis = [e for e in units if len(e.gpu_data) > 5000]
+        spare = [e for e in units if len(e.gpu_data) <= 5000]
+        if len(units) >= 7 and len(vis) >= 3 and len(spare) >= 2:
+            mat_dirs = [
+                cand for cand in dirs
+                if cand != d and _is_material_pack_dir_name(cand.name, nm)
+            ]
+            results.append({
+                "name": nm,
+                "kind": "standalone",
+                "body_dir": str(d),
+                "body_patch": str(patches[0]),
+                "material_dirs": [str(x) for x in mat_dirs],
+                "head_dir": None,
+                "total_units": len(units),
+                "visual_units": len(vis),
+                "spare_units": len(spare),
+            })
+
+    return results
+
+
+def _measure_unit_world_z_bounds(cfg: ProjectConfig, unit_toc: bytes, unit_gpu: bytes) -> tuple[float, float]:
+    """Compute world-space Z [min, max] of a Unit's LOD0 mesh using TransformInfo."""
+    tools_dir = Path(cfg.paths.hd2_manager_root) / "tools"
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
+    import hd2unit  # type: ignore
+
+    nodes = read_unit_transform_info(unit_toc)
+    if not nodes or len(unit_gpu) < 2000:
+        return (999.0, -999.0)
+    u = hd2unit.Unit(unit_toc, unit_gpu)
+    mi_base = u.mesh_info_offset
+    if mi_base == 0 or mi_base + 4 > len(unit_toc):
+        return (999.0, -999.0)
+    n_meshes = struct.unpack_from("<I", unit_toc, mi_base)[0]
+    z_min, z_max = 999.0, -999.0
+    for mi in range(n_meshes):
+        rel = struct.unpack_from("<I", unit_toc, mi_base + 4 + mi * 4)[0]
+        moff = mi_base + rel
+        tr_idx = struct.unpack_from("<I", unit_toc, moff + 48)[0]
+        lod_idx = struct.unpack_from("<i", unit_toc, moff + 56)[0]
+        st_idx = struct.unpack_from("<I", unit_toc, moff + 60)[0]
+        num_sec = struct.unpack_from("<I", unit_toc, moff + 120)[0]
+        sec_off = moff + struct.unpack_from("<I", unit_toc, moff + 124)[0]
+        if lod_idx != 0 or st_idx >= len(u.streams) or tr_idx >= len(nodes):
+            continue
+        s = u.streams[st_idx]
+        pos_c = s.comp("position", 0)
+        if pos_c is None or s.num_vertices == 0:
+            continue
+        raw = np.frombuffer(u.gpu, dtype=np.uint8, count=s.num_vertices * s.vertex_stride, offset=s.vertex_buffer_offset).reshape(s.num_vertices, s.vertex_stride)
+        poff = pos_c["byte_offset"]
+        xyz = np.frombuffer(raw[:, poff : poff + 12].tobytes(), dtype=np.float32).reshape(s.num_vertices, 3)
+        idx_dtype = np.uint32 if s.index_buffer_type == 1 else np.uint16
+        ibuf = np.frombuffer(u.gpu, dtype=idx_dtype, count=s.num_indices, offset=s.index_buffer_offset)
+        used_idx = []
+        for si in range(num_sec):
+            so = sec_off + si * 24
+            v_off, _n_v, i_off, n_i = struct.unpack_from("<IIII", unit_toc, so + 4)
+            if n_i > 0:
+                used_idx.append(ibuf[i_off : i_off + n_i].astype(np.int64) + v_off)
+        pts = xyz[np.unique(np.concatenate(used_idx))] if used_idx else xyz
+        wmat = np.array(nodes[tr_idx].world_mat16, dtype=np.float64).reshape(4, 4)
+        pts_w = pts @ wmat[:3, :3] + wmat[3, :3]
+        z_min = min(z_min, float(pts_w[:, 2].min()))
+        z_max = max(z_max, float(pts_w[:, 2].max()))
+    return (z_min, z_max)
+
+
+def _detect_armor_code_from_units(cfg: ProjectConfig, unit_hexes: set[str]) -> str | None:
+    """Identify which vanilla HD2 armor (e.g. DP-8, SS-15, RS-67, TG-8) a base mod replaces."""
+    try:
+        ias_zip = Path(cfg.paths.ias_root) / "ExternalRuntime" / "ArmorAssets.zip"
+        if not ias_zip.is_file():
+            return None
+        with zipfile.ZipFile(ias_zip) as zf:
+            parts = json.loads(zf.read("metadata/parts.json").decode("utf-8"))
+        best_code = None
+        best_hits = 0
+        for code, p_item in parts.get("items", {}).items():
+            cand = {
+                f"{int(ent['unit_id']):016x}"
+                for sents in p_item.get("slots", {}).values()
+                for ent in sents
+            }
+            hits = len(unit_hexes & cand)
+            if hits > best_hits:
+                best_hits = hits
+                best_code = code
+        return best_code if best_hits >= 3 else None
+    except Exception:
+        return None
+
+
+def resolve_hd2_base_mod(cfg: ProjectConfig, spec: str) -> ResolvedHd2BaseMod:
+    """Resolve `spec` (path, folder name, or substring in `hd2_mods_library`) into body + material patches."""
+    mods_lib = Path(cfg.paths.hd2_mods_library)
+    raw_p = Path(spec)
+
+    body_dir: Path | None = None
+    body_patch: Path | None = None
+    family_prefix: str = ""
+
+    if raw_p.is_file() and raw_p.name.endswith(".patch_0"):
+        body_patch = raw_p
+        body_dir = raw_p.parent
+    elif raw_p.is_dir():
+        # Check if raw_p itself has a body patch or if `<raw_p>-本体` sibling exists
+        cand_self = sorted(raw_p.glob("*.patch_0"))
+        stem_clean = raw_p.name[:-2] if raw_p.name.endswith("_2") else raw_p.name
+        sibling_body = raw_p.parent / f"{stem_clean}-本体"
+        if sibling_body.is_dir() and list(sibling_body.glob("*.patch_0")):
+            body_dir = sibling_body
+            body_patch = sorted(sibling_body.glob("*.patch_0"))[0]
+            family_prefix = stem_clean
+        elif cand_self:
+            body_dir = raw_p
+            body_patch = cand_self[0]
+    else:
+        # Search in mods_lib
+        cands = discover_hd2_base_mods(mods_lib, spec)
+        if not cands:
+            raise FileNotFoundError(f"Could not find base HD2 mod matching '{spec}' in {mods_lib}")
+        # Prefer exact match first, then modular_body
+        exact = [c for c in cands if c["name"].lower() == spec.strip().lower()]
+        chosen = exact[0] if exact else cands[0]
+        body_dir = Path(chosen["body_dir"])
+        body_patch = Path(chosen["body_patch"])
+        family_prefix = chosen["name"]
+
+    assert body_dir is not None and body_patch is not None
+    if not family_prefix:
+        family_prefix = body_dir.name[: -len("-本体")] if body_dir.name.endswith("-本体") else body_dir.name
+
+    # Discover explicit or sibling `-材质包` / `-material` and `-头` patches automatically
+    mat_patches: list[Path] = []
+    parent_dir = body_dir.parent
+    if cfg.body.base_hd2_material_mod:
+        mspec = cfg.body.base_hd2_material_mod.strip()
+        mp = Path(mspec)
+        if mp.is_file():
+            mat_patches.append(mp)
+        elif mp.is_dir():
+            mat_patches.extend(sorted(mp.glob("*.patch_0")))
+        else:
+            mspec_low = mspec.lower()
+            search_bases = [d for d in (parent_dir, mods_lib) if d and d.is_dir()]
+            for sb in search_bases:
+                cands = [
+                    sib for sib in sorted(sb.iterdir(), key=lambda x: x.name.lower())
+                    if sib.is_dir() and mspec_low in sib.name.lower()
+                ]
+                exact_m = [c for c in cands if c.name.lower() == mspec_low]
+                if exact_m:
+                    cands = exact_m
+                if cands:
+                    mat_patches.extend(sorted(cands[0].glob("*.patch_0")))
+                    if mat_patches:
+                        break
+
+    if not mat_patches and parent_dir.is_dir():
+        for sib in sorted(parent_dir.iterdir(), key=lambda x: x.name.lower()):
+            if not sib.is_dir():
+                continue
+            if _is_material_pack_dir_name(sib.name, family_prefix):
+                # If a material pack has sub-variants (e.g. `-材质包-白色材质包`), pick the first non-empty patch
+                sub_p = sorted(sib.glob("*.patch_0"))
+                for sp in sub_p:
+                    if sp not in mat_patches:
+                        mat_patches.append(sp)
+                if mat_patches:
+                    break
+
+    # Also check `.patch_1` inside body_dir itself
+    for p1 in sorted(body_dir.glob("*.patch_1")):
+        if p1 not in mat_patches:
+            mat_patches.append(p1)
+
+    extra_head_patch: Path | None = None
+    sib_head = parent_dir / f"{family_prefix}-头"
+    if sib_head.is_dir():
+        hp = sorted(sib_head.glob("*.patch_0"))
+        if hp:
+            extra_head_patch = hp[0]
+
+    # Inspect all Unit entries via `hd2mod.exe unit show`
+    _, _, entries = parse_patch_toc(body_patch)
+    unit_entries = {e.file_id: e for e in entries if e.type_id == TYPE_UNIT}
+    keys_arg = ",".join(f"0x{TYPE_UNIT:016x}:0x{fid:016x}" for fid in unit_entries)
+
+    proc = _run_hd2mod(
+        Path(cfg.paths.hd2mod_exe),
+        ["unit", "show", str(body_patch), "--keys", keys_arg, "--manager-root", str(cfg.paths.hd2_manager_root), "--json"],
+        cwd=Path(cfg.paths.hd2_manager_root),
+    )
+    info = _try_parse_json(proc.stdout)
+    if proc.returncode != 0 or not info or not info.get("units"):
+        raise RuntimeError(f"hd2mod unit show failed on {body_patch}: {proc.stderr or proc.stdout}")
+
+    records: list[UnitSlotRecord] = []
+    for u in info["units"]:
+        ukey = str(u["unitKey"])
+        uhex = ukey.split(":")[-1].lower().replace("0x", "").zfill(16)
+        uid = int(uhex, 16)
+        cust = u.get("customization") or {}
+        slot = str(cust.get("slot") or "").replace("HelldiverCustomizationSlot_", "")
+        btype = str(cust.get("bodyType") or "").replace("HelldiverCustomizationBodyType_", "")
+        ptype = str(cust.get("pieceType") or "").replace("HelldiverCustomizationPieceType_", "")
+        s0_verts = int(u["streams"][0]["numVertices"]) if u.get("streams") else 0
+        tbones = int(u.get("totalBones") or 0)
+        zmin, zmax = (999.0, -999.0)
+        if s0_verts > 200 and slot != "Helmet" and uid in unit_entries:
+            zmin, zmax = _measure_unit_world_z_bounds(cfg, unit_entries[uid].toc_data, unit_entries[uid].gpu_data)
+        records.append(UnitSlotRecord(
+            unit_id=uid,
+            unit_hex=uhex,
+            slot=slot,
+            body_type=btype,
+            piece_type=ptype,
+            num_vertices=s0_verts,
+            total_bones=tbones,
+            min_z_world=zmin,
+            max_z_world=zmax,
+        ))
+
+    helmet_units = [r for r in records if r.slot == "Helmet"]
+    visual_body_units = [r for r in records if r.slot != "Helmet" and r.num_vertices > 200]
+    spare_units = [r for r in records if r.slot != "Helmet" and r.num_vertices <= 200]
+
+    detected_armor = _detect_armor_code_from_units(cfg, {r.unit_hex for r in records})
+    pbx_tail = _extract_pbx_tail(Path(str(body_patch) + ".gpu_resources"))
+
+    return ResolvedHd2BaseMod(
+        display_name=family_prefix,
+        family_root_name=family_prefix,
+        body_patch_path=body_patch,
+        material_patch_paths=mat_patches,
+        extra_head_patch_path=extra_head_patch,
+        detected_armor_code=detected_armor,
+        units=records,
+        helmet_units=helmet_units,
+        visual_body_units=visual_body_units,
+        spare_units=spare_units,
+        pbx_tail_bytes=pbx_tail,
+    )
+
+
+# ── Exact Skyrim XPMSSE -> HD2 Base Mod Pose & Limb Retargeting ──────────────
+
+def _norm(v: np.ndarray) -> np.ndarray:
+    n = float(np.linalg.norm(v))
+    return (v / n) if n > 1e-12 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+
+def _swing_rot(u_from: np.ndarray, u_to: np.ndarray) -> np.ndarray:
+    """Shortest-arc 3x3 rotation matrix mapping unit vector `u_from` -> `u_to`."""
+    a = _norm(u_from.astype(np.float64))
+    b = _norm(u_to.astype(np.float64))
+    c = float(np.clip(np.dot(a, b), -1.0, 1.0))
+    if c > 1.0 - 1e-10:
+        return np.eye(3, dtype=np.float64)
+    if c < -1.0 + 1e-10:
+        ortho = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(a[0]) < 0.8 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        axis = _norm(np.cross(a, ortho))
+        return 2.0 * np.outer(axis, axis) - np.eye(3, dtype=np.float64)
+    v = np.cross(a, b)
+    vx = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + vx + (vx @ vx) / (1.0 + c)
+
+
+def _frame_two_vecs(primary: np.ndarray, secondary: np.ndarray) -> np.ndarray:
+    e1 = _norm(primary.astype(np.float64))
+    s = secondary.astype(np.float64) - np.dot(secondary.astype(np.float64), e1) * e1
+    if np.linalg.norm(s) < 1e-8:
+        s = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(e1[0]) < 0.8 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        s = s - np.dot(s, e1) * e1
+    e2 = _norm(s)
+    e3 = np.cross(e1, e2)
+    return np.column_stack([e1, e2, e3])
+
+
+def _slerp_rot(r0: np.ndarray, r1: np.ndarray, t: float) -> np.ndarray:
+    """Interpolate two 3x3 rotation matrices via SVD / axis-angle."""
+    rel = r1 @ r0.T
+    tr = float(np.clip((np.trace(rel) - 1.0) * 0.5, -1.0, 1.0))
+    ang = math.acos(tr)
+    if ang < 1e-7:
+        return r0.copy()
+    axis = np.array([rel[2, 1] - rel[1, 2], rel[0, 2] - rel[2, 0], rel[1, 0] - rel[0, 1]], dtype=np.float64)
+    axis = _norm(axis)
+    a_t = ang * t
+    K = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]], dtype=np.float64)
+    step = np.eye(3, dtype=np.float64) + math.sin(a_t) * K + (1.0 - math.cos(a_t)) * (K @ K)
+    return step @ r0
+
+
+def _extract_hd2_bone_positions(cfg: ProjectConfig, base_mod: ResolvedHd2BaseMod) -> dict[str, np.ndarray]:
+    """Read exact world-space bone positions from the base HD2 mod's visual body Units."""
+    _, _, entries = parse_patch_toc(base_mod.body_patch_path)
+    unit_by_id = {e.file_id: e for e in entries if e.type_id == TYPE_UNIT}
+    hash_to_name = _load_bone_name_by_hash(cfg, [])
+
+    pos_by_name: dict[str, np.ndarray] = {}
+    for rec in base_mod.visual_body_units:
+        ent = unit_by_id.get(rec.unit_id)
+        if ent is None:
+            continue
+        for nd in read_unit_transform_info(ent.toc_data):
+            bname = hash_to_name.get(nd.name_hash)
+            if bname and bname not in pos_by_name:
+                w = np.array(nd.world_mat16, dtype=np.float64).reshape(4, 4)
+                pos_by_name[bname] = w[3, :3].copy()
+    return pos_by_name
+
+
+@dataclass
+class ConnectedFkWarpContext:
+    global_scale: float
+    std_deform: dict[str, np.ndarray]   # skyrim_bone -> 4x4 rigid deform in scaled meter space
+    boot_deform: dict[str, np.ndarray]  # skyrim_bone -> 4x4 rigid deform (upright high-heel ankle)
+    rbf_ctrl_pts: np.ndarray            # (M, 3) posed Skyrim landmark positions
+    rbf_weights: np.ndarray             # (M, 3) solved smooth C^inf warp weights
+    rbf_sigma: float                    # Gaussian kernel radius in meters
+    boot_ankle_shift: dict[str, np.ndarray]  # "l" / "r" -> 3D warp vector at ankle
+
+
+def _build_skyrim_to_hd2_bone_transforms(
+    skel: SkyrimSkeleton,
+    hd2_pos: dict[str, np.ndarray],
+) -> ConnectedFkWarpContext:
+    """Build a 100% connected Forward-Kinematics DQS pose on the Skyrim skeleton (preserving all
+    rest bone lengths so adjacent multi-weighted vertices NEVER tear/shear), paired with a smooth
+    `C^inf` Gaussian RBF landmark warp that aligns shoulders, elbows, wrists, knuckles, hips, knees,
+    and ankles cleanly onto the target HD2 base mod's skeleton!
+    """
+    def sky_p(name: str) -> np.ndarray:
+        return skel.world_mats[name][:3, 3].astype(np.float64)
+
+    z_neck_sky = float(sky_p("NPC Neck [Neck]")[2])
+    z_foot_sky = 0.5 * float(sky_p("NPC L Foot [Lft ]")[2] + sky_p("NPC R Foot [Rft ]")[2])
+    z_neck_hd2 = float(hd2_pos["neck"][2])
+    z_foot_hd2 = 0.5 * float(hd2_pos["l_foot"][2] + hd2_pos["r_foot"][2])
+    global_scale = (z_neck_hd2 - z_foot_hd2) / max(z_neck_sky - z_foot_sky, 10.0)
+
+    # Scaled rest world matrices W_rest[b] in meters
+    w_rest: dict[str, np.ndarray] = {}
+    for nm, m in skel.world_mats.items():
+        ms = m.astype(np.float64).copy()
+        ms[:3, 3] *= global_scale
+        w_rest[nm] = ms
+
+    w_rest_inv: dict[str, np.ndarray] = {nm: np.linalg.inv(m) for nm, m in w_rest.items()}
+
+    # Topological order of Skyrim bones (parent always before child)
+    ordered_bones: list[str] = []
+    visited: set[str] = set()
+
+    def _visit(b: str) -> None:
+        if b in visited or b not in w_rest:
+            return
+        p = skel.parent_names.get(b)
+        if p and p in w_rest:
+            _visit(p)
+        visited.add(b)
+        ordered_bones.append(b)
+
+    for b in w_rest:
+        _visit(b)
+
+    l_local: dict[str, np.ndarray] = {}
+    for b in ordered_bones:
+        p = skel.parent_names.get(b)
+        l_local[b] = (w_rest_inv[p] @ w_rest[b]) if (p and p in w_rest) else w_rest[b].copy()
+
+    def _solve_fk_pose(upright_boots: bool) -> dict[str, np.ndarray]:
+        w_posed: dict[str, np.ndarray] = {}
+        # Root shift locks `NPC Neck [Neck]` onto `hd2_pos["neck"]` (X=0, Y, Z)
+        neck_shift = hd2_pos["neck"] - w_rest["NPC Neck [Neck]"][:3, 3]
+        neck_shift[0] = 0.0
+
+        # Pre- store per-bone world-space delta rotations R_world_override[b] applied as we descend FK!
+        # Because child bones compute `w_posed[parent] @ l_local[child]`, rotating a parent automatically
+        # carries and rotates its entire downstream subtree rigidly with ZERO seam shear!
+        def _propagate(cur_map: dict[str, np.ndarray], root_rot_bone: str, R_delta: np.ndarray) -> None:
+            if root_rot_bone not in cur_map:
+                return
+            pivot = cur_map[root_rot_bone][:3, 3].copy()
+            # Find all descendants of root_rot_bone (including itself)
+            desc = {root_rot_bone}
+            for cand in ordered_bones:
+                p = skel.parent_names.get(cand)
+                if p in desc:
+                    desc.add(cand)
+            for d_b in ordered_bones:
+                if d_b in desc:
+                    M = cur_map[d_b]
+                    M_new = np.eye(4, dtype=np.float64)
+                    M_new[:3, :3] = R_delta @ M[:3, :3]
+                    M_new[:3, 3] = pivot + R_delta @ (M[:3, 3] - pivot)
+                    cur_map[d_b] = M_new
+
+        # Initialize posed = rest + neck_shift
+        for b in ordered_bones:
+            m = w_rest[b].copy()
+            m[:3, 3] += neck_shift
+            w_posed[b] = m
+
+        # 1. Pose Left & Right Arms (Clavicle -> UpperArm -> Twist1/2 -> Forearm -> Twist1/2 -> Hand -> Fingers)
+        for side_sk, s in (("L", "l"), ("R", "r")):
+            b_ua = f"NPC {side_sk} UpperArm [{side_sk}Uar]"
+            b_ut1 = f"NPC {side_sk} UpperarmTwist1 [{side_sk}Ut1]"
+            b_ut2 = f"NPC {side_sk} UpperarmTwist2 [{side_sk}Ut2]"
+            b_fa = f"NPC {side_sk} Forearm [{side_sk}Lar]"
+            b_ft1 = f"NPC {side_sk} ForearmTwist1 [{side_sk}Lt1]"
+            b_ft2 = f"NPC {side_sk} ForearmTwist2 [{side_sk}Lt2]"
+            b_hd = f"NPC {side_sk} Hand [{side_sk}Hnd]"
+
+            # 1a. Swing UpperArm to match HD2 `shoulder -> elbow` direction
+            d_ua_cur = w_posed[b_fa][:3, 3] - w_posed[b_ua][:3, 3]
+            d_ua_tgt = hd2_pos[f"{s}_elbow"] - hd2_pos[f"{s}_shoulder"]
+            R_sh = _swing_rot(d_ua_cur, d_ua_tgt)
+            _propagate(w_posed, b_ua, R_sh)
+
+            # 1b. Swing Forearm at elbow to match HD2 `elbow -> hand` direction
+            d_fa_cur = w_posed[b_hd][:3, 3] - w_posed[b_fa][:3, 3]
+            d_fa_tgt = hd2_pos[f"{s}_hand"] - hd2_pos[f"{s}_elbow"]
+            R_el_swing = _swing_rot(d_fa_cur, d_fa_tgt)
+            _propagate(w_posed, b_fa, R_el_swing)
+
+            # 1c. Align wrist pronation/supination roll around forearm axis using knuckle vector (Index1 - Pinky1),
+            # distributing roll smoothly across ForearmTwist1 (35%), ForearmTwist2 (70%), and Hand (100%)!
+            b_idx1 = f"NPC {side_sk} Finger10 [{side_sk}F10]"
+            b_pnk1 = f"NPC {side_sk} Finger40 [{side_sk}F40]"
+            b_mid1 = f"NPC {side_sk} Finger20 [{side_sk}F20]"
+            u_fore = _norm(d_fa_tgt)
+            k_cur = w_posed[b_idx1][:3, 3] - w_posed[b_pnk1][:3, 3]
+            k_tgt = hd2_pos[f"{s}_index_finger1"] - hd2_pos[f"{s}_pinky_finger1"]
+            k_cur_p = k_cur - np.dot(k_cur, u_fore) * u_fore
+            k_tgt_p = k_tgt - np.dot(k_tgt, u_fore) * u_fore
+            R_roll_full = _swing_rot(k_cur_p, k_tgt_p) if (np.linalg.norm(k_cur_p) > 1e-5 and np.linalg.norm(k_tgt_p) > 1e-5) else np.eye(3)
+
+            # Apply progressive roll to twist bones (twist bones are leaf/sibling helpers under Forearm, NOT ancestors of Hand!)
+            for b_tw, frac in ((b_ft1, 0.35), (b_ft2, 0.70)):
+                if b_tw in w_posed:
+                    R_tw = _slerp_rot(np.eye(3), R_roll_full, frac)
+                    piv = w_posed[b_tw][:3, 3].copy()
+                    w_posed[b_tw][:3, :3] = R_tw @ w_posed[b_tw][:3, :3]
+                    w_posed[b_tw][:3, 3] = piv
+
+            # Apply full roll + fine hand aim at Hand
+            _propagate(w_posed, b_hd, R_roll_full)
+            dh_cur = w_posed[b_mid1][:3, 3] - w_posed[b_hd][:3, 3]
+            dh_tgt = hd2_pos[f"{s}_middle_finger1"] - hd2_pos[f"{s}_hand"]
+            R_hd_fine = _swing_rot(dh_cur, dh_tgt)
+            _propagate(w_posed, b_hd, R_hd_fine)
+
+            # 1d. Finger phalanges (connected FK along each digit)
+            for fi, fpref in enumerate(_FINGER_PREFIX):
+                for ji in range(2):
+                    sk_fn = f"NPC {side_sk} Finger{fi}{ji} [{side_sk}F{fi}{ji}]"
+                    sk_nx = f"NPC {side_sk} Finger{fi}{ji + 1} [{side_sk}F{fi}{ji + 1}]"
+                    hd_fn = f"{s}_{fpref}_finger{ji + 1}"
+                    hd_nx = f"{s}_{fpref}_finger{ji + 2}"
+                    if sk_fn in w_posed and sk_nx in w_posed and hd_fn in hd2_pos and hd_nx in hd2_pos:
+                        vf_cur = w_posed[sk_nx][:3, 3] - w_posed[sk_fn][:3, 3]
+                        vf_tgt = hd2_pos[hd_nx] - hd2_pos[hd_fn]
+                        _propagate(w_posed, sk_fn, _swing_rot(vf_cur, vf_tgt))
+
+        # 2. Pose Left & Right Legs (Thigh -> Calf -> Foot)
+        for side_sk, s in (("L", "l"), ("R", "r")):
+            b_th = f"NPC {side_sk} Thigh [{side_sk}Thg]"
+            b_cf = f"NPC {side_sk} Calf [{side_sk}Clf]"
+            b_ft = f"NPC {side_sk} Foot [{side_sk}ft ]"
+            b_to = f"NPC {side_sk} Toe0 [{side_sk}Toe]"
+
+            d_th_cur = w_posed[b_cf][:3, 3] - w_posed[b_th][:3, 3]
+            d_th_tgt = hd2_pos[f"{s}_knee"] - hd2_pos[f"{s}_thigh"]
+            _propagate(w_posed, b_th, _swing_rot(d_th_cur, d_th_tgt))
+
+            d_cf_cur = w_posed[b_ft][:3, 3] - w_posed[b_cf][:3, 3]
+            d_cf_tgt = hd2_pos[f"{s}_foot"] - hd2_pos[f"{s}_knee"]
+            R_cf = _swing_rot(d_cf_cur, d_cf_tgt)
+            _propagate(w_posed, b_cf, R_cf)
+
+            if upright_boots:
+                # Undo vertical pitch/roll on the high-heel boot foot below ankle so stiletto heel stays vertical,
+                # keeping only horizontal toe yaw alignment!
+                # First restore upright Z orientation below ankle, then yaw to match HD2 foot forward XY
+                R_undo_tilt = R_cf.T
+                _propagate(w_posed, b_ft, R_undo_tilt)
+                df_cur_xy = np.array([w_posed[b_to][0, 3] - w_posed[b_ft][0, 3], w_posed[b_to][1, 3] - w_posed[b_ft][1, 3], 0.0])
+                toe_hd = hd2_pos.get(f"{s}_toe", hd2_pos[f"{s}_ball"])
+                df_tgt_xy = np.array([toe_hd[0] - hd2_pos[f"{s}_foot"][0], toe_hd[1] - hd2_pos[f"{s}_foot"][1], 0.0])
+                if np.linalg.norm(df_cur_xy) > 1e-4 and np.linalg.norm(df_tgt_xy) > 1e-4:
+                    _propagate(w_posed, b_ft, _swing_rot(df_cur_xy, df_tgt_xy))
+            else:
+                df_cur = w_posed[b_to][:3, 3] - w_posed[b_ft][:3, 3]
+                df_tgt = hd2_pos[f"{s}_ball"] - hd2_pos[f"{s}_foot"]
+                _propagate(w_posed, b_ft, _swing_rot(df_cur, df_tgt))
+
+        return w_posed
+
+    w_posed_std = _solve_fk_pose(upright_boots=False)
+    w_posed_boot = _solve_fk_pose(upright_boots=True)
+
+    std_deform = {b: (w_posed_std[b] @ w_rest_inv[b]) for b in ordered_bones}
+    boot_deform = {b: (w_posed_boot[b] @ w_rest_inv[b]) for b in ordered_bones}
+
+    # Build smooth C^inf Gaussian RBF warp from posed Skyrim joint landmarks -> exact HD2 joint landmarks!
+    landmark_pairs = [
+        ("NPC Neck [Neck]", "neck"),
+        ("NPC Head [Head]", "head"),
+        ("NPC Spine2 [Spn2]", "chest"),
+        ("NPC Spine1 [Spn1]", "spine2"),
+        ("NPC Pelvis [Pelv]", "hips"),
+        ("NPC L Clavicle [LClv]", "l_clavicle"),
+        ("NPC R Clavicle [RClv]", "r_clavicle"),
+        ("NPC L UpperArm [LUar]", "l_shoulder"),
+        ("NPC R UpperArm [RUar]", "r_shoulder"),
+        ("NPC L Forearm [LLar]", "l_elbow"),
+        ("NPC R Forearm [RLar]", "r_elbow"),
+        ("NPC L Hand [LHnd]", "l_hand"),
+        ("NPC R Hand [RHnd]", "r_hand"),
+        ("NPC L Finger21 [LF21]", "l_middle_finger2"),
+        ("NPC R Finger21 [RF21]", "r_middle_finger2"),
+        ("NPC L Thigh [LThg]", "l_thigh"),
+        ("NPC R Thigh [RThg]", "r_thigh"),
+        ("NPC L Calf [LClf]", "l_knee"),
+        ("NPC R Calf [RClf]", "r_knee"),
+        ("NPC L Foot [Lft ]", "l_foot"),
+        ("NPC R Foot [Rft ]", "r_foot"),
+    ]
+    ctrl_src = []
+    ctrl_disp = []
+    for sk_nm, hd_nm in landmark_pairs:
+        if sk_nm in w_posed_std and hd_nm in hd2_pos:
+            ps = w_posed_std[sk_nm][:3, 3]
+            pt = hd2_pos[hd_nm]
+            ctrl_src.append(ps)
+            ctrl_disp.append(pt - ps)
+
+    ctrl_pts = np.array(ctrl_src, dtype=np.float64)
+    disp_pts = np.array(ctrl_disp, dtype=np.float64)
+    sigma = 0.20  # 20 cm smooth Gaussian support radius (zero high-frequency folding!)
+    diff_mat = ctrl_pts[:, None, :] - ctrl_pts[None, :, :]
+    K = np.exp(-np.sum(diff_mat ** 2, axis=2) / (2.0 * sigma ** 2)) + 0.035 * np.eye(len(ctrl_pts))
+    rbf_w = np.linalg.solve(K, disp_pts)
+
+    boot_ankle_shift = {
+        "l": hd2_pos["l_foot"] - w_posed_boot["NPC L Foot [Lft ]"][:3, 3],
+        "r": hd2_pos["r_foot"] - w_posed_boot["NPC R Foot [Rft ]"][:3, 3],
+    }
+
+    return ConnectedFkWarpContext(
+        global_scale=global_scale,
+        std_deform=std_deform,
+        boot_deform=boot_deform,
+        rbf_ctrl_pts=ctrl_pts,
+        rbf_weights=rbf_w,
+        rbf_sigma=sigma,
+        boot_ankle_shift=boot_ankle_shift,
+    )
+
+
+def _apply_rbf_warp(pts: np.ndarray, ctx: ConnectedFkWarpContext) -> np.ndarray:
+    diff = pts.astype(np.float64)[:, None, :] - ctx.rbf_ctrl_pts[None, :, :]
+    phi = np.exp(-np.sum(diff ** 2, axis=2) / (2.0 * ctx.rbf_sigma ** 2))
+    return (pts.astype(np.float64) + phi @ ctx.rbf_weights).astype(np.float32)
+
+
+def _resolve_skyrim_bone_to_hd2(
+    bname: str,
+    skel: SkyrimSkeleton,
+    extra_parents: dict[str, str | None],
+) -> str:
+    if bname in SKYRIM_TO_HD2_BONE:
+        return SKYRIM_TO_HD2_BONE[bname]
+    cur: str | None = bname
+    seen: set[str] = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        if cur in SKYRIM_TO_HD2_BONE:
+            return SKYRIM_TO_HD2_BONE[cur]
+        if cur in skel.parent_names:
+            cur = skel.parent_names[cur]
+        else:
+            cur = extra_parents.get(cur)
+    return "hips"
+
+
+def _find_nearest_skel_bone(bname: str, std_deform: dict[str, np.ndarray], skel: SkyrimSkeleton, extra_parents: dict[str, str | None]) -> str:
+    if bname in std_deform:
+        return bname
+    # Handle strip-"NPC " aliases like "L Breast01" -> "NPC L Breast01" or walk parents
+    if ("NPC " + bname) in std_deform:
+        return "NPC " + bname
+    cur: str | None = bname
+    seen: set[str] = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        if cur in std_deform:
+            return cur
+        if ("NPC " + cur) in std_deform:
+            return "NPC " + cur
+        if cur in skel.parent_names:
+            cur = skel.parent_names[cur]
+        else:
+            cur = extra_parents.get(cur)
+    low = bname.lower()
+    if "breast" in low or "chest" in low:
+        return "NPC Spine2 [Spn2]"
+    return "NPC Pelvis [Pelv]"
+
+
+def _deform_nif_shape_to_hd2(
+    shape: NifShape,
+    skel: SkyrimSkeleton,
+    extra_parents: dict[str, str | None],
+    ctx: ConnectedFkWarpContext,
+    is_boot: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pose a Skyrim `NifShape` into HD2 world meters via connected FK DQS + smooth C^inf RBF landmark warp."""
+    verts_s = shape.vertices.astype(np.float64) * ctx.global_scale
+    nrms_s = (
+        shape.normals.astype(np.float64)
+        if (shape.normals is not None and len(shape.normals) == len(verts_s))
+        else np.tile(np.array([[0.0, 1.0, 0.0]]), (len(verts_s), 1))
+    )
+    n_v = len(verts_s)
+    deform_dict = ctx.boot_deform if is_boot else ctx.std_deform
+
+    if shape.bone_weights is None or shape.bone_indices is None or not shape.bone_names:
+        M = deform_dict["NPC Pelvis [Pelv]"]
+        posed_v = (verts_s @ M[:3, :3].T + M[:3, 3]).astype(np.float32)
+        warped_v = _apply_rbf_warp(posed_v, ctx)
+        return warped_v, np.full(n_v, REG_TORSO, dtype=np.int32)
+
+    palette_skel = [_find_nearest_skel_bone(bn, deform_dict, skel, extra_parents) for bn in shape.bone_names]
+    palette_hd2 = [_resolve_skyrim_bone_to_hd2(bn, skel, extra_parents) for bn in palette_skel]
+    palette_reg = []
+    for hbn in palette_hd2:
+        if hbn.startswith("l_") and ("shoulder" in hbn or "elbow" in hbn or "hand" in hbn or "finger" in hbn):
+            palette_reg.append(REG_L_ARM)
+        elif hbn.startswith("r_") and ("shoulder" in hbn or "elbow" in hbn or "hand" in hbn or "finger" in hbn):
+            palette_reg.append(REG_R_ARM)
+        elif hbn.startswith("l_") and ("thigh" in hbn or "knee" in hbn or "foot" in hbn or "ball" in hbn):
+            palette_reg.append(REG_L_LEG)
+        elif hbn.startswith("r_") and ("thigh" in hbn or "knee" in hbn or "foot" in hbn or "ball" in hbn):
+            palette_reg.append(REG_R_LEG)
+        else:
+            palette_reg.append(REG_TORSO)
+    palette_reg_arr = np.array(palette_reg, dtype=np.int32)
+
+    deform_mats = np.stack([deform_dict[bn] for bn in palette_skel], axis=0)
+    b_idx = np.clip(shape.bone_indices.astype(np.int32), 0, len(palette_skel) - 1)
+    b_w = shape.bone_weights.astype(np.float64).copy()
+
+    # Clean stray Breast/Spine weight leakage ONLY on vertices clearly out along the free forearm/upperarm shaft
+    # (`|X_sky| > 18.0` Skyrim units), where Outfit Studio auto-weight accidentally copied ribcage weights in A-pose!
+    is_arm_pal = np.isin(palette_reg_arr, [REG_L_ARM, REG_R_ARM])
+    is_torso_pal = (palette_reg_arr == REG_TORSO)
+    arm_w_sum = np.sum(np.where(is_arm_pal[b_idx], b_w, 0.0), axis=1)
+    scrub_mask = (np.abs(shape.vertices[:, 0]) > 18.0) & (arm_w_sum >= 0.30)
+    if np.any(scrub_mask):
+        for k in range(b_idx.shape[1]):
+            kill = scrub_mask & is_torso_pal[b_idx[:, k]]
+            b_w[kill, k] = 0.0
+
+    w_sum = b_w.sum(axis=1, keepdims=True)
+    unw = (w_sum[:, 0] < 1e-6)
+    b_w = np.where(w_sum > 1e-6, b_w / np.maximum(w_sum, 1e-6), 0.0)
+    if np.any(unw):
+        b_w[unw, 0] = 1.0
+
+    posed_v, _posed_n = _dqs_skin(verts_s, nrms_s, b_idx, b_w, deform_mats)
+
+    reg_votes = np.zeros((n_v, 5), dtype=np.float64)
+    for k in range(b_idx.shape[1]):
+        np.add.at(reg_votes, (np.arange(n_v), palette_reg_arr[b_idx[:, k]]), b_w[:, k])
+    regs = np.argmax(reg_votes, axis=1).astype(np.int32)
+
+    if is_boot:
+        # On boots, blend smoothly from rigid ankle shift below Z=0.14m to full RBF warp above Z=0.22m
+        # so stiletto heels stay 100% straight and distortion-free!
+        rbf_v = _apply_rbf_warp(posed_v, ctx)
+        rigid_v = posed_v.copy().astype(np.float32)
+        left_m = posed_v[:, 0] <= 0.0
+        rigid_v[left_m] += ctx.boot_ankle_shift["l"].astype(np.float32)
+        rigid_v[~left_m] += ctx.boot_ankle_shift["r"].astype(np.float32)
+        t_b = np.clip((posed_v[:, 2] - 0.13) / 0.10, 0.0, 1.0).astype(np.float32)[:, None]
+        warped_v = (1.0 - t_b) * rigid_v + t_b * rbf_v
+    else:
+        warped_v = _apply_rbf_warp(posed_v, ctx)
+
+    return warped_v.astype(np.float32), regs
+
+
+def _group_spare_unit_slots(spare_units: list[UnitSlotRecord], visual_units: list[UnitSlotRecord]) -> tuple[list[list[dict[str, Any]]], dict[str, int]]:
+    """Group spare hidden armor Units into usable slot targets (`Any` singletons + `(Slim, Stocky)` pairs)."""
+    # Pick best full-skeleton template Unit IDs for Slim, Stocky, and Any
+    slim_vis = [u for u in visual_units if u.body_type == "Slim"]
+    stocky_vis = [u for u in visual_units if u.body_type == "Stocky"]
+    any_vis = [u for u in visual_units if u.body_type == "Any"]
+    best_slim = max(slim_vis, key=lambda u: u.total_bones, default=max(visual_units, key=lambda u: u.total_bones))
+    best_stocky = max(stocky_vis, key=lambda u: u.total_bones, default=best_slim)
+    best_any = max(any_vis, key=lambda u: u.total_bones, default=best_stocky)
+
+    template_units = {
+        "slim": best_slim.unit_id,
+        "stocky": best_stocky.unit_id,
+        "any": best_any.unit_id,
+    }
+
+    # Group Slim+Stocky pairs by (slot, piece_type), plus Any singletons
+    by_pair: dict[tuple[str, str], dict[str, UnitSlotRecord]] = {}
+    any_slots: list[UnitSlotRecord] = []
+    for u in spare_units:
+        if u.body_type == "Any":
+            any_slots.append(u)
+        elif u.body_type in ("Slim", "Stocky"):
+            by_pair.setdefault((u.slot, u.piece_type), {})[u.body_type] = u
+
+    slot_groups: list[list[dict[str, Any]]] = []
+    # Prefer paired Torso/Hip/Shoulder Armor slots first, then Any Limb Armor slots
+    preferred_order = ["Torso", "Hip", "RightShoulder", "LeftShoulder"]
+    paired_items = sorted(
+        by_pair.items(),
+        key=lambda kv: (preferred_order.index(kv[0][0]) if kv[0][0] in preferred_order else 99, kv[0][0], kv[0][1]),
+    )
+    for (_s, _p), d in paired_items:
+        if "Slim" in d and "Stocky" in d:
+            slot_groups.append([
+                {"unit_id": f"0x{d['Slim'].unit_hex}", "template_key": "slim", "slot": d["Slim"].slot},
+                {"unit_id": f"0x{d['Stocky'].unit_hex}", "template_key": "stocky", "slot": d["Stocky"].slot},
+            ])
+    for u in any_slots:
+        slot_groups.append([
+            {"unit_id": f"0x{u.unit_hex}", "template_key": "any", "slot": u.slot},
+        ])
+
+    return slot_groups, template_units
+
+
+def _compile_outfit_materials_to_hd2(
+    cfg: ProjectConfig,
+    vfs: Mo2Vfs,
+    skel: SkyrimSkeleton,
+    extra_world: dict[str, np.ndarray],
+    extra_parents: dict[str, str | None],
+    outfit_nifs_and_shapes: list[tuple[str, list[NifShape]]],
+    work_dir: Path,
+    warnings: list[str],
+) -> tuple[dict[int, str], dict[str, int], list[PatchEntryPayload]]:
+    """Compile Skyrim outfit DDS textures into genuine HD2 Stingray Material + Texture entries via `hd2mod vpk2patch`."""
+    tex_cache = work_dir / "_tex_cache"
+    model_folder = sanitize_mat_name(cfg.name)
+    mat_compiler = MaterialCompiler(
+        cfg=cfg,
+        vfs=vfs,
+        model_folder=model_folder,
+        cache_dir=tex_cache,
+    )
+    compiled_materials: list[CompiledMaterial] = []
+    tagged_shapes: list[tuple[NifShape, str, bool]] = []
+    shape_to_mat_name: dict[int, str] = {}
+
+    for part_label, shapes in outfit_nifs_and_shapes:
+        role = f"outfit_{_strip_weight_suffix_local(part_label)}"
+        for s in shapes:
+            cmat = mat_compiler.compile_shape_material(s, role)
+            compiled_materials.append(cmat)
+            shape_to_mat_name[id(s)] = cmat.name
+            tagged_shapes.append((s, cmat.name, False))
+
+    # Build minimal carrier VPK so `hd2mod vpk2patch` invokes SourceMaterialConverter on every outfit material
+    bones, retargeted_parts, _bone_map = build_source_rig_and_retarget(
+        shapes=tagged_shapes,
+        skel=skel,
+        cfg=cfg.rig,
+        extra_bone_world=extra_world,
+        extra_bone_parents=extra_parents,
+    )
+    mat_vpk_dir = work_dir / "_outfit_mat_vpk"
+    mat_vpk_dir.mkdir(parents=True, exist_ok=True)
+    model_stem = "models/survivors/survivor_namvet"
+    internal_mdl_name = "survivors/survivor_namvet.mdl"
+    material_dir = f"models/{model_folder}"
+    mdl_bytes, vvd_bytes, vtx_bytes = compile_source_model(
+        model_internal_name=internal_mdl_name,
+        material_folder=material_dir,
+        bones=bones,
+        parts=retargeted_parts,
+        materials=compiled_materials,
+    )
+    vpk_files: dict[str, bytes] = {
+        f"{model_stem}.mdl": mdl_bytes,
+        f"{model_stem}.vvd": vvd_bytes,
+        f"{model_stem}.dx90.vtx": vtx_bytes,
+    }
+    for cm in compiled_materials:
+        vpk_files[f"materials/{material_dir}/{cm.name}.vmt"] = cm.vmt_text.encode("utf-8")
+        for tstem, tbytes in cm.textures.items():
+            vpk_files[f"materials/{material_dir}/{tstem}.vtf"] = tbytes
+
+    vpk_path = mat_vpk_dir / f"{model_folder}_outfit_mats.vpk"
+    write_vpk(vpk_path, vpk_files)
+
+    # Run vpk2patch with deterministic namespace so outfit Material/Texture IDs never collide with base mod!
+    cfg_mat = ProjectConfig.from_dict(cfg.to_dict())
+    cfg_mat.hd2.auto_import = False
+    cfg_mat.hd2.embed_physbones = False
+    cfg_mat.hd2.vpk2patch_extra_args = list(cfg.hd2.vpk2patch_extra_args) + ["--id-namespace", f"{cfg.name}_skyrim_outfit"]
+    hd2_res = run_vpk2patch(cfg_mat, vpk_path, mat_vpk_dir)
+    if not hd2_res.ok or hd2_res.patch_file is None:
+        raise RuntimeError(f"Failed to compile outfit materials via vpk2patch: {hd2_res.logs}")
+
+    vpk_mod_dir = hd2_res.patch_file.parent
+    sec_json_path = vpk_mod_dir / "sections.json"
+    mat_patch_1 = vpk_mod_dir / "9ba626afa44a3aa3.patch_1"
+    if not sec_json_path.is_file() or not mat_patch_1.is_file():
+        raise FileNotFoundError(f"vpk2patch did not produce sections.json / patch_1 in {vpk_mod_dir}")
+
+    sec_doc = json.loads(sec_json_path.read_text(encoding="utf-8"))
+    mat_name_to_id: dict[str, int] = {}
+    for u_item in sec_doc.get("units", []):
+        for sec in u_item.get("sections", []):
+            src_m = str(sec.get("sourceMaterial") or "").strip()
+            mid_hex = str(sec.get("materialId") or "").strip()
+            if src_m and mid_hex:
+                mat_name_to_id[src_m] = int(mid_hex, 16)
+
+    _, _, mat_entries = parse_patch_toc(mat_patch_1)
+    asset_entries = [e for e in mat_entries if e.type_id != TYPE_UNIT]
+    return shape_to_mat_name, mat_name_to_id, asset_entries
+
+
+def _strip_weight_suffix_local(stem: str) -> str:
+    low = stem.lower()
+    return low[:-2] if (low.endswith("_1") or low.endswith("_0")) else low
+
+
+def _export_ias_for_merged_base_mod(
+    cfg: ProjectConfig,
+    armor_code: str,
+    unit_entries_by_hex: dict[str, PatchEntryPayload],
+    material_patch_entries: list[PatchEntryPayload],
+    hdr_prefix: bytes,
+    out_dir: Path,
+    work_dir: Path,
+    preview_png: Path | None,
+    helmet_hexes: set[str] | None = None,
+    base_skin_hexes: set[str] | None = None,
+    min_sole_z: float = 0.0,
+    has_boots: bool = False,
+) -> tuple[IasExportResult, bool, int]:
+    """Export IAS dual-package (`*_patch.zip` + `*.hd2irpack.zip`) for an HD2-base-mod + Skyrim-outfit build."""
+    res = IasExportResult(ok=False, armor_code=armor_code)
+    armor = resolve_ias_armor(cfg, armor_code)
+    res.body_archive = armor.body_archive
+    res.helmet_archive = armor.helmet_archive
+
+    # Create temporary patch containing one visual unit to generate clean IAS point dummy
+    vis_entry = next(e for e in unit_entries_by_hex.values() if len(e.gpu_data) > 5000)
+    tmp_p = work_dir / "_ias_point_seed.patch_0"
+    write_patch_triad(tmp_p, hdr_prefix, [vis_entry])
+    hidden_toc, hidden_gpu = _make_hidden_dummy_unit(cfg, tmp_p, vis_entry.file_id, ias_point=True)
+
+    source_block_63, _src_names, hash_to_src_idx = _load_ias_source_table_63(cfg)
+
+    used_custom_rig = False
+    jiggle_bone_names: list[str] = []
+    ias_unit_map = dict(unit_entries_by_hex)
+
+    if cfg.rig.ias_custom_skeleton:
+        from .hd2_base_ias_rig import build_base_mod_ias_custom_rig, upgrade_merged_units_to_ias_custom_rig
+        custom_rig = build_base_mod_ias_custom_rig(
+            cfg=cfg,
+            source_block_63=source_block_63,
+            source_names_63=_src_names,
+            min_sole_z=min_sole_z,
+            has_boots=has_boots,
+        )
+        ias_unit_map, upg_logs = upgrade_merged_units_to_ias_custom_rig(
+            unit_entries_by_hex=ias_unit_map,
+            helmet_hexes=helmet_hexes or set(),
+            rig=custom_rig,
+            source_names_63=_src_names,
+            base_skin_hexes=base_skin_hexes,
+        )
+        res.logs.extend(upg_logs)
+        jiggle_bone_names = list(custom_rig.jiggle_bone_names)
+        used_custom_rig = True
+
+    hash_to_name = _load_bone_name_by_hash(cfg, jiggle_bone_names)
+    jiggle_hashes = {murmur32_hd2(n) for n in jiggle_bone_names}
+    protected_bone_hashes = set(hash_to_src_idx.keys()) | jiggle_hashes
+
+    project_id = hashlib.md5(f"skyrim2hd2_base|{cfg.name}|{armor.code}".encode("utf-8")).hexdigest()
+    safe_name = "".join(c if (c.isalnum() or c in "_-") else "_" for c in cfg.name).strip("_") or "skyrim_ias"
+    safe_armor = "".join(c if (c.isalnum() or c in "_-") else "_" for c in armor.code).strip("_")
+
+    staging_root = out_dir if cfg.hd2.keep_unpacked else work_dir
+    ias_patch_dir = staging_root / f"{safe_name}_{safe_armor}_ias_patch"
+    ias_patch_dir.mkdir(parents=True, exist_ok=True)
+    res.ias_patch_dir = ias_patch_dir
+
+    irpack_files: dict[str, bytes] = {}
+    members_meta: list[dict[str, Any]] = []
+
+    def process_domain(domain: str, archive_hex: str, equip_hex: str, slots_map: dict[str, list[str]]) -> None:
+        archive_hex = archive_hex.lower()
+        equip_hex = equip_hex.lower()
+        patch_entries: list[PatchEntryPayload] = []
+        iso_unit_lines: list[str] = []
+        iso_profile_lines: list[str] = []
+        rig_profiles: list[tuple[int, int, list[RigTargetSpec]]] = []
+        member_paths: list[str] = []
+        extra_unit_ids: list[int] = []
+
+        known_src_hexes = {u.lower() for ul in slots_map.values() for u in ul}
+        all_closure_units = _load_ias_stock_closure_units(cfg, domain, archive_hex, equip_hex)
+        extra_hide_units = [u for u in all_closure_units if u not in known_src_hexes]
+        full_slots_map: dict[str, list[str]] = {k: [u.lower() for u in ul] for k, ul in slots_map.items()}
+        if extra_hide_units:
+            full_slots_map["_VanillaExtraHide"] = extra_hide_units
+
+        used_ids: set[int] = set()
+        for _s_name, u_hexes in full_slots_map.items():
+            for u_h in u_hexes:
+                used_ids.add(int(u_h, 16))
+                cand_e = ias_unit_map.get(u_h.lower())
+                if cand_e is None or len(cand_e.gpu_data) <= 2000:
+                    used_ids.add(_ias_sdk_point_unit_id(project_id, archive_hex, u_h))
+
+        valid_ias_slots = {"Head", "Torso", "Hips", "LeftLeg", "RightLeg", "LeftArm", "RightArm"}
+
+        for slot_name, vanilla_unit_hexes in full_slots_map.items():
+            clean_slot = "Head" if domain == "helmet" else (slot_name if slot_name in valid_ias_slots else "Torso")
+            for idx_u, src_hex in enumerate(vanilla_unit_hexes):
+                cand_e = ias_unit_map.get(src_hex.lower())
+                is_visual = cand_e is not None and len(cand_e.gpu_data) > 2000
+
+                if is_visual and cand_e is not None:
+                    pub_int = _stable_u64(f"{project_id}|{archive_hex}|{slot_name}|{src_hex}|{idx_u}")
+                    while pub_int in used_ids or pub_int == 0:
+                        pub_int = (pub_int + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+                    used_ids.add(pub_int)
+                else:
+                    pub_int = _ias_sdk_point_unit_id(project_id, archive_hex, src_hex)
+
+                pub_hex = f"{pub_int:016x}"
+                extra_unit_ids.append(pub_int)
+                iso_unit_lines.append(f"unit=0x{src_hex.upper()},0x{pub_hex.upper()}")
+                res.published_units[f"{domain}:{slot_name}:{src_hex}"] = pub_hex
+
+                if is_visual and cand_e is not None:
+                    norm_toc = _normalize_ias_unit_topology(
+                        cand_e.toc_data,
+                        unique_mesh_tag=f"ias_{pub_hex}",
+                        protected_hashes=protected_bone_hashes,
+                        prefer_head=(domain == "helmet" or clean_slot == "Head"),
+                    )
+                    patch_entries.append(PatchEntryPayload(
+                        file_id=pub_int,
+                        type_id=TYPE_UNIT,
+                        toc_data=norm_toc,
+                        stream_data=cand_e.stream_data,
+                        gpu_data=cand_e.gpu_data,
+                        unk1=cand_e.unk1,
+                        unk2=cand_e.unk2,
+                        unk3=cand_e.unk3,
+                        unk4=cand_e.unk4,
+                    ))
+                    unit_nodes = read_unit_transform_info(norm_toc)
+                    targets, palette_slots = _build_profile_targets_from_unit(
+                        unit_nodes, hash_to_src_idx, hash_to_name, jiggle_hashes,
+                    )
+                    rig_profiles.append((pub_int, palette_slots, targets))
+                    iso_profile_lines.append(f"rig_profile=0x{pub_hex.upper()}")
+
+                    if cfg.rig.export_jigglebones and jiggle_hashes:
+                        phys_bytes = build_hd2phys_bytes(
+                            unit_id=pub_int,
+                            palette_slots=palette_slots,
+                            targets=targets,
+                            stiffness=max(1.0, min(12.0, cfg.rig.jiggle_stiffness / 45.0)),
+                            drag=max(0.03, min(0.50, cfg.rig.jiggle_damping / 80.0)),
+                            limit_angle_deg=cfg.rig.jiggle_pitch_limit,
+                            include_body_colliders=bool(cfg.rig.ias_body_colliders),
+                            slot_name=clean_slot,
+                        )
+                        if phys_bytes is not None:
+                            phys_rel = f"HD2IndependentRig/{project_id}.{archive_hex}.{clean_slot}.{pub_hex}.hd2phys"
+                            irpack_files[phys_rel] = phys_bytes
+                            member_paths.append(phys_rel)
+                            res.physics_files.append(phys_rel)
+                else:
+                    patch_entries.append(PatchEntryPayload(
+                        file_id=pub_int,
+                        type_id=TYPE_UNIT,
+                        toc_data=hidden_toc,
+                        gpu_data=hidden_gpu,
+                    ))
+
+        vanilla_assets = _fetch_vanilla_archive_assets(cfg, archive_hex)
+        pkg_bytes = build_stingray_package_bytes(vanilla_assets, extra_unit_ids)
+        patch_entries.insert(0, PatchEntryPayload(
+            file_id=int(archive_hex, 16),
+            type_id=TYPE_PACKAGE,
+            toc_data=pkg_bytes,
+        ))
+        out_patch = ias_patch_dir / f"{archive_hex}.patch_0"
+        write_patch_triad(out_patch, hdr_prefix, patch_entries)
+
+        rig_bytes = build_rigbin_bytes(source_block_63, rig_profiles)
+        rig_rel = f"HD2IndependentRig/{project_id}.{archive_hex}.rigbin"
+        irpack_files[rig_rel] = rig_bytes
+        member_paths.append(rig_rel)
+
+        iso_id = _ias_isolation_id(project_id, archive_hex)
+        iso_lines = (
+            [
+                "isolation_version=1",
+                f"isolation_id={iso_id}",
+                f"domain={domain}",
+                f"archive=0x{archive_hex.upper()}",
+                f"equipment=0x{equip_hex.upper()}",
+            ]
+            + sorted(iso_unit_lines)
+            + sorted(iso_profile_lines)
+        )
+        iso_rel = f"HD2IndependentRig/{iso_id}.isolation.ini"
+        irpack_files[iso_rel] = ("\n".join(iso_lines) + "\n").encode("utf-8")
+        member_paths.append(iso_rel)
+
+        members_meta.append({
+            "archive": archive_hex,
+            "project": project_id,
+            "files": [
+                {"path": mp, "sha256": hashlib.sha256(irpack_files[mp]).hexdigest()}
+                for mp in sorted(member_paths)
+            ],
+        })
+
+    process_domain("body", armor.body_archive, armor.body_equipment, armor.body_slots)
+    process_domain("helmet", armor.helmet_archive, armor.helmet_equipment, armor.helmet_slots)
+
+    # Write combined `9ba626afa44a3aa3.patch_0` (base mod materials + Skyrim outfit materials)
+    dst_mat = ias_patch_dir / "9ba626afa44a3aa3.patch_0"
+    write_patch_triad(dst_mat, hdr_prefix, material_patch_entries)
+
+    if cfg.hd2.package_as_zip:
+        patch_zip = out_dir / f"{safe_name}_{safe_armor}_patch.zip"
+        package_patch_dir_to_zip(
+            patch_dir=ias_patch_dir,
+            output_zip=patch_zip,
+            mod_name=f"{cfg.name} (IAS {armor.code})",
+            description=f"SkyrimToHD2 ({cfg.body.base_hd2_mod} body + Skyrim outfit) IAS patch package.",
+            guid_seed=f"{cfg.name}.{armor.code}.ias_patch",
+            preview_png=preview_png,
+        )
+        res.ias_patch_zip_path = patch_zip
+
+    from datetime import datetime, timezone
+    mod_group = {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "id": hashlib.md5(f"group|{project_id}".encode()).hexdigest(),
+        "members": members_meta,
+        "name": f"{cfg.name} ({armor.code})",
+        "schema": "HD2RuntimeGroup1",
+    }
+    irpack_path = out_dir / f"{safe_name}_{safe_armor}.hd2irpack.zip"
+    with zipfile.ZipFile(irpack_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mod_group.json", (json.dumps(mod_group, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        for rel_p in sorted(irpack_files.keys()):
+            zf.writestr(rel_p, irpack_files[rel_p])
+    res.irpack_zip_path = irpack_path
+
+    val = validate_irpack_with_ias_dll(cfg, irpack_path, ias_patch_dir=ias_patch_dir)
+    res.validation = val
+    res.ok = bool(val.get("ok") or val.get("skipped"))
+    if res.ok and not val.get("skipped"):
+        res.logs.append(
+            f"IAS C++ DLL & Assembly validation PASSED: profiles={val.get('profiles')}, "
+            f"physics={(val.get('status') or {}).get('physics_configs')}, "
+            f"live_frame_ok={val.get('live_frame_retarget_ok')}"
+        )
+    return res, used_custom_rig, len(jiggle_bone_names)
+
+
+def extract_world_lod0_meshes_from_patch(
+    cfg: ProjectConfig,
+    patch_file: Path,
+) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    """Read back LOD0 visual meshes from any HD2 `.patch_0`, transformed into world character space via `TransformInfo`."""
+    tools_dir = Path(cfg.paths.hd2_manager_root) / "tools"
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
+    import hd2unit  # type: ignore
+
+    patch_file = patch_file.resolve()
+    _, _, entries = parse_patch_toc(patch_file)
+    # Pick non-duplicate body variant (exclude Slim duplicates if Stocky exists at identical slot)
+    vis_keys = ",".join(
+        f"0x{TYPE_UNIT:016x}:0x{e.file_id:016x}"
+        for e in entries
+        if e.type_id == TYPE_UNIT and len(e.gpu_data) > 2000
+    )
+    info: dict[str, Any] = {}
+    if vis_keys:
+        proc = _run_hd2mod(
+            Path(cfg.paths.hd2mod_exe),
+            [
+                "unit", "show", str(patch_file),
+                "--keys", vis_keys,
+                "--manager-root", str(cfg.paths.hd2_manager_root), "--json",
+            ],
+            cwd=Path(cfg.paths.hd2_manager_root),
+        )
+        info = _try_parse_json(proc.stdout) or {}
+    skip_slim_ids: set[int] = set()
+    stocky_slots: set[tuple[str, str]] = set()
+    unit_meta = info.get("units") or []
+    for u in unit_meta:
+        c = u.get("customization") or {}
+        if "Stocky" in str(c.get("bodyType", "")):
+            stocky_slots.add((str(c.get("slot")), str(c.get("pieceType"))))
+    for u in unit_meta:
+        c = u.get("customization") or {}
+        if "Slim" in str(c.get("bodyType", "")) and (str(c.get("slot")), str(c.get("pieceType"))) in stocky_slots:
+            uhex = str(u["unitKey"]).split(":")[-1]
+            skip_slim_ids.add(int(uhex, 16))
+
+    out: list[tuple[str, np.ndarray, np.ndarray]] = []
+    for e in entries:
+        if e.type_id != TYPE_UNIT or len(e.gpu_data) <= 2000 or e.file_id in skip_slim_ids:
+            continue
+        toc = e.toc_data
+        nodes = read_unit_transform_info(toc)
+        if not nodes:
+            continue
+        u = hd2unit.Unit(toc, e.gpu_data)
+        mi_base = u.mesh_info_offset
+        n_meshes = struct.unpack_from("<I", toc, mi_base)[0]
+        for mi in range(n_meshes):
+            rel = struct.unpack_from("<I", toc, mi_base + 4 + mi * 4)[0]
+            moff = mi_base + rel
+            tr_idx = struct.unpack_from("<I", toc, moff + 48)[0]
+            lod_idx = struct.unpack_from("<i", toc, moff + 56)[0]
+            st_idx = struct.unpack_from("<I", toc, moff + 60)[0]
+            num_sec = struct.unpack_from("<I", toc, moff + 120)[0]
+            sec_off = moff + struct.unpack_from("<I", toc, moff + 124)[0]
+            if lod_idx != 0 or st_idx >= len(u.streams) or tr_idx >= len(nodes):
+                continue
+            s = u.streams[st_idx]
+            pos_c = s.comp("position", 0)
+            if pos_c is None or s.num_vertices == 0 or s.num_indices == 0:
+                continue
+            raw = np.frombuffer(u.gpu, dtype=np.uint8, count=s.num_vertices * s.vertex_stride, offset=s.vertex_buffer_offset).reshape(s.num_vertices, s.vertex_stride)
+            poff = pos_c["byte_offset"]
+            xyz = np.frombuffer(raw[:, poff : poff + 12].tobytes(), dtype=np.float32).reshape(s.num_vertices, 3)
+            wmat = np.array(nodes[tr_idx].world_mat16, dtype=np.float64).reshape(4, 4)
+            pts_w = (xyz @ wmat[:3, :3] + wmat[3, :3]).astype(np.float32)
+
+            idx_dtype = np.uint32 if s.index_buffer_type == 1 else np.uint16
+            ibuf = np.frombuffer(u.gpu, dtype=idx_dtype, count=s.num_indices, offset=s.index_buffer_offset).astype(np.int32)
+            sec_tris = []
+            for si in range(num_sec):
+                so = sec_off + si * 24
+                v_off, _n_v, i_off, n_i = struct.unpack_from("<IIII", toc, so + 4)
+                if n_i >= 3:
+                    nt = n_i // 3
+                    sec_tris.append(ibuf[i_off : i_off + nt * 3].reshape(nt, 3) + int(v_off))
+            if sec_tris:
+                out.append((f"0x{e.file_id:016x}", pts_w, np.vstack(sec_tris)))
+    return out
+
+
+def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
+    """Execute the full `Existing HD2 Mod Body (Blender Extract) + Skyrim Outfit (Blender Fit)` build."""
+    from .pipeline import BuildReport, _collect_extra_bone_hierarchy, _strip_weight_suffix
+
+    out_dir = Path(cfg.output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = out_dir if cfg.hd2.keep_unpacked else (out_dir / "_work")
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    warnings: list[str] = []
+    hd2_logs: list[str] = []
+    morphed_sets_log: list[dict[str, Any]] = []
+
+    blender_exe = Path(cfg.paths.blender_exe)
+    if not blender_exe.is_file():
+        raise FileNotFoundError(f"Blender executable not found at {blender_exe}. Set paths.blender_exe or --blender-exe.")
+
+    # 1. Resolve existing HD2 base mod (body patch + material patch + spare armor slots)
+    base_mod = resolve_hd2_base_mod(cfg, cfg.body.base_hd2_mod)
+    hd2_logs.append(f"Resolved base HD2 mod: {base_mod.display_name} ({base_mod.body_patch_path})")
+    hd2_logs.append(
+        f"Base mod units: {len(base_mod.visual_body_units)} visual body, "
+        f"{len(base_mod.helmet_units)} helmet, {len(base_mod.spare_units)} spare slots; "
+        f"detected armor={base_mod.detected_armor_code}"
+    )
+
+    effective_armor = base_mod.detected_armor_code or cfg.hd2.ias_armor
+    if base_mod.detected_armor_code and cfg.hd2.ias_armor.upper() != base_mod.detected_armor_code.upper():
+        hd2_logs.append(
+            f"Note: base mod natively targets {base_mod.detected_armor_code}; aligning output armor code to {effective_armor}."
+        )
+
+    # 2. Load Skyrim reference skeleton, Skyrim 3BA/Erin reference body, and Skyrim outfit NIFs
+    vfs = Mo2Vfs(cfg)
+    skel_path = vfs.resolve_skeleton()
+    skel = SkyrimSkeleton.load(skel_path)
+
+    diff_cache = DiffCache()
+    ref_body_preset = "3ba" if cfg.body.preset.lower() in ("hd2_mod", "none", "") else cfg.body.preset
+    body_bs = resolve_preset(cfg.body.bodyslide_preset, vfs)
+    outfit_bs_spec = cfg.outfit.bodyslide_preset if cfg.outfit.bodyslide_preset else cfg.body.bodyslide_preset
+    outfit_bs = resolve_preset(outfit_bs_spec, vfs)
+
+    # Load Skyrim reference body (`femalebody_1` + `femalehands_1`) as cross-body morph cage
+    ref_cfg = ProjectConfig.from_dict(cfg.to_dict())
+    ref_cfg.body.preset = ref_body_preset
+    ref_vfs = Mo2Vfs(ref_cfg)
+    body_nifs = ref_vfs.resolve_body_nifs()
+    body_slidersets = find_body_slidersets(ref_body_preset, ref_vfs, cfg.paths.erin_mod, cfg.paths.body_3ba_mod, True, False)
+
+    sky_ref_shapes: list[NifShape] = []
+    for role in ("body", "hands"):
+        p = body_nifs.get(role)
+        if not p or not p.is_file():
+            continue
+        ss = body_slidersets.get(role)
+        nf: NifFile | None = None
+        if ss is not None and body_bs is not None:
+            nf, st_b = build_morphed_sliderset(ss, body_bs, cfg.body.weight, ref_vfs, diff_cache)
+            if nf is not None:
+                morphed_sets_log.append({
+                    "role": f"ref_body:{role}",
+                    "sliderset": ss.name,
+                    "preset": body_bs.name,
+                    "weight": cfg.body.weight,
+                    **st_b,
+                })
+        if nf is None:
+            nf = read_nif(p)
+        for s in nf.shapes:
+            if len(s.vertices) > 0 and len(s.triangles) > 0:
+                align_shape_to_skeleton(s, skel)
+                sky_ref_shapes.append(s)
+
+    # Discover & morph Skyrim outfit NIFs (stripping any embedded 3BA body shapes!)
+    outfit_parts = vfs.discover_outfit_nifs()
+    outfit_slidersets = find_outfit_slidersets(Path(cfg.outfit.mod_dir)) if cfg.outfit.mod_dir else []
+    outfit_ss_by_key: dict[str, SliderSetDef] = {}
+    for ss in outfit_slidersets:
+        outfit_ss_by_key[ss.output_file.lower()] = ss
+        outfit_ss_by_key[Path(ss.source_file).stem.lower()] = ss
+
+    outfit_nifs_loaded: list[tuple[str, NifFile, bool]] = []
+    has_boots = False
+    for op in outfit_parts:
+        matched_ss = outfit_ss_by_key.get(_strip_weight_suffix(op.label)) or outfit_ss_by_key.get(op.label.lower())
+        nf_o: NifFile | None = None
+        if matched_ss is not None and outfit_bs is not None:
+            nf_o, st_o = build_morphed_sliderset(matched_ss, outfit_bs, cfg.outfit.weight, vfs, diff_cache)
+            if nf_o is not None:
+                morphed_sets_log.append({
+                    "role": f"outfit:{op.label}",
+                    "sliderset": matched_ss.name,
+                    "preset": outfit_bs.name,
+                    "weight": cfg.outfit.weight,
+                    **st_o,
+                })
+        if nf_o is None:
+            nf_o = read_nif(op.path)
+        is_boot_part = any(37 in s.body_partitions for s in nf_o.shapes) or any(
+            kw in op.label.lower() for kw in ("boot", "shoe", "heel", "sandal", "footwear")
+        )
+        if is_boot_part:
+            has_boots = True
+        outfit_nifs_loaded.append((op.label, nf_o, is_boot_part))
+
+    extra_world, extra_parents = _collect_extra_bone_hierarchy([nf for _, nf, _ in outfit_nifs_loaded])
+
+    # Filter shapes & apply outfit color variant / texture overrides
+    excl_shapes = [x.lower() for x in cfg.outfit.exclude_shapes]
+    outfit_part_shapes: list[tuple[str, list[NifShape], bool]] = []
+    boot_foot_ref_shapes: list[NifShape] = []
+    for label, nf, is_boot_part in outfit_nifs_loaded:
+        kept_s: list[NifShape] = []
+        for s in nf.shapes:
+            if len(s.vertices) == 0 or len(s.triangles) == 0:
+                continue
+            if any(ex in s.name.lower() for ex in excl_shapes):
+                continue
+            if is_body_skin_shape(s):
+                # If boots embed a high-heel arched foot (`feetShape`, slot 37), capture it as the
+                # exact 3D shoe-last reference so Blender poses the HD2 base mod's own native bare
+                # feet into the peep-toe / open-heel / lace-up boot openings without deleting feet!
+                if is_boot_part and not any(k in s.name.lower() for k in ("vagina", "anus", "clit", "pussy")):
+                    align_shape_to_skeleton(s, skel)
+                    boot_foot_ref_shapes.append(s)
+                continue
+            swap_note = apply_outfit_texture_selection(s, label, cfg, vfs)
+            if swap_note:
+                morphed_sets_log.append({"role": f"texture:{label}", "note": swap_note})
+            align_shape_to_skeleton(s, skel)
+            n_sm = smooth_armpit_weight_cliffs(s, skel)
+            if n_sm > 0:
+                hd2_logs.append(f"Smoothed torso<->arm armpit weight cliff on {label}:{s.name} ({n_sm} vertices)")
+            kept_s.append(s)
+        if kept_s:
+            outfit_part_shapes.append((label, kept_s, is_boot_part))
+
+    if not outfit_part_shapes:
+        raise RuntimeError("No Skyrim outfit shapes remained after filtering.")
+
+    # 3. Compile Skyrim outfit materials into genuine HD2 Stingray Material + Texture entries
+    shape_to_mat_name, mat_name_to_id, outfit_asset_entries = _compile_outfit_materials_to_hd2(
+        cfg, vfs, skel, extra_world, extra_parents,
+        [(lbl, shs) for lbl, shs, _ in outfit_part_shapes],
+        work_dir, warnings,
+    )
+    hd2_logs.append(f"Compiled {len(mat_name_to_id)} Skyrim outfit HD2 materials ({len(outfit_asset_entries)} asset entries).")
+
+    # 4. Pose Sky_Ref_Body and Skyrim outfit shapes onto the base HD2 mod's skeleton
+    hd2_bone_pos = _extract_hd2_bone_positions(cfg, base_mod)
+    fk_ctx = _build_skyrim_to_hd2_bone_transforms(skel, hd2_bone_pos)
+
+    # Measure base mod's ground sole Z from foot-bearing visual body units
+    foot_units = [u for u in base_mod.visual_body_units if u.min_z_world < 0.12]
+    base_sole_z = min((u.min_z_world for u in foot_units), default=0.0)
+
+    sky_v_list, sky_f_list, sky_r_list = [], [], []
+    sv_cur = 0
+    for s in sky_ref_shapes:
+        pv, pr = _deform_nif_shape_to_hd2(s, skel, extra_parents, fk_ctx, is_boot=False)
+        sky_v_list.append(pv)
+        sky_f_list.append(s.triangles.astype(np.int32) + sv_cur)
+        sky_r_list.append(pr)
+        sv_cur += len(pv)
+    sky_verts = np.vstack(sky_v_list)
+    sky_faces = np.vstack(sky_f_list)
+    sky_regs = np.concatenate(sky_r_list)
+
+    # Group spare HD2 Unit slots & assign outfit parts
+    slot_groups, template_units = _group_spare_unit_slots(base_mod.spare_units, base_mod.visual_body_units)
+    if not slot_groups:
+        raise RuntimeError(f"Base HD2 mod '{base_mod.display_name}' has 0 spare hidden armor Unit slots.")
+
+    # If more outfit parts than spare slot groups, bucket excess parts into last group
+    bucketed_parts: list[list[tuple[str, list[NifShape], bool]]] = []
+    for idx_p, item_p in enumerate(outfit_part_shapes):
+        if idx_p < len(slot_groups):
+            bucketed_parts.append([item_p])
+        else:
+            bucketed_parts[-1].append(item_p)
+
+    npz_payload: dict[str, np.ndarray] = {
+        "sky_verts": sky_verts,
+        "sky_faces": sky_faces,
+        "sky_regs": sky_regs,
+    }
+    outfit_group_specs: list[dict[str, Any]] = []
+    boot_max_z = 0.0
+    boot_shared_z_shift: float | None = None
+    parts_report: list[dict[str, Any]] = []
+
+    for gi, bucket in enumerate(bucketed_parts):
+        gv_list, gf_list, guv_list, greg_list, gmi_list = [], [], [], [], []
+        g_mat_ids: list[int] = []
+        g_mat_map: dict[int, int] = {}
+        vc = 0
+        grp_is_boot = any(b_flag for _, _, b_flag in bucket)
+        grp_names = []
+
+        for label, shs, is_boot_part in bucket:
+            grp_names.append(_strip_weight_suffix(label))
+            deformed_part = [_deform_nif_shape_to_hd2(s, skel, extra_parents, fk_ctx, is_boot=is_boot_part) for s in shs]
+            part_z_shift = 0.0
+            if is_boot_part and deformed_part:
+                # Compute ONE shared sole floor shift across ALL shapes in the boot part so buckles/straps stay attached!
+                part_min_z = min(float(pv_i[:, 2].min()) for pv_i, _ in deformed_part)
+                part_z_shift = base_sole_z - part_min_z
+                if boot_shared_z_shift is None:
+                    boot_shared_z_shift = part_z_shift
+
+            for s, (pv, pr) in zip(shs, deformed_part):
+                if is_boot_part:
+                    pv[:, 2] += part_z_shift
+                    boot_max_z = max(boot_max_z, float(pv[:, 2].max()))
+
+                m_key = shape_to_mat_name.get(id(s), "")
+                mid_u64 = mat_name_to_id.get(m_key)
+                if mid_u64 is None:
+                    mid_u64 = next(iter(mat_name_to_id.values()))
+                if mid_u64 not in g_mat_map:
+                    g_mat_map[mid_u64] = len(g_mat_ids)
+                    g_mat_ids.append(mid_u64)
+                local_mi = g_mat_map[mid_u64]
+
+                gv_list.append(pv)
+                gf_list.append(s.triangles.astype(np.int32) + vc)
+                guv_list.append(s.uvs.astype(np.float32))
+                greg_list.append(pr)
+                gmi_list.append(np.full(len(s.triangles), local_mi, dtype=np.int32))
+                vc += len(pv)
+
+                parts_report.append({
+                    "part": label,
+                    "shape": s.name,
+                    "material": m_key,
+                    "verts": int(len(pv)),
+                    "tris": int(len(s.triangles)),
+                    "is_boot": is_boot_part,
+                })
+
+        gv = np.vstack(gv_list)
+        gf = np.vstack(gf_list)
+        guv = np.vstack(guv_list)
+        greg = np.concatenate(greg_list)
+        gmi = np.concatenate(gmi_list)
+
+        # Dominant region (used to pick clean donor weight-transfer object; mixed left+right uses -1 = full body)
+        uniq_regs = set(int(x) for x in np.unique(greg))
+        dom_reg = next(iter(uniq_regs)) if len(uniq_regs) == 1 else -1
+
+        pref = f"g{gi}_"
+        npz_payload[pref + "verts"] = gv
+        npz_payload[pref + "faces"] = gf
+        npz_payload[pref + "uvs"] = guv
+        npz_payload[pref + "regs"] = greg
+        npz_payload[pref + "mat_idx"] = gmi
+
+        outfit_group_specs.append({
+            "name": "+".join(grp_names),
+            "mat_ids_u64": [str(x) for x in g_mat_ids],
+            "is_boot": grp_is_boot,
+            "dominant_region": dom_reg,
+            "targets": slot_groups[gi],
+        })
+
+    # Pose embedded arched boot-foot reference (`feetShape`, if present) in exact lockstep with boots!
+    if boot_foot_ref_shapes and boot_shared_z_shift is not None:
+        bf_v_list, bf_f_list = [], []
+        bfc = 0
+        for bfs in boot_foot_ref_shapes:
+            bpv, _ = _deform_nif_shape_to_hd2(bfs, skel, extra_parents, fk_ctx, is_boot=True)
+            bpv[:, 2] += boot_shared_z_shift
+            bf_v_list.append(bpv)
+            bf_f_list.append(bfs.triangles.astype(np.int32) + bfc)
+            bfc += len(bpv)
+        npz_payload["boot_foot_verts"] = np.vstack(bf_v_list)
+        npz_payload["boot_foot_faces"] = np.vstack(bf_f_list)
+
+    # Choose canonical non-overlapping visual body units for extraction (`Stocky` + `Any`, or `Slim` if no `Stocky`)
+    stocky_slots_seen = {(u.slot, u.piece_type) for u in base_mod.visual_body_units if u.body_type == "Stocky"}
+    extract_body_uids = [
+        f"0x{u.unit_hex}"
+        for u in base_mod.visual_body_units
+        if not (u.body_type == "Slim" and (u.slot, u.piece_type) in stocky_slots_seen)
+    ]
+    all_visual_body_uids = [f"0x{u.unit_hex}" for u in base_mod.visual_body_units]
+    foot_bearing_uids = [f"0x{u.unit_hex}" for u in foot_units]
+
+    # Trim bare feet 3.5 cm below top of closed boots (clamped to <= 0.24 m ankle/shin so knees/thighs stay intact)
+    boot_trim_z = min(max(boot_max_z - 0.035, 0.08), 0.24) if (has_boots and boot_max_z > 0.10) else 0.0
+
+    bundle_npz_path = work_dir / "_blender_outfit_job_input.npz"
+    np.savez_compressed(bundle_npz_path, **npz_payload)
+
+    result_json_path = work_dir / "_blender_worker_result.json"
+    sdk_parent_dir = Path(__file__).resolve().parent.parent / "third_party"
+    worker_py = Path(__file__).resolve().parent / "blender_worker.py"
+
+    job_doc = {
+        "sdk_parent_dir": str(sdk_parent_dir),
+        "base_body_patch": str(base_mod.body_patch_path),
+        "work_dir": str(work_dir),
+        "input_bundle_npz": str(bundle_npz_path),
+        "output_result_json": str(result_json_path),
+        "extract_body_unit_ids": extract_body_uids,
+        "all_visual_body_unit_ids": all_visual_body_uids,
+        "helmet_unit_ids": [f"0x{u.unit_hex}" for u in base_mod.helmet_units],
+        "foot_bearing_unit_ids": foot_bearing_uids,
+        "template_units": {k: f"0x{v:016x}" for k, v in template_units.items()},
+        "has_boots": has_boots,
+        "trim_feet_for_boots": cfg.body.auto_hide_feet_for_boots,
+        "boot_trim_z": round(boot_trim_z, 4),
+        "surface_fit_strength": cfg.body.surface_fit_strength,
+        "clearance_mm": cfg.body.clearance_mm,
+        "outfit_groups": outfit_group_specs,
+    }
+    job_json_path = work_dir / "_blender_worker_job.json"
+    job_json_path.write_text(json.dumps(job_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 5. Run headless Blender 5.3 + HD2SDK-CommunityEdition worker!
+    hd2_logs.append(f"Running Blender 5.3 worker: {blender_exe} --background --python {worker_py}")
+    bl_proc = subprocess.run(
+        [str(blender_exe), "--background", "--python", str(worker_py), "--", str(job_json_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if bl_proc.returncode != 0 or not result_json_path.is_file():
+        raise RuntimeError(
+            f"Blender worker failed (rc={bl_proc.returncode}):\nSTDOUT:\n{bl_proc.stdout[-2000:]}\nSTDERR:\n{bl_proc.stderr[-2000:]}"
+        )
+
+    bl_res = json.loads(result_json_path.read_text(encoding="utf-8"))
+    hd2_logs.append(
+        f"Blender worker finished in {bl_res['elapsed_sec']}s: "
+        f"extracted_body={bl_res['extracted_body_vertices']}v/{bl_res['extracted_body_triangles']}t, "
+        f"trimmed_leg_faces={bl_res['trimmed_leg_faces']}, modified_units={len(bl_res['modified_units'])}"
+    )
+
+    # 6. Merge Base Mod (Head + Body + Original Materials/Textures) + Fitted Skyrim Outfit Units & Materials!
+    hdr_prefix, _toff, base_entries = parse_patch_toc(base_mod.body_patch_path)
+    mod_units_map = bl_res["modified_units"]
+
+    unit_entries_by_hex: dict[str, PatchEntryPayload] = {}
+    base_inline_assets: list[PatchEntryPayload] = []
+
+    for e in base_entries:
+        if e.type_id == TYPE_UNIT:
+            hex_key = f"0x{e.file_id:016x}"
+            if hex_key in mod_units_map:
+                m_spec = mod_units_map[hex_key]
+                unit_entries_by_hex[e.file_id.to_bytes(8, "big").hex()] = PatchEntryPayload(
+                    file_id=e.file_id,
+                    type_id=TYPE_UNIT,
+                    toc_data=Path(m_spec["toc"]).read_bytes(),
+                    gpu_data=Path(m_spec["gpu"]).read_bytes(),
+                    unk1=e.unk1,
+                    unk2=e.unk2,
+                    unk3=e.unk3,
+                    unk4=e.unk4,
+                )
+            else:
+                unit_entries_by_hex[f"{e.file_id:016x}"] = e
+        else:
+            base_inline_assets.append(e)
+
+    # Optional separate `-头` patch override (e.g., modular mods with standalone head option)
+    if base_mod.extra_head_patch_path and base_mod.extra_head_patch_path.is_file():
+        _, _, head_ents = parse_patch_toc(base_mod.extra_head_patch_path)
+        for he in head_ents:
+            if he.type_id == TYPE_UNIT:
+                unit_entries_by_hex[f"{he.file_id:016x}"] = he
+            else:
+                base_inline_assets.append(he)
+
+    # Collect all original base-mod Material + Texture entries (preserving 4K/8K character textures lossless!)
+    seen_assets: set[tuple[int, int]] = set()
+    all_asset_entries: list[PatchEntryPayload] = []
+    for ae in base_inline_assets:
+        key = (ae.type_id, ae.file_id)
+        if key not in seen_assets:
+            seen_assets.add(key)
+            all_asset_entries.append(ae)
+
+    for mp in base_mod.material_patch_paths:
+        if mp.is_file():
+            _, _, m_ents = parse_patch_toc(mp)
+            for me in m_ents:
+                if me.type_id == TYPE_UNIT:
+                    continue
+                key = (me.type_id, me.file_id)
+                if key not in seen_assets:
+                    seen_assets.add(key)
+                    all_asset_entries.append(me)
+
+    for oe in outfit_asset_entries:
+        key = (oe.type_id, oe.file_id)
+        if key not in seen_assets:
+            seen_assets.add(key)
+            all_asset_entries.append(oe)
+
+    # Write Native single-group `9ba626afa44a3aa3.patch_0`
+    safe_name = "".join(c if (c.isalnum() or c in "_-") else "_" for c in cfg.name).strip("_") or "skyrim_hd2_mod"
+    safe_armor = "".join(c if (c.isalnum() or c in "_-") else "_" for c in effective_armor).strip("_")
+
+    mode = cfg.hd2.output_mode.lower().strip()
+    if mode not in ("both", "ias", "native"):
+        mode = "both"
+
+    native_patch_dir: Path | None = None
+    native_zip_path: Path | None = None
+    final_patch_for_preview: Path | None = None
+
+    helmet_hex_set = {u.unit_hex.lower() for u in base_mod.helmet_units}
+    # Stabilize LODGroup & MeshInfo culling bounds on all visible Units before writing Native & IAS patches!
+    for u_k, u_ent in list(unit_entries_by_hex.items()):
+        if len(u_ent.gpu_data) > 2000:
+            unit_entries_by_hex[u_k] = PatchEntryPayload(
+                file_id=u_ent.file_id,
+                type_id=u_ent.type_id,
+                toc_data=stabilize_unit_lod_and_culling_bounds(u_ent.toc_data, prefer_head=(u_k.lower() in helmet_hex_set)),
+                stream_data=u_ent.stream_data,
+                gpu_data=u_ent.gpu_data,
+                unk1=u_ent.unk1,
+                unk2=u_ent.unk2,
+                unk3=u_ent.unk3,
+                unk4=u_ent.unk4,
+            )
+
+    combined_native_entries = list(unit_entries_by_hex.values()) + all_asset_entries
+    native_staging = (out_dir if (cfg.hd2.keep_unpacked and mode in ("both", "native")) else work_dir) / f"{safe_name}_{safe_armor}_native"
+    native_staging.mkdir(parents=True, exist_ok=True)
+    native_patch_file = native_staging / "9ba626afa44a3aa3.patch_0"
+    write_patch_triad(native_patch_file, hdr_prefix, combined_native_entries)
+    if base_mod.pbx_tail_bytes:
+        gpu_out_p = Path(str(native_patch_file) + ".gpu_resources")
+        with gpu_out_p.open("ab") as gf_out:
+            gf_out.write(base_mod.pbx_tail_bytes)
+    final_patch_for_preview = native_patch_file
+
+    # 7. Render multi-view visual previews BEFORE zipping so preview image embeds into ZIP card!
+    source_preview_path: str | None = None
+    hd2_preview_path: str | None = None
+    preview_png_for_zip: Path | None = None
+
+    if cfg.preview.enabled:
+        prev_npz = Path(bl_res["preview_npz"])
+        if prev_npz.is_file():
+            pdata = np.load(prev_npz, allow_pickle=False)
+            fit_meshes: list[tuple[str, np.ndarray, np.ndarray]] = []
+            if "body_verts" in pdata:
+                fit_meshes.append(("hd2_base_body", pdata["body_verts"], pdata["body_faces"]))
+            if "outfit_verts" in pdata:
+                fit_meshes.append(("skyrim_outfit_fitted", pdata["outfit_verts"], pdata["outfit_faces"]))
+            if fit_meshes:
+                sp = out_dir / f"{safe_name}_preview_source.png"
+                render_hd2_units_preview_sheet(fit_meshes, sp, panel_size=cfg.preview.width)
+                source_preview_path = str(sp)
+
+        if final_patch_for_preview and final_patch_for_preview.is_file():
+            world_units = extract_world_lod0_meshes_from_patch(cfg, final_patch_for_preview)
+            if world_units:
+                hp = out_dir / f"{safe_name}_preview_hd2.png"
+                render_hd2_units_preview_sheet(world_units, hp, panel_size=cfg.preview.width)
+                hd2_preview_path = str(hp)
+                preview_png_for_zip = hp
+
+    if mode in ("both", "native"):
+        native_patch_dir = native_staging
+        if cfg.hd2.package_as_zip:
+            native_zip = out_dir / f"{safe_name}_{safe_armor}_native.zip"
+            package_patch_dir_to_zip(
+                patch_dir=native_staging,
+                output_zip=native_zip,
+                mod_name=f"{cfg.name} ({effective_armor} Native)",
+                description=f"Base HD2 mod '{base_mod.display_name}' body + Blender-fitted Skyrim outfit ({cfg.outfit.mod_dir}).",
+                guid_seed=f"{cfg.name}.{effective_armor}.hd2base.native",
+                preview_png=preview_png_for_zip,
+            )
+            native_zip_path = native_zip
+            hd2_logs.append(f"Packaged Native ZIP: {native_zip}")
+
+    ias_res: IasExportResult | None = None
+    ias_preview_path: str | None = None
+    used_ias_custom_rig = False
+    ias_jiggle_count = 0
+    base_skin_hex_set = {u.unit_hex.lower() for u in base_mod.visual_body_units}
+    if mode in ("both", "ias"):
+        try:
+            ias_res, used_ias_custom_rig, ias_jiggle_count = _export_ias_for_merged_base_mod(
+                cfg=cfg,
+                armor_code=effective_armor,
+                unit_entries_by_hex=unit_entries_by_hex,
+                material_patch_entries=all_asset_entries,
+                hdr_prefix=hdr_prefix,
+                out_dir=out_dir,
+                work_dir=work_dir,
+                preview_png=preview_png_for_zip,
+                helmet_hexes=helmet_hex_set,
+                base_skin_hexes=base_skin_hex_set,
+                min_sole_z=base_sole_z,
+                has_boots=has_boots,
+            )
+            hd2_logs.extend(ias_res.logs)
+            if not ias_res.ok:
+                warnings.append(f"IAS export validation reported warning: {ias_res.validation}")
+            elif cfg.preview.enabled and ias_res.ias_patch_dir:
+                ias_world_meshes: list[tuple[str, np.ndarray, np.ndarray]] = []
+                for pf in sorted(ias_res.ias_patch_dir.glob("*.patch_0")):
+                    if pf.name.lower().startswith("9ba626afa44a3aa3"):
+                        continue
+                    ias_world_meshes.extend(extract_world_lod0_meshes_from_patch(cfg, pf))
+                if ias_world_meshes:
+                    ip = out_dir / f"{safe_name}_preview_ias.png"
+                    render_hd2_units_preview_sheet(ias_world_meshes, ip, panel_size=cfg.preview.width)
+                    ias_preview_path = str(ip)
+        except Exception as exc:
+            warnings.append(f"IAS dual-package export skipped/failed for {effective_armor}: {exc}")
+
+    total_outfit_v = sum(g["vertices"] for g in bl_res["outfit_groups"])
+    total_outfit_t = sum(g["triangles"] for g in bl_res["outfit_groups"])
+
+    report = BuildReport(
+        name=cfg.name,
+        output_dir=str(out_dir),
+        vpk_path=str(base_mod.body_patch_path),
+        source_preview_path=source_preview_path,
+        hd2_preview_path=hd2_preview_path,
+        ias_preview_path=ias_preview_path,
+        ias_custom_skeleton=used_ias_custom_rig,
+        output_mode=mode,
+        native_patch_dir=str(native_patch_dir) if native_patch_dir else None,
+        native_zip_path=str(native_zip_path) if native_zip_path else None,
+        hd2_patch_path=str(native_patch_file),
+        ias_armor=effective_armor,
+        ias_patch_dir=str(ias_res.ias_patch_dir) if (ias_res and ias_res.ias_patch_dir) else None,
+        ias_patch_zip_path=str(ias_res.ias_patch_zip_path) if (ias_res and ias_res.ias_patch_zip_path) else None,
+        ias_irpack_path=str(ias_res.irpack_zip_path) if (ias_res and ias_res.irpack_zip_path) else None,
+        ias_validation=ias_res.validation if ias_res else {},
+        bodyslide_preset_body=body_bs.name if body_bs else None,
+        bodyslide_preset_outfit=outfit_bs.name if outfit_bs else None,
+        bodyslide_morphed_sets=morphed_sets_log,
+        total_vertices=int(bl_res["extracted_body_vertices"] + total_outfit_v),
+        total_triangles=int(bl_res["extracted_body_triangles"] + total_outfit_t),
+        bone_count=len(hd2_bone_pos) + ias_jiggle_count,
+        jiggle_bone_count=ias_jiggle_count,
+        culled_body_triangles=int(bl_res["trimmed_leg_faces"]),
+        parts=parts_report,
+        materials=[{"name": k, "material_id_hex": f"0x{v:016x}"} for k, v in sorted(mat_name_to_id.items())],
+        hd2_logs=hd2_logs,
+        warnings=warnings,
+    )
+    (out_dir / "build_report.json").write_text(
+        json.dumps(report.__dict__, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return report
