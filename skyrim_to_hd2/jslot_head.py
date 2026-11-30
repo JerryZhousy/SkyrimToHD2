@@ -835,7 +835,8 @@ def _load_erin_preset_sidecar(
                         sec = es[1:-1].strip().lower()
                     elif sec == "head" and "=" in es:
                         ek, ev = [x.strip() for x in es.split("=", 1)]
-                        rel_ev = f"Textures\\actors\\Erin\\{ev.lstrip('\\/')}"
+                        ev_clean = ev.lstrip("\\/")
+                        rel_ev = f"Textures\\actors\\Erin\\{ev_clean}"
                         if ek.lower() == "diffuse":
                             ft_ec[0] = rel_ev
                         elif ek.lower() == "normal":
