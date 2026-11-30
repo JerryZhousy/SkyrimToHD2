@@ -234,3 +234,166 @@ def cull_hidden_body_triangles(
     kept_tris = bt[~tri_covered]
     body_shape.triangles = kept_tris
     return body_shape, removed
+
+
+def deduplicate_coplanar_overlays_and_glass_sheaths(
+    shapes: list[NifShape],
+) -> tuple[list[NifShape], list[str]]:
+    """Remove coplanar multi-pass Skyrim glow/alpha overlay shells (preventing severe Z-fighting
+    flicker in HD2) and concentric semi-transparent glass sheaths tightly wrapping opaque emissive
+    tubes (which HD2 `alphaclip` would turn solid opaque and obscure the glowing inner core).
+
+    Before discarding a coplanar glow/decal overlay, its texture & emissive parameters are merged
+    into the underlying base shape's `shader.emissive_overlays` so emissive accents and decals are
+    baked cleanly into the base HD2 `advanced` material without duplicate geometry.
+    """
+    if len(shapes) <= 1:
+        return shapes, []
+
+    logs: list[str] = []
+
+    def _is_uniform_emissive_core(s: NifShape) -> bool:
+        sh = s.shader
+        return (
+            not sh.has_alpha_blend
+            and not sh.has_alpha_test
+            and sh.emissive_mult > 0.25
+            and max(sh.emissive_color) > 0.15
+            and not sh.glow_or_sk_path
+        )
+
+    def _tier(s: NifShape) -> int:
+        sh = s.shader
+        if not sh.has_alpha_blend and not sh.has_alpha_test and sh.shader_type != 2:
+            return 0  # Opaque base (e.g. .m, .l)
+        if sh.shader_type != 2 and (sh.has_alpha_blend or sh.has_alpha_test):
+            return 1  # Translucent / alpha-tested base (e.g. .t, .j)
+        return 2  # Glow / additive overlay pass (shader_type == 2, e.g. .mg, .lg, .tg, .g)
+
+    def _attach_overlay(base: NifShape, ov: NifShape) -> None:
+        if _is_uniform_emissive_core(base):
+            # Base shape already glows uniformly across 100% of its surface; don't let noise/gradient
+            # overlay passes break its uniform neon glow!
+            return
+        bsh = base.shader
+        osh = ov.shader
+        is_glow_pass = osh.shader_type == 2 or (osh.emissive_mult > 0.25 and max(osh.emissive_color) > 0.15)
+        is_decal_pass = osh.has_alpha_test and (osh.diffuse_path.lower() != bsh.diffuse_path.lower())
+        if not (is_glow_pass or is_decal_pass):
+            return
+        if not osh.diffuse_path and not osh.glow_or_sk_path:
+            return
+        # Deduplicate identical overlay textures already attached
+        rec = {
+            "name": ov.name,
+            "diffuse_path": osh.diffuse_path,
+            "glow_path": osh.glow_or_sk_path,
+            "emissive_color": tuple(float(c) for c in osh.emissive_color),
+            "emissive_mult": float(osh.emissive_mult),
+            "is_glow_pass": bool(is_glow_pass),
+            "has_alpha_test": bool(osh.has_alpha_test),
+        }
+        sig = (rec["diffuse_path"].lower(), rec["glow_path"].lower())
+        if not any((x["diffuse_path"].lower(), x["glow_path"].lower()) == sig for x in bsh.emissive_overlays):
+            bsh.emissive_overlays.append(rec)
+
+    # ── Step A: Coplanar duplicate overlay deduplication & emissive/decal merge ──
+    # Process lower tiers (opaque/base) first so overlays always resolve against their real base!
+    indexed = list(enumerate(shapes))
+    indexed.sort(key=lambda item: (_tier(item[1]), item[0]))
+
+    kept_idx_set: set[int] = set()
+    kept_order: list[int] = []
+    base_trees: dict[int, cKDTree] = {}
+    dropped_coplanar: dict[int, str] = {}
+
+    for orig_i, sh_cur in indexed:
+        cur_t = _tier(sh_cur)
+        sh = sh_cur.shader
+        is_candidate_overlay = (sh.has_alpha_blend or sh.has_alpha_test) and len(sh_cur.vertices) > 0
+        if not is_candidate_overlay:
+            kept_idx_set.add(orig_i)
+            kept_order.append(orig_i)
+            continue
+
+        matched_bases: list[NifShape] = []
+        v_cur = sh_cur.vertices
+        n_v = len(v_cur)
+        n_f = len(sh_cur.triangles)
+
+        # Fast exact-count coplanar check against kept shapes of <= tier
+        for ki in kept_order:
+            base = shapes[ki]
+            if _tier(base) > cur_t:
+                continue
+            if len(base.vertices) == n_v and len(base.triangles) == n_f:
+                diff = np.linalg.norm(base.vertices - v_cur, axis=1)
+                if float(np.median(diff)) < 0.15:
+                    matched_bases.append(base)
+                    break
+
+        # Multi-base union coplanar check (e.g. `EFR_MainSuit.tg` spanning `.t` + `Tube.t`)
+        if not matched_bases and kept_order:
+            cand_bases = [ki for ki in kept_order if _tier(shapes[ki]) < cur_t or (cur_t == 1 and _tier(shapes[ki]) == 0)]
+            if cand_bases:
+                union_pts = np.vstack([shapes[ki].vertices for ki in cand_bases])
+                union_tree = cKDTree(union_pts)
+                d_u, _ = union_tree.query(v_cur, k=1)
+                if float((d_u < 0.15).mean()) >= 0.90:
+                    for ki in cand_bases:
+                        if ki not in base_trees:
+                            base_trees[ki] = cKDTree(shapes[ki].vertices)
+                        d_b, _ = base_trees[ki].query(v_cur, k=1)
+                        # Also check coverage of base so we attach overlay to each constituent base shape
+                        if float((d_b < 0.15).mean()) >= 0.12:
+                            matched_bases.append(shapes[ki])
+                    if not matched_bases:
+                        matched_bases.append(shapes[cand_bases[0]])
+
+        if matched_bases:
+            for mb in matched_bases:
+                _attach_overlay(mb, sh_cur)
+            dropped_coplanar[orig_i] = ",".join(mb.name for mb in matched_bases)
+        else:
+            kept_idx_set.add(orig_i)
+            kept_order.append(orig_i)
+
+    # Restore original NIF shape order for kept shapes
+    step_a_kept = [shapes[i] for i in range(len(shapes)) if i in kept_idx_set]
+    if dropped_coplanar:
+        logs.append(
+            f"Merged & dropped {len(dropped_coplanar)} coplanar overlay shell(s) to eliminate Z-fighting: "
+            + ", ".join(shapes[i].name for i in sorted(dropped_coplanar))
+        )
+
+    # ── Step B: Drop concentric semi-transparent glass sheaths tightly wrapping opaque emissive cores ──
+    emissive_cores = [s for s in step_a_kept if _is_uniform_emissive_core(s) and len(s.vertices) > 0]
+    if not emissive_cores:
+        return step_a_kept, logs
+
+    core_tree = cKDTree(np.vstack([c.vertices for c in emissive_cores]))
+    final_kept: list[NifShape] = []
+    dropped_sheaths: list[str] = []
+    for s in step_a_kept:
+        sh = s.shader
+        is_sheath_cand = (
+            sh.has_alpha_blend
+            and not sh.has_alpha_test
+            and (sh.alpha < 0.99 or "trans" in (sh.diffuse_path or "").lower() or s.name.lower().endswith(".t"))
+            and len(s.vertices) > 0
+            and not _is_uniform_emissive_core(s)
+        )
+        if is_sheath_cand:
+            d_c, _ = core_tree.query(s.vertices, k=1)
+            if float((d_c < 0.25).mean()) >= 0.80:
+                dropped_sheaths.append(s.name)
+                continue
+        final_kept.append(s)
+
+    if dropped_sheaths:
+        logs.append(
+            f"Removed {len(dropped_sheaths)} concentric translucent glass sheath(s) obscuring emissive cores: "
+            + ", ".join(dropped_sheaths)
+        )
+
+    return final_kept, logs

@@ -303,28 +303,41 @@ def _fit_outfit_mesh_to_hd2_body(
     clearance_m: float,
     is_boot: bool,
     boot_trim_z: float,
+    head_w: np.ndarray | None = None,
+    phys_tag: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int]:
-    """Deform a posed Skyrim outfit mesh onto the HD2 base body while preserving multi-layer garment spacing."""
+    """Deform a posed Skyrim outfit mesh onto the HD2 base body while preserving multi-layer garment
+    spacing, loose jacket/sleeve drape volume, and rigid head-accessory geometry."""
     out_v = verts.copy().astype(np.float32)
     n_v = len(out_v)
 
-    # Measure original layer height above Sky_Ref_Body so Jacket > Belt > Dress > Bodysuit order never collapses!
+    # Measure original layer height & outward body normal above Sky_Ref_Body so Jacket > Belt > Dress > Bodysuit
+    # order never collapses AND loose outer jackets/puffy sleeves retain their full Skyrim drape clearance!
     orig_layer_h = np.zeros(n_v, dtype=np.float32)
+    sky_surf_n = np.zeros((n_v, 3), dtype=np.float32)
     for i in range(n_v):
         p = out_v[i]
         p_vec = mathutils.Vector((float(p[0]), float(p[1]), float(p[2])))
-        s_loc, _sn, s_idx, _sd = sky_bvh.find_nearest(p_vec, 0.060)
+        s_loc, _sn, s_idx, _sd = sky_bvh.find_nearest(p_vec, 0.140)
         if s_loc is not None and s_idx is not None:
             st = sky_faces[s_idx]
             sn = _barycentric_normal(s_loc, sky_verts[st[0]], sky_verts[st[1]], sky_verts[st[2]], sky_normals[st[0]], sky_normals[st[1]], sky_normals[st[2]])
+            sky_surf_n[i] = sn
             h = float(np.dot(np.array([p[0] - s_loc.x, p[1] - s_loc.y, p[2] - s_loc.z], dtype=np.float32), sn))
             if h > 0.0:
-                orig_layer_h[i] = min(h, 0.032)
+                orig_layer_h[i] = min(h, 0.100)
 
     # Pass 1: Smooth layer-coherent cage delta transfer from Sky_Ref_Body
     if fit_strength > 1e-4:
         disp = np.zeros_like(out_v)
         for i in range(n_v):
+            if head_w is not None and float(head_w[i]) >= 0.85:
+                # Rigid head accessories (face masks, cat ears, goggles) follow head — never pull by body cage!
+                continue
+            ptag = int(phys_tag[i]) if phys_tag is not None else 0
+            if ptag in (3, 4):
+                # Free-hanging front jacket straps/tapes & tail keep their natural Skyrim drape silhouette!
+                continue
             p = out_v[i]
             if is_boot and float(p[2]) < boot_trim_z:
                 continue
@@ -355,9 +368,28 @@ def _fit_outfit_mesh_to_hd2_body(
                 if is_boot:
                     t_boot = min(1.0, max(0.0, (float(p[2]) - boot_trim_z) / 0.05))
                     atten *= t_boot
-                disp[i] = (acc / w_sum) * (fit_strength * atten)
+                raw_d = (acc / w_sum) * (fit_strength * atten)
+                # Preserve loose jacket/puffy-sleeve volume: keep outward expansion, attenuate inward shrinkage!
+                sn = sky_surf_n[i]
+                if float(np.dot(sn, sn)) > 0.5:
+                    n_comp = float(np.dot(raw_d, sn))
+                    if n_comp < 0.0:
+                        if ptag in (1, 2):
+                            inward_keep = 0.0
+                        elif d_min > 0.018:
+                            t_lo = min(1.0, max(0.0, (d_min - 0.018) / 0.024))
+                            inward_keep = 1.0 - (t_lo * t_lo * (3.0 - 2.0 * t_lo))
+                        else:
+                            inward_keep = 1.0
+                        if inward_keep < 1.0:
+                            raw_d = raw_d - (1.0 - inward_keep) * n_comp * sn
+                disp[i] = raw_d
 
         disp = _laplacian_smooth_welded(out_v, faces, disp, iterations=4, alpha=0.40)
+        if head_w is not None:
+            disp[head_w >= 0.85] = 0.0
+        if phys_tag is not None:
+            disp[(phys_tag == 3) | (phys_tag == 4)] = 0.0
         out_v += disp
 
     # Pass 2A: Forward signed-normal BVHTree anti-clipping clearance (with normal-alignment guard!)
@@ -371,10 +403,14 @@ def _fit_outfit_mesh_to_hd2_body(
             pass_pushed = 0
             scale_c = 1.0 if _pass_idx == 0 else 0.94
             for i in range(n_v):
+                if head_w is not None and float(head_w[i]) >= 0.85:
+                    continue
+                if phys_tag is not None and int(phys_tag[i]) == 4:
+                    continue
                 p = out_v[i]
                 if is_boot and float(p[2]) < boot_trim_z + 0.008:
                     continue
-                req_clear_i = max(clearance_m, float(orig_layer_h[i]) + clearance_m * 0.75) * scale_c
+                req_clear_i = max(clearance_m, min(float(orig_layer_h[i]), 0.055) + clearance_m * 0.75) * scale_c
                 p_vec = mathutils.Vector((float(p[0]), float(p[1]), float(p[2])))
                 near_loc, _near_n, near_idx, near_d = bvh_g.find_nearest(p_vec, 0.055)
                 if near_loc is None or near_idx is None:
@@ -398,6 +434,10 @@ def _fit_outfit_mesh_to_hd2_body(
                 if _pass_idx == 0:
                     pushed_count = pass_pushed
                     push = _laplacian_smooth_welded(out_v, faces, push, iterations=3, alpha=0.38)
+                if head_w is not None:
+                    push[head_w >= 0.85] = 0.0
+                if phys_tag is not None:
+                    push[phys_tag == 4] = 0.0
                 out_v += push
 
     # Pass 2B: Reverse check (`HD2_Body` vertices raycast outward against outfit triangles to eliminate chord-sag poke-through!)
@@ -427,7 +467,11 @@ def _fit_outfit_mesh_to_hd2_body(
                     # Signed height of outfit face relative to skin vertex `bp`
                     s_face = float(hit_dist) - 0.025
                     tri_v = faces[hit_fidx]
-                    min_req = max(clearance_m, float(orig_layer_h[tri_v].min()) + clearance_m * 0.70)
+                    if head_w is not None and float(head_w[tri_v].max()) >= 0.85:
+                        continue
+                    if phys_tag is not None and int(phys_tag[tri_v].max()) == 4:
+                        continue
+                    min_req = max(clearance_m, min(float(orig_layer_h[tri_v].min()), 0.055) + clearance_m * 0.70)
                     if s_face < min_req:
                         deficit = (min_req - s_face) + 0.0008
                         for tv in tri_v:
@@ -442,6 +486,10 @@ def _fit_outfit_mesh_to_hd2_body(
             raw_push = vert_dir * vert_need[:, None]
             use_raw = np.linalg.norm(rev_push, axis=1) < vert_need
             rev_push[use_raw] = raw_push[use_raw]
+            if head_w is not None:
+                rev_push[head_w >= 0.85] = 0.0
+            if phys_tag is not None:
+                rev_push[phys_tag == 4] = 0.0
             out_v += rev_push
             pushed_count += int(np.count_nonzero(rev_mask))
 
@@ -1018,6 +1066,8 @@ def main() -> None:
         uvs = bundle[prefix + "uvs"].astype(np.float32)
         regs = bundle[prefix + "regs"].astype(np.int32)
         mat_idx = bundle[prefix + "mat_idx"].astype(np.int32)
+        head_w = bundle[prefix + "head_w"].astype(np.float32) if (prefix + "head_w") in bundle else np.zeros(len(verts), dtype=np.float32)
+        phys_tag = bundle[prefix + "phys_tag"].astype(np.int32) if (prefix + "phys_tag") in bundle else np.zeros(len(verts), dtype=np.int32)
         mat_ids_u64 = [int(x) for x in grp["mat_ids_u64"]]
         is_boot = bool(grp.get("is_boot", False))
         dom_reg = int(grp.get("dominant_region", -1))
@@ -1044,6 +1094,8 @@ def main() -> None:
             clearance_m=clearance_m,
             is_boot=is_boot,
             boot_trim_z=boot_trim_z,
+            head_w=head_w,
+            phys_tag=phys_tag,
         )
         if is_boot:
             fitted_boot_v_list.append(fitted_v.copy())
@@ -1139,6 +1191,37 @@ def main() -> None:
             dt_mod.data_types_verts = {'VGROUP_WEIGHTS'}
             dt_mod.vert_mapping = 'POLYINTERP_NEAREST'
             bpy.ops.object.modifier_apply(modifier=dt_mod.name)
+
+            # Preserve exact Skyrim anatomical bone attachment on head-bound accessories (masks/ears/tubes),
+            # free-hanging front jacket straps/tapes (chest, NOT thighs!), and tails (hips, NOT thighs/sockets)!
+            rigid_head_vis = np.flatnonzero(head_w >= 0.85).tolist()
+            blend_head_vis = np.flatnonzero((head_w > 0.05) & (head_w < 0.85)).tolist()
+            tape_vis = np.flatnonzero((phys_tag == 3) & (head_w <= 0.05)).tolist()
+            tail_vis = np.flatnonzero((phys_tag == 4) & (head_w <= 0.05)).tolist()
+            override_all_vis = rigid_head_vis + blend_head_vis + tape_vis + tail_vis
+            if override_all_vis:
+                for vg in out_obj.vertex_groups:
+                    vg.remove(override_all_vis)
+
+                def _ensure_vg(vname: str):
+                    g = out_obj.vertex_groups.get(vname)
+                    if g is None:
+                        g = out_obj.vertex_groups.new(name=vname)
+                    return g
+
+                if rigid_head_vis:
+                    _ensure_vg("head").add(rigid_head_vis, 1.0, 'REPLACE')
+                if blend_head_vis:
+                    vg_head = _ensure_vg("head")
+                    vg_chest = _ensure_vg("chest")
+                    for vi in blend_head_vis:
+                        hw_i = float(np.clip(head_w[vi], 0.0, 1.0))
+                        vg_head.add([vi], hw_i, 'REPLACE')
+                        vg_chest.add([vi], 1.0 - hw_i, 'REPLACE')
+                if tape_vis:
+                    _ensure_vg("chest").add(tape_vis, 1.0, 'REPLACE')
+                if tail_vis:
+                    _ensure_vg("hips").add(tail_vis, 1.0, 'REPLACE')
 
             # Normalize and clamp to 4 bone influences per vertex
             bpy.ops.object.mode_set(mode='WEIGHT_PAINT')

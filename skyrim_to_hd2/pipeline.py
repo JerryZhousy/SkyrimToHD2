@@ -11,6 +11,7 @@ import numpy as np
 from .body_cull import (
     align_head_to_body_neck,
     cull_hidden_body_triangles,
+    deduplicate_coplanar_overlays_and_glass_sheaths,
     is_body_skin_shape,
     is_eye_overlay_or_helper_head_shape,
 )
@@ -31,7 +32,16 @@ from .hd2_bridge import (
     relax_patch_shoulder_hump,
     run_vpk2patch,
 )
-from .ias_exporter import IasExportResult, _load_ias_source_table_63, export_ias_dual_packages, export_native_armor_patch
+from .ias_exporter import (
+    IasExportResult,
+    PatchEntryPayload,
+    TYPE_UNIT,
+    _load_ias_source_table_63,
+    export_ias_dual_packages,
+    export_native_armor_patch,
+    parse_patch_toc,
+    write_patch_triad,
+)
 from .ias_rig import IasCustomRigData, build_ias_custom_skeleton_and_shapes, extract_ias_unique_slot_meshes
 from .jslot_head import (
     apply_skin_weighted_head_scale,
@@ -39,7 +49,7 @@ from .jslot_head import (
     extract_jslot_skin_tone,
     load_head_from_jslot,
 )
-from .materials import CompiledMaterial, MaterialCompiler, sanitize_mat_name
+from .materials import CompiledMaterial, MaterialCompiler, patch_hd2_material_emissive, sanitize_mat_name
 from .mo2 import Mo2Vfs
 from .nif_reader import NifFile, NifShape, read_nif
 from .preview import render_hd2_units_preview_sheet, render_source_preview_sheet
@@ -289,6 +299,8 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
             nf = read_nif(op.path)
 
         loaded_nifs.append(nf)
+        part_non_skin: list[NifShape] = []
+        part_kept_skin: list[NifShape] = []
         for s in nf.shapes:
             if any(ex in s.name.lower() for ex in exc_shapes_low):
                 continue
@@ -302,7 +314,17 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
                 # Keep arched high-heel feet embedded inside boots (slot 37), deduplicate torso body!
                 if 37 not in s.body_partitions and cfg.outfit.deduplicate_embedded_body and cfg.body.preset.lower() != "none":
                     continue
+                part_kept_skin.append(s)
             else:
+                part_non_skin.append(s)
+
+        if part_non_skin:
+            part_non_skin, dedup_logs = deduplicate_coplanar_overlays_and_glass_sheaths(part_non_skin)
+            for dl in dedup_logs:
+                armpit_diag_logs.append(f"[{op.label}] {dl}")
+
+        for s in part_non_skin + part_kept_skin:
+            if not is_body_skin_shape(s):
                 n_sm = smooth_armpit_weight_cliffs(s, skel)
                 if n_sm > 0:
                     armpit_diag_logs.append(f"Smoothed torso<->arm armpit weight cliff on {op.label}:{s.name} ({n_sm} vertices)")
@@ -576,6 +598,48 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
         if not hd2_res.ok:
             warnings.append("hd2mod.exe vpk2patch reported an error; inspect hd2_logs in build_report.json.")
         else:
+            # Activate HD2 advanced Material EmissiveColor/EmissiveIntensity for glowing Skyrim materials
+            if hd2_res.patch_file and any(cm.emissive_intensity > 0.0 for cm in compiled_materials):
+                mod_d = hd2_res.patch_file.parent
+                sec_p = mod_d / "sections.json"
+                mat_p1 = mod_d / "9ba626afa44a3aa3.patch_1"
+                if sec_p.is_file() and mat_p1.is_file():
+                    try:
+                        sec_doc = json.loads(sec_p.read_text(encoding="utf-8"))
+                        mname_to_id: dict[str, int] = {}
+                        for u_item in sec_doc.get("units", []):
+                            for sec in u_item.get("sections", []):
+                                sm = str(sec.get("sourceMaterial") or "").strip()
+                                mh = str(sec.get("materialId") or "").strip()
+                                if sm and mh:
+                                    mname_to_id[sm] = int(mh, 16)
+                        em_by_mid = {
+                            mname_to_id[cm.name]: (cm.emissive_color, cm.emissive_intensity)
+                            for cm in compiled_materials
+                            if cm.emissive_intensity > 0.0 and cm.emissive_color is not None and cm.name in mname_to_id
+                        }
+                        if em_by_mid:
+                            m_hdr, _, m_ents = parse_patch_toc(mat_p1)
+                            patched_n = 0
+                            new_m_ents: list[PatchEntryPayload] = []
+                            for e in m_ents:
+                                if e.type_id != TYPE_UNIT and e.file_id in em_by_mid:
+                                    ec, ei = em_by_mid[e.file_id]
+                                    ntoc, ok_p = patch_hd2_material_emissive(e.toc_data, ec, ei)
+                                    if ok_p:
+                                        patched_n += 1
+                                        e = PatchEntryPayload(
+                                            file_id=e.file_id, type_id=e.type_id,
+                                            toc_data=ntoc, stream_data=e.stream_data, gpu_data=e.gpu_data,
+                                            unk1=e.unk1, unk2=e.unk2, unk3=e.unk3, unk4=e.unk4,
+                                        )
+                                new_m_ents.append(e)
+                            if patched_n > 0:
+                                write_patch_triad(mat_p1, m_hdr, new_m_ents)
+                                hd2_res.logs.append(f"Activated HD2 EmissiveColor/EmissiveIntensity on {patched_n} glowing material(s).")
+                    except Exception as exc:
+                        warnings.append(f"Route A HD2 emissive material activation skipped: {exc}")
+
             # Smoothly lift legs/high-heels up so sole stands cleanly on Z=+0.004m floor (arms/hands stay locked!)
             if cfg.hd2.lift_sole_to_ground and hd2_res.patch_file:
                 lifted_m = lift_patch_sole_to_ground(cfg, hd2_res.patch_file)

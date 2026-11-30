@@ -794,12 +794,34 @@ def build_hd2phys_bytes(
     sim_joint_spheres: list[tuple[np.ndarray, float]] = []
 
     for cname, t_indices in chains_nodes:
-        is_soft_body = any(k in cname.lower() for k in ("breast", "boob", "butt"))
-        c_stiff = max(6.5, float(stiffness) * 1.50) if is_soft_body else float(stiffness)
-        c_drag = max(0.22, float(drag) * 1.40) if is_soft_body else float(drag)
-        c_grav_z = -0.85 if is_soft_body else -1.80
-        c_lim_rad = float(np.radians(min(base_limit_deg, 18.0) if is_soft_body else base_limit_deg))
-        j_radius = 0.022 if is_soft_body else 0.028
+        low_cn = cname.lower()
+        is_soft_body = any(k in low_cn for k in ("breast", "boob", "butt"))
+        is_tail = "tail" in low_cn
+        is_loose_cloth = any(k in low_cn for k in ("jacket", "tape", "sleeve", "skirt", "cloak", "cape"))
+        if is_soft_body:
+            c_stiff = max(6.5, float(stiffness) * 1.50)
+            c_drag = max(0.22, float(drag) * 1.40)
+            c_grav_z = -0.85
+            c_lim_rad = float(np.radians(min(base_limit_deg, 18.0)))
+            j_radius = 0.022
+        elif is_tail:
+            c_stiff = max(2.2, float(stiffness) * 0.65)
+            c_drag = max(0.10, float(drag) * 0.85)
+            c_grav_z = -1.25
+            c_lim_rad = float(np.radians(min(48.0, base_limit_deg * 1.25)))
+            j_radius = 0.024
+        elif is_loose_cloth:
+            c_stiff = max(2.0, float(stiffness) * 0.70)
+            c_drag = max(0.10, float(drag) * 0.85)
+            c_grav_z = -2.30
+            c_lim_rad = float(np.radians(min(45.0, base_limit_deg * 1.25)))
+            j_radius = 0.026
+        else:
+            c_stiff = float(stiffness)
+            c_drag = float(drag)
+            c_grav_z = -1.80
+            c_lim_rad = float(np.radians(base_limit_deg))
+            j_radius = 0.028
 
         crec = bytearray(120)
         cb = cname.encode("utf-8")[:63]

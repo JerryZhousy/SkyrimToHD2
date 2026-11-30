@@ -647,6 +647,176 @@ class TestConfigAndCli(unittest.TestCase):
         locked_ch = float(np.sum(lw[0][lh[0] == chest_h]))
         self.assertAlmostEqual(locked_ch, 0.35, places=3)
 
+        # Head-weighted rigid mask vertices at Z=1.52 must NEVER be overwritten by neck/chest skin weights!
+        head_h = murmur32_hd2("head")
+        m_pts = np.array([[0.0, 0.06, 1.52]], dtype=np.float64)
+        m_h = np.array([[head_h, -1]], dtype=np.int64)
+        m_w = np.array([[1.0, 0.0]], dtype=np.float64)
+        s_neck_pts = np.array([[0.0, 0.02, 1.50]], dtype=np.float64)
+        mlh, mlw = _lock_garment_armpit_weights_to_skin(m_pts, None, m_h, m_w, cKDTree(s_neck_pts), s_h, s_w)
+        self.assertAlmostEqual(float(np.sum(mlw[0][mlh[0] == head_h])), 1.0, places=4)
+
+    def test_deduplicate_coplanar_overlays_and_glass_sheaths(self) -> None:
+        from skyrim_to_hd2.body_cull import deduplicate_coplanar_overlays_and_glass_sheaths
+        from skyrim_to_hd2.nif_reader import NifShader, NifShape
+
+        tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        v_suit = np.array([[0, 0, 90], [5, 0, 90], [5, 0, 95], [0, 0, 95]], dtype=np.float64)
+        v_tube = np.array([[2, 5, 92], [3, 5, 92], [3, 5, 94], [2, 5, 94]], dtype=np.float64)
+        # Distinct vertex count & 0.18u (~2.6 mm) concentric outer glass sheath so Step B exercises independently
+        v_sheath = np.vstack([v_tube + np.array([0.0, 0.18, 0.0]), [[2.5, 5.18, 93.0]]])
+        v_panel = v_tube + np.array([0.0, 3.0, 0.0])    # ~43 mm standalone translucent panel
+
+        def _mk(name: str, verts: np.ndarray, shader: NifShader) -> NifShape:
+            return NifShape(
+                name=name,
+                source_nif="test.nif",
+                vertices=verts.copy(),
+                normals=np.tile(np.array([[0.0, 1.0, 0.0]]), (len(verts), 1)),
+                uvs=np.zeros((len(verts), 2), dtype=np.float32),
+                colors=None,
+                triangles=tris.copy(),
+                bone_names=[],
+                bone_indices=None,
+                bone_weights=None,
+                shader=shader,
+            )
+
+        s_m = _mk("Suit.m", v_suit, NifShader(shader_type=1, textures=["suit_d.dds"]))
+        s_mg = _mk("Suit.mg", v_suit, NifShader(
+            shader_type=2, textures=["suit_glow.dds", "", "suit_em.dds"],
+            emissive_color=(0.5, 1.0, 1.0), emissive_mult=4.0, alpha_flags=4333,
+        ))
+        s_l = _mk("Tube.l", v_tube, NifShader(
+            shader_type=1, textures=["light_b.dds"],
+            emissive_color=(0.5, 1.0, 1.0), emissive_mult=1.0,
+        ))
+        s_lg = _mk("Tube.lg", v_tube, NifShader(
+            shader_type=2, textures=["glow_b.dds", "", "noise.dds"],
+            emissive_color=(0.5, 1.0, 1.0), emissive_mult=1.0, alpha_flags=4333,
+        ))
+        s_sheath = _mk("Tube.t", v_sheath, NifShader(
+            shader_type=1, textures=["trans_b.dds"], alpha=0.85, alpha_flags=4333,
+        ))
+        s_panel = _mk("Panel.t", v_panel, NifShader(
+            shader_type=1, textures=["trans_b.dds"], alpha=0.85, alpha_flags=4333,
+        ))
+
+        kept, logs = deduplicate_coplanar_overlays_and_glass_sheaths([s_m, s_mg, s_l, s_lg, s_sheath, s_panel])
+        kept_names = [s.name for s in kept]
+        self.assertEqual(kept_names, ["Suit.m", "Tube.l", "Panel.t"])
+        self.assertEqual(len(s_m.shader.emissive_overlays), 1)
+        self.assertEqual(s_m.shader.emissive_overlays[0]["glow_path"], "suit_em.dds")
+        # Uniform glowing tube core should NOT attach noise overlay
+        self.assertEqual(len(s_l.shader.emissive_overlays), 0)
+        self.assertGreaterEqual(len(logs), 2)
+
+    def test_patch_hd2_material_emissive_in_place(self) -> None:
+        from skyrim_to_hd2.materials import (
+            _HD2_VAR_EMISSIVE_COLOR,
+            _HD2_VAR_EMISSIVE_INTENSITY,
+            patch_hd2_material_emissive,
+        )
+
+        hdr = bytearray(136)
+        struct.pack_into("<I", hdr, 64, 1)   # 1 texture slot
+        struct.pack_into("<I", hdr, 104, 2)  # 2 shader variables
+        struct.pack_into("<I", hdr, 120, 16) # 16 bytes value area
+        tex_sec = struct.pack("<IQ", 0xE67AC0C7, 0x1122334455667788)
+        var_sec = (
+            struct.pack("<5I", 2, 0, _HD2_VAR_EMISSIVE_COLOR, 0, 0)
+            + struct.pack("<5I", 0, 0, _HD2_VAR_EMISSIVE_INTENSITY, 12, 0)
+        )
+        val_sec = struct.pack("<4f", 1.0, 1.0, 1.0, 0.0)
+        orig = bytes(hdr) + tex_sec + var_sec + val_sec
+
+        patched, ok = patch_hd2_material_emissive(orig, (0.0, 0.85, 1.0), 10.0)
+        self.assertTrue(ok)
+        self.assertEqual(len(patched), len(orig))
+        val_off = 136 + 12 + 40
+        r, g, b, intensity = struct.unpack_from("<4f", patched, val_off)
+        self.assertAlmostEqual(r, 0.0, places=5)
+        self.assertAlmostEqual(g, 0.85, places=5)
+        self.assertAlmostEqual(b, 1.0, places=5)
+        self.assertAlmostEqual(intensity, 10.0, places=5)
+
+        # Material lacking EmissiveIntensity variable returns untouched & False
+        var_sec_no_em = struct.pack("<5I", 0, 0, 0x12345678, 0, 0) + struct.pack("<5I", 0, 0, 0x87654321, 4, 0)
+        no_em = bytes(hdr) + tex_sec + var_sec_no_em + val_sec
+        out_no_em, ok_no_em = patch_hd2_material_emissive(no_em, (0.0, 0.85, 1.0), 10.0)
+        self.assertFalse(ok_no_em)
+        self.assertEqual(out_no_em, no_em)
+
+    def test_jacket_and_tail_spatial_physics_chains(self) -> None:
+        from skyrim_to_hd2.hd2_base_ias_rig import (
+            BaseModIasCustomRig,
+            IasExtraBone,
+            _apply_spatial_physics_weights,
+            _murmur32_hd2,
+        )
+
+        canon = {
+            "chest": np.eye(4),
+            "hips": np.eye(4),
+            "l_elbow": np.eye(4),
+            "r_elbow": np.eye(4),
+        }
+        canon["chest"][:3, 3] = [0.0, 0.0, 1.38]
+        canon["hips"][:3, 3] = [0.0, 0.0, 1.00]
+        canon["l_elbow"][:3, 3] = [-0.42, 0.0, 1.44]
+        canon["r_elbow"][:3, 3] = [+0.42, 0.0, 1.44]
+
+        def _eb(nm: str, par: str, pos: list[float]) -> IasExtraBone:
+            return IasExtraBone(name=nm, name_hash=_murmur32_hd2(nm), parent_name=par, world_pos=np.array(pos, dtype=np.float64))
+
+        extras = [
+            _eb("phys_jacket_back_1", "chest", [0.0, -0.14, 1.30]),
+            _eb("phys_jacket_back_2", "phys_jacket_back_1", [0.0, -0.15, 1.20]),
+            _eb("phys_tape_l_1", "chest", [-0.12, 0.12, 1.28]),
+            _eb("phys_tape_l_2", "phys_tape_l_1", [-0.12, 0.12, 1.08]),
+            _eb("phys_sleeve_l", "l_elbow", [-0.46, 0.0, 1.37]),
+            _eb("phys_tail_1", "hips", [0.0, -0.15, 0.96]),
+            _eb("phys_tail_2", "phys_tail_1", [0.0, -0.34, 0.74]),
+            _eb("phys_tail_3", "phys_tail_2", [0.0, -0.53, 0.50]),
+            _eb("phys_tail_4", "phys_tail_3", [0.0, -0.72, 0.26]),
+        ]
+        rig = BaseModIasCustomRig(
+            canonical_world_col=canon,
+            extra_bones=extras,
+            jiggle_bone_names=[e.name for e in extras],
+            z_ground_shift=0.0,
+            posture_strength=1.0,
+            has_boots=False,
+        )
+
+        chest_h = _murmur32_hd2("chest")
+        l_elb_h = _murmur32_hd2("l_elbow")
+        hips_h = _murmur32_hd2("hips")
+
+        j_pts = np.array([
+            [0.0, -0.14, 1.18],   # jacket back hem
+            [-0.12, 0.13, 1.00],  # hanging front tape tip
+            [-0.45, 0.0, 1.35],   # puffy sleeve underside
+        ], dtype=np.float64)
+        j_h = np.array([[chest_h, -1], [chest_h, -1], [l_elb_h, -1]], dtype=np.int64)
+        j_w = np.array([[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]], dtype=np.float64)
+
+        out_h, out_w = _apply_spatial_physics_weights(j_pts, j_h, j_w, is_helmet=False, rig=rig, unit_role="outfit:evilfall re jacket b")
+        self.assertGreater(float(out_w[0][out_h[0] == _murmur32_hd2("phys_jacket_back_2")].sum()), 0.3)
+        self.assertGreater(float(out_w[1][out_h[1] == _murmur32_hd2("phys_tape_l_2")].sum()), 0.5)
+        self.assertGreater(float(out_w[2][out_h[2] == _murmur32_hd2("phys_sleeve_l")].sum()), 0.3)
+
+        # Base skin (empty role) must NOT receive jacket physics!
+        skin_h, skin_w = _apply_spatial_physics_weights(j_pts, j_h, j_w, is_helmet=False, rig=rig, unit_role="")
+        self.assertEqual(float(skin_w[0][skin_h[0] == _murmur32_hd2("phys_jacket_back_2")].sum()), 0.0)
+
+        # Tail unit gets smooth hips -> phys_tail_1..4 weights
+        t_pts = np.array([[0.0, -0.10, 0.99], [0.0, -0.72, 0.26]], dtype=np.float64)
+        t_h = np.array([[hips_h, -1], [hips_h, -1]], dtype=np.int64)
+        t_w = np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float64)
+        th, tw = _apply_spatial_physics_weights(t_pts, t_h, t_w, is_helmet=False, rig=rig, unit_role="outfit:evilfall re tail b")
+        self.assertGreater(float(tw[1][th[1] == _murmur32_hd2("phys_tail_4")].sum()), 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

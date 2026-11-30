@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from .body_cull import is_body_skin_shape
+from .body_cull import deduplicate_coplanar_overlays_and_glass_sheaths, is_body_skin_shape
 from .bodyslide import (
     DiffCache,
     SliderSetDef,
@@ -60,7 +60,7 @@ from .ias_exporter import (
     validate_irpack_with_ias_dll,
     write_patch_triad,
 )
-from .materials import CompiledMaterial, MaterialCompiler, sanitize_mat_name
+from .materials import CompiledMaterial, MaterialCompiler, patch_hd2_material_emissive, sanitize_mat_name
 from .mo2 import Mo2Vfs
 from .nif_reader import NifFile, NifShape, read_nif
 from .preview import render_hd2_units_preview_sheet
@@ -981,6 +981,73 @@ def _deform_nif_shape_to_hd2(
     return warped_v.astype(np.float32), regs
 
 
+def _extract_shape_head_and_phys_hints(
+    shape: NifShape,
+    skel: SkyrimSkeleton,
+    extra_parents: dict[str, str | None],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract per-vertex Skyrim `(head_w, chest_w, phys_tag)` hints so Blender weight transfer
+    preserves rigid head accessories (masks/ears/glasses) and loose SMP cloth/tape/sleeve/tail parts
+    instead of gluing them onto nearby neck/chest/thigh skin!
+
+    `phys_tag` codes:
+      0 = standard body-hugging garment
+      1 = loose jacket/coat/cloak torso hem
+      2 = loose jacket puffy sleeve
+      3 = hanging front jacket tape/strap/ribbon
+      4 = tail chain
+      5 = hip dress/skirt flap
+    """
+    n_v = len(shape.vertices)
+    head_w = np.zeros(n_v, dtype=np.float32)
+    chest_w = np.zeros(n_v, dtype=np.float32)
+    phys_tag = np.zeros(n_v, dtype=np.int32)
+    if shape.bone_weights is None or shape.bone_indices is None or not shape.bone_names:
+        return head_w, chest_w, phys_tag
+
+    b_idx = np.clip(shape.bone_indices.astype(np.int32), 0, len(shape.bone_names) - 1)
+    b_w = shape.bone_weights.astype(np.float32)
+
+    pal_hd2 = [_resolve_skyrim_bone_to_hd2(bn, skel, extra_parents) for bn in shape.bone_names]
+    pal_tag = []
+    for bn in shape.bone_names:
+        low = bn.lower()
+        if bn in SKYRIM_TO_HD2_BONE or bn in skel.world_mats:
+            pal_tag.append(0)
+        elif "tail" in low:
+            pal_tag.append(4)
+        elif any(k in low for k in ("tape", "strap", "ribbon", "jacketbreast")):
+            pal_tag.append(3)
+        elif "sleeve" in low:
+            pal_tag.append(2)
+        elif any(k in low for k in ("jacket", "coat", "cloak", "cape")):
+            pal_tag.append(1)
+        elif any(k in low for k in ("hipdress", "skirt", "dress")):
+            pal_tag.append(5)
+        else:
+            pal_tag.append(0)
+
+    is_head_pal = np.array([h == "head" for h in pal_hd2], dtype=bool)
+    is_chest_pal = np.array([h in ("chest", "spine2", "spine1", "neck") for h in pal_hd2], dtype=bool)
+    pal_tag_arr = np.array(pal_tag, dtype=np.int32)
+
+    for k in range(b_idx.shape[1]):
+        idx_k = b_idx[:, k]
+        w_k = b_w[:, k]
+        head_w += np.where(is_head_pal[idx_k], w_k, 0.0)
+        chest_w += np.where(is_chest_pal[idx_k], w_k, 0.0)
+
+    # Tag each vertex with its dominant custom SMP bone category (if custom weight >= 0.35)
+    tag_votes = np.zeros((n_v, 6), dtype=np.float32)
+    for k in range(b_idx.shape[1]):
+        np.add.at(tag_votes, (np.arange(n_v), pal_tag_arr[b_idx[:, k]]), b_w[:, k])
+    best_custom = np.argmax(tag_votes[:, 1:], axis=1) + 1
+    best_custom_w = np.max(tag_votes[:, 1:], axis=1)
+    phys_tag = np.where(best_custom_w >= 0.35, best_custom, 0).astype(np.int32)
+
+    return np.clip(head_w, 0.0, 1.0), np.clip(chest_w, 0.0, 1.0), phys_tag
+
+
 def _group_spare_unit_slots(spare_units: list[UnitSlotRecord], visual_units: list[UnitSlotRecord]) -> tuple[list[list[dict[str, Any]]], dict[str, int]]:
     """Group spare hidden armor Units into usable slot targets (`Any` singletons + `(Slim, Stocky)` pairs)."""
     # Pick best full-skeleton template Unit IDs for Slim, Stocky, and Any
@@ -1036,7 +1103,7 @@ def _compile_outfit_materials_to_hd2(
     outfit_nifs_and_shapes: list[tuple[str, list[NifShape]]],
     work_dir: Path,
     warnings: list[str],
-) -> tuple[dict[int, str], dict[str, int], list[PatchEntryPayload]]:
+) -> tuple[dict[int, str], dict[str, int], list[PatchEntryPayload], int]:
     """Compile Skyrim outfit DDS textures into genuine HD2 Stingray Material + Texture entries via `hd2mod vpk2patch`."""
     tex_cache = work_dir / "_tex_cache"
     model_folder = sanitize_mat_name(cfg.name)
@@ -1116,8 +1183,36 @@ def _compile_outfit_materials_to_hd2(
                 mat_name_to_id[src_m] = int(mid_hex, 16)
 
     _, _, mat_entries = parse_patch_toc(mat_patch_1)
-    asset_entries = [e for e in mat_entries if e.type_id != TYPE_UNIT]
-    return shape_to_mat_name, mat_name_to_id, asset_entries
+    emissive_by_mid: dict[int, tuple[tuple[float, float, float], float]] = {}
+    for cm in compiled_materials:
+        if cm.emissive_intensity > 0.0 and cm.emissive_color is not None:
+            mid = mat_name_to_id.get(cm.name)
+            if mid is not None:
+                emissive_by_mid[mid] = (cm.emissive_color, cm.emissive_intensity)
+
+    asset_entries: list[PatchEntryPayload] = []
+    emissive_patched = 0
+    for e in mat_entries:
+        if e.type_id == TYPE_UNIT:
+            continue
+        if e.file_id in emissive_by_mid:
+            ec, ei = emissive_by_mid[e.file_id]
+            new_toc, ok_p = patch_hd2_material_emissive(e.toc_data, ec, ei)
+            if ok_p:
+                emissive_patched += 1
+                e = PatchEntryPayload(
+                    file_id=e.file_id,
+                    type_id=e.type_id,
+                    toc_data=new_toc,
+                    stream_data=e.stream_data,
+                    gpu_data=e.gpu_data,
+                    unk1=e.unk1,
+                    unk2=e.unk2,
+                    unk3=e.unk3,
+                    unk4=e.unk4,
+                )
+        asset_entries.append(e)
+    return shape_to_mat_name, mat_name_to_id, asset_entries, emissive_patched
 
 
 def _strip_weight_suffix_local(stem: str) -> str:
@@ -1136,6 +1231,7 @@ def _export_ias_for_merged_base_mod(
     preview_png: Path | None,
     helmet_hexes: set[str] | None = None,
     base_skin_hexes: set[str] | None = None,
+    unit_roles: dict[str, str] | None = None,
     min_sole_z: float = 0.0,
     has_boots: bool = False,
 ) -> tuple[IasExportResult, bool, int]:
@@ -1172,6 +1268,7 @@ def _export_ias_for_merged_base_mod(
             rig=custom_rig,
             source_names_63=_src_names,
             base_skin_hexes=base_skin_hexes,
+            unit_roles=unit_roles,
         )
         res.logs.extend(upg_logs)
         jiggle_bone_names = list(custom_rig.jiggle_bone_names)
@@ -1598,18 +1695,25 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
                 hd2_logs.append(f"Smoothed torso<->arm armpit weight cliff on {label}:{s.name} ({n_sm} vertices)")
             kept_s.append(s)
         if kept_s:
-            outfit_part_shapes.append((label, kept_s, is_boot_part))
+            kept_s, dedup_logs = deduplicate_coplanar_overlays_and_glass_sheaths(kept_s)
+            for dl in dedup_logs:
+                hd2_logs.append(f"[{label}] {dl}")
+            if kept_s:
+                outfit_part_shapes.append((label, kept_s, is_boot_part))
 
     if not outfit_part_shapes:
         raise RuntimeError("No Skyrim outfit shapes remained after filtering.")
 
     # 3. Compile Skyrim outfit materials into genuine HD2 Stingray Material + Texture entries
-    shape_to_mat_name, mat_name_to_id, outfit_asset_entries = _compile_outfit_materials_to_hd2(
+    shape_to_mat_name, mat_name_to_id, outfit_asset_entries, emissive_patched = _compile_outfit_materials_to_hd2(
         cfg, vfs, skel, extra_world, extra_parents,
         [(lbl, shs) for lbl, shs, _ in outfit_part_shapes],
         work_dir, warnings,
     )
-    hd2_logs.append(f"Compiled {len(mat_name_to_id)} Skyrim outfit HD2 materials ({len(outfit_asset_entries)} asset entries).")
+    hd2_logs.append(
+        f"Compiled {len(mat_name_to_id)} Skyrim outfit HD2 materials "
+        f"({len(outfit_asset_entries)} asset entries, {emissive_patched} HD2 emissive materials activated)."
+    )
 
     # 4. Pose Sky_Ref_Body and Skyrim outfit shapes onto the base HD2 mod's skeleton
     hd2_bone_pos = _extract_hd2_bone_positions(cfg, base_mod)
@@ -1656,6 +1760,7 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
 
     for gi, bucket in enumerate(bucketed_parts):
         gv_list, gf_list, guv_list, greg_list, gmi_list = [], [], [], [], []
+        ghw_list, gcw_list, gpt_list = [], [], []
         g_mat_ids: list[int] = []
         g_mat_map: dict[int, int] = {}
         vc = 0
@@ -1687,11 +1792,16 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
                     g_mat_ids.append(mid_u64)
                 local_mi = g_mat_map[mid_u64]
 
+                s_hw, s_cw, s_pt = _extract_shape_head_and_phys_hints(s, skel, extra_parents)
+
                 gv_list.append(pv)
                 gf_list.append(s.triangles.astype(np.int32) + vc)
                 guv_list.append(s.uvs.astype(np.float32))
                 greg_list.append(pr)
                 gmi_list.append(np.full(len(s.triangles), local_mi, dtype=np.int32))
+                ghw_list.append(s_hw)
+                gcw_list.append(s_cw)
+                gpt_list.append(s_pt)
                 vc += len(pv)
 
                 parts_report.append({
@@ -1708,6 +1818,9 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
         guv = np.vstack(guv_list)
         greg = np.concatenate(greg_list)
         gmi = np.concatenate(gmi_list)
+        ghw = np.concatenate(ghw_list)
+        gcw = np.concatenate(gcw_list)
+        gpt = np.concatenate(gpt_list)
 
         # Dominant region (used to pick clean donor weight-transfer object; mixed left+right uses -1 = full body)
         uniq_regs = set(int(x) for x in np.unique(greg))
@@ -1719,6 +1832,9 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
         npz_payload[pref + "uvs"] = guv
         npz_payload[pref + "regs"] = greg
         npz_payload[pref + "mat_idx"] = gmi
+        npz_payload[pref + "head_w"] = ghw
+        npz_payload[pref + "chest_w"] = gcw
+        npz_payload[pref + "phys_tag"] = gpt
 
         outfit_group_specs.append({
             "name": "+".join(grp_names),
@@ -1951,6 +2067,7 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
     used_ias_custom_rig = False
     ias_jiggle_count = 0
     base_skin_hex_set = {u.unit_hex.lower() for u in base_mod.visual_body_units}
+    unit_roles_map = {k.lower().removeprefix("0x"): str(v.get("role", "")) for k, v in mod_units_map.items()}
     if mode in ("both", "ias"):
         try:
             ias_res, used_ias_custom_rig, ias_jiggle_count = _export_ias_for_merged_base_mod(
@@ -1964,6 +2081,7 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
                 preview_png=preview_png_for_zip,
                 helmet_hexes=helmet_hex_set,
                 base_skin_hexes=base_skin_hex_set,
+                unit_roles=unit_roles_map,
                 min_sole_z=base_sole_z,
                 has_boots=has_boots,
             )

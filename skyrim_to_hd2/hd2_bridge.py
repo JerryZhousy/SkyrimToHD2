@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -33,9 +34,18 @@ class Hd2RunResult:
     logs: list[str] = field(default_factory=list)
 
 
-def _run_hd2mod(hd2mod_exe: Path, args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _run_hd2mod(
+    hd2mod_exe: Path,
+    args: list[str],
+    cwd: Path | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     cmd = [str(hd2mod_exe)] + args
-    return subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    env = None
+    if extra_env:
+        env = dict(os.environ)
+        env.update(extra_env)
+    return subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 def _try_parse_json(text: str) -> dict[str, Any] | None:
@@ -101,7 +111,8 @@ def run_vpk2patch(cfg: ProjectConfig, vpk_path: Path, out_dir: Path) -> Hd2RunRe
     ] + extra_args
 
     res.logs.append(f"Running: hd2mod.exe {' '.join(args)}")
-    proc = _run_hd2mod(hd2mod_exe, args, cwd=manager_root)
+    # Ensure $selfillum writes full 0..255 alpha dynamic range into HD2 advanced AlbedoEmissive.a
+    proc = _run_hd2mod(hd2mod_exe, args, cwd=manager_root, extra_env={"HD2_SELFILLUM_GAIN": "1.0"})
     parsed = _try_parse_json(proc.stdout)
     res.vpk2patch_json = parsed
     if proc.returncode != 0:

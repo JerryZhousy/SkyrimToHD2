@@ -106,6 +106,8 @@ class CompiledMaterial:
     diagnostics: list[str] = field(default_factory=list)
     preview_color: tuple[int, int, int] = (180, 180, 180)
     diffuse_rgba: np.ndarray | None = field(default=None, repr=False)
+    emissive_color: tuple[float, float, float] | None = None
+    emissive_intensity: float = 0.0
 
 
 def _is_dds_srgb_dxgi(path: Path) -> bool:
@@ -551,7 +553,14 @@ class MaterialCompiler:
         mid_frac = float(((alpha_ch >= 13) & (alpha_ch <= 242)).mean())
         low_frac = float((alpha_ch < 128).mean())
 
-        wants_alpha = (sh.has_alpha_test or sh.has_alpha_blend) and (min_a < 245) and (low_frac > 0.002 or mid_frac > 0.01)
+        # HD2 `alphaclip` cannot do continuous translucency: if a Skyrim mesh only sets alpha_blend
+        # with uniform/tinted vinyl alpha (zero pixels < 128, e.g. a_min=132..180), switching to
+        # `alphaclip` loses PBR/emissive and hides the piece in armory screens without true blending.
+        is_special_alpha = is_eye_shape or is_lash_shape or is_brow_shape or is_hairline_cap
+        if is_special_alpha or sh.has_alpha_test:
+            wants_alpha = (sh.has_alpha_test or sh.has_alpha_blend) and (min_a < 245) and (low_frac > 0.002 or mid_frac > 0.01)
+        else:
+            wants_alpha = sh.has_alpha_blend and (min_a < 128) and (low_frac > 0.005)
         is_semi_transparent = False
         alpha_ref = mcfg.alpha_test_threshold
 
@@ -573,6 +582,96 @@ class MaterialCompiler:
                     is_semi_transparent = mcfg.semi_transparent_dither
         else:
             diff_rgba[:, :, 3] = 255
+
+        # 6B. Composite merged coplanar decal / emissive overlays (deduplicated from Z-fighting shells!)
+        merged_glow_mask: np.ndarray | None = None
+        merged_emissive_rgb: tuple[float, float, float] | None = None
+        merged_emissive_mult: float = 0.0
+        if (not is_eye_shape) and (not wants_alpha) and sh.emissive_overlays:
+            dh, dw = diff_rgba.shape[:2]
+            for ov in sh.emissive_overlays:
+                ov_diff_rel = ov.get("diffuse_path") or ""
+                ov_glow_rel = ov.get("glow_path") or ""
+                ov_is_glow = bool(ov.get("is_glow_pass", False))
+                ov_has_at = bool(ov.get("has_alpha_test", False))
+                ov_em_col = tuple(float(c) for c in ov.get("emissive_color", (0.0, 0.0, 0.0)))
+                ov_em_mult = float(ov.get("emissive_mult", 0.0))
+
+                ov_diff_rgba: np.ndarray | None = None
+                if ov_diff_rel:
+                    ov_dp = self.vfs.resolve(ov_diff_rel)
+                    if ov_dp is not None:
+                        try:
+                            ov_diff_rgba = self.decoder.decode(ov_dp, linear=False)
+                            if ov_diff_rgba.shape[0] != dh or ov_diff_rgba.shape[1] != dw:
+                                ov_diff_rgba = np.array(
+                                    Image.fromarray(ov_diff_rgba, mode="RGBA").resize((dw, dh), Image.Resampling.LANCZOS),
+                                    dtype=np.uint8,
+                                )
+                        except Exception:
+                            ov_diff_rgba = None
+
+                ov_glow_rgba: np.ndarray | None = None
+                if ov_glow_rel and ov_glow_rel.lower() != ov_diff_rel.lower():
+                    ov_gp = self.vfs.resolve(ov_glow_rel)
+                    if ov_gp is not None:
+                        try:
+                            ov_glow_rgba = self.decoder.decode(ov_gp, linear=False)
+                            if ov_glow_rgba.shape[0] != dh or ov_glow_rgba.shape[1] != dw:
+                                ov_glow_rgba = np.array(
+                                    Image.fromarray(ov_glow_rgba, mode="RGBA").resize((dw, dh), Image.Resampling.LANCZOS),
+                                    dtype=np.uint8,
+                                )
+                        except Exception:
+                            ov_glow_rgba = None
+
+                if ov_diff_rgba is None and ov_glow_rgba is None:
+                    continue
+
+                # Determine sparse mask (alpha for diffuse decals/glow overlays; luminance for dedicated glow maps)
+                ov_a = (ov_diff_rgba[:, :, 3].astype(np.float32) / 255.0) if ov_diff_rgba is not None else np.zeros((dh, dw), dtype=np.float32)
+                if ov_glow_rgba is not None:
+                    ov_glum = (
+                        0.299 * ov_glow_rgba[:, :, 0].astype(np.float32)
+                        + 0.587 * ov_glow_rgba[:, :, 1].astype(np.float32)
+                        + 0.114 * ov_glow_rgba[:, :, 2].astype(np.float32)
+                    ) / 255.0
+                    mask = np.maximum(ov_glum, ov_a) if (ov_a > 0.25).mean() < 0.30 else ov_glum
+                else:
+                    mask = ov_a
+
+                cov = float((mask > 0.25).mean())
+                if cov <= 1e-5 or cov > 0.35:
+                    # Skip empty or full-frame noise/gradient masks that would wash out the base texture
+                    continue
+
+                # Composite sparse decal/glow RGB onto base diffuse so lettering & neon accents stay crisp
+                if ov_diff_rgba is not None:
+                    ov_rgb = ov_diff_rgba[:, :, :3].astype(np.float32) / 255.0
+                    base_rgb = diff_rgba[:, :, :3].astype(np.float32) / 255.0
+                    blend_m = np.clip(ov_a if ov_has_at else mask, 0.0, 1.0)[:, :, None]
+                    comp_rgb = base_rgb * (1.0 - blend_m) + ov_rgb * blend_m
+                    diff_rgba[:, :, :3] = np.clip(np.round(comp_rgb * 255.0), 0, 255).astype(np.uint8)
+                    diag.append(f"composited coplanar overlay {ov.get('name', '')} (cov={cov * 100:.2f}%)")
+
+                # Accumulate emissive mask for genuine glow passes (skip subtle white mask passes if colored glow exists)
+                is_colored_glow = (max(ov_em_col) - min(ov_em_col)) > 0.10
+                if ov_is_glow and ov_em_mult > 0.25 and max(ov_em_col) > 0.15 and (is_colored_glow or ov_em_mult >= 1.5 or ov_glow_rgba is not None):
+                    if merged_glow_mask is None:
+                        merged_glow_mask = mask.copy()
+                    else:
+                        merged_glow_mask = np.maximum(merged_glow_mask, mask)
+                    if ov_em_mult >= merged_emissive_mult:
+                        merged_emissive_mult = ov_em_mult
+                        if ov_diff_rgba is not None and np.any(mask > 0.25):
+                            glow_px = ov_diff_rgba[mask > 0.25, :3].astype(np.float32).mean(axis=0) / 255.0
+                            tinted = glow_px * np.array(ov_em_col, dtype=np.float32)
+                        else:
+                            tinted = np.array(ov_em_col, dtype=np.float32)
+                        pk = float(tinted.max())
+                        if pk > 1e-4:
+                            tinted /= pk
+                            merged_emissive_rgb = (float(tinted[0]), float(tinted[1]), float(tinted[2]))
 
         # Preview average color (weighted by visible pixels)
         vis = diff_rgba[:, :, 3] > 32
@@ -630,11 +729,15 @@ class MaterialCompiler:
         elif is_msn:
             diag.append(f"skipped model-space normal ({Path(norm_rel).name if norm_rel else 'MSN'}) for smooth anime/skin shading")
 
-        # 8. Optional glow / emissive map (_g.dds) — strictly skip eye cubemap/environment masks & subsurface _sk!
+        # 8. Optional glow / emissive map (_g.dds), uniform emissive tubes, or merged coplanar glow accents!
         glow_stem: str | None = None
+        use_uniform_selfillum = False
+        emissive_color_out: tuple[float, float, float] | None = None
+        emissive_intensity_out: float = 0.0
         low_glow = (sh.glow_or_sk_path or "").lower()
         if (
             not is_eye_shape
+            and not wants_alpha
             and sh.emissive_mult > 0.25
             and sh.glow_or_sk_path
             and not any(k in low_glow for k in ("_sk.", "envmask", "environmentmask", "cubemap"))
@@ -647,8 +750,51 @@ class MaterialCompiler:
                     if float(glow_rgba[:, :, :3].max()) > 20:
                         glow_stem = f"{mat_name}_g"
                         textures[glow_stem] = encode_vtf_rgba8888(glow_rgba)
+                        ec = np.array(sh.emissive_color, dtype=np.float32)
+                        if float(ec.max()) <= 0.05:
+                            nz_g = glow_rgba[:, :, :3].max(axis=2) > 20
+                            ec = (glow_rgba[nz_g, :3].astype(np.float32).mean(axis=0) / 255.0) if np.any(nz_g) else np.ones(3, dtype=np.float32)
+                        pk = float(ec.max())
+                        if pk > 1e-4:
+                            ec /= pk
+                        emissive_color_out = (float(ec[0]), float(ec[1]), float(ec[2]))
+                        emissive_intensity_out = float(np.clip(sh.emissive_mult * 8.0, 5.0, 14.0))
                 except Exception:
                     pass
+        elif (
+            not is_eye_shape
+            and not wants_alpha
+            and sh.emissive_mult > 0.25
+            and max(sh.emissive_color) > 0.15
+            and not sh.glow_or_sk_path
+        ):
+            # Whole-surface glowing tube/neon core (e.g. EvilFall `*.l` using `Light B.dds` + emissive_color)
+            use_uniform_selfillum = True
+            diff_rgb_01 = np.array(pcol, dtype=np.float32) / 255.0
+            em_vec = np.array(sh.emissive_color, dtype=np.float32)
+            tinted = diff_rgb_01 * em_vec if float(diff_rgb_01.max()) > 0.08 else em_vec
+            pk = float(tinted.max())
+            if pk > 1e-4:
+                tinted /= pk
+            emissive_color_out = (float(tinted[0]), float(tinted[1]), float(tinted[2]))
+            emissive_intensity_out = float(np.clip(sh.emissive_mult * 10.0, 6.0, 16.0))
+            diag.append(
+                f"uniform HD2 emissive enabled color={tuple(round(c, 2) for c in emissive_color_out)} "
+                f"intensity={emissive_intensity_out:.1f}"
+            )
+        elif merged_glow_mask is not None and not wants_alpha and not is_eye_shape:
+            # Sparse emissive accents merged from coplanar glow overlay shell (e.g. `.mg` / `.g`)
+            g_u8 = np.clip(np.round(merged_glow_mask * 255.0), 0, 255).astype(np.uint8)
+            g_rgba = np.stack([g_u8, g_u8, g_u8, np.full_like(g_u8, 255)], axis=-1)
+            g_rgba = _resize_rgba(g_rgba, min(mcfg.max_texture_size, 1024))
+            glow_stem = f"{mat_name}_g"
+            textures[glow_stem] = encode_vtf_rgba8888(g_rgba)
+            emissive_color_out = merged_emissive_rgb or (0.2, 0.85, 1.0)
+            emissive_intensity_out = float(np.clip(max(merged_emissive_mult, 2.0) * 2.5, 6.0, 12.0))
+            diag.append(
+                f"merged overlay HD2 emissive enabled color={tuple(round(c, 2) for c in emissive_color_out)} "
+                f"intensity={emissive_intensity_out:.1f}"
+            )
 
         # 9. Build VMT text tailored to HD2ModManager's SourceMaterialConverter & VmtDocument!
         base_vtf_ref = f"models/{self.model_folder}/{diff_stem}"
@@ -670,6 +816,8 @@ class MaterialCompiler:
         if glow_stem is not None:
             lines.append('    "$selfillum" "1"')
             lines.append(f'    "$selfillummask" "models/{self.model_folder}/{glow_stem}"')
+        elif use_uniform_selfillum:
+            lines.append('    "$selfillum" "1"')
         lines.append("}")
         vmt_text = "\n".join(lines) + "\n"
 
@@ -680,4 +828,57 @@ class MaterialCompiler:
             diagnostics=diag,
             preview_color=pcol,
             diffuse_rgba=diff_rgba,
+            emissive_color=emissive_color_out,
+            emissive_intensity=emissive_intensity_out,
         )
+
+
+# Stingray HD2 `advanced` Material shader variable IDs (verified against HD2ModManager Hd2MaterialAsset.cs)
+_HD2_VAR_EMISSIVE_INTENSITY = 0x02F6DC5B
+_HD2_VAR_EMISSIVE_COLOR = 0xC985395A
+
+
+def patch_hd2_material_emissive(
+    toc_data: bytes,
+    emissive_color: tuple[float, float, float],
+    emissive_intensity: float,
+) -> tuple[bytes, bool]:
+    """Patch `EmissiveColor` (`0xc985395a`, float3) and `EmissiveIntensity` (`0x02f6dc5b`, float1)
+    in-place inside a compiled HD2 Stingray `advanced` Material TOC binary.
+
+    Returns `(updated_bytes, patched)`. Non-advanced materials (e.g. `alphaclip` lacking these
+    shader variables) are returned unmodified with `patched=False`.
+    """
+    if len(toc_data) < 136 or emissive_intensity <= 0.0:
+        return toc_data, False
+    t_cnt = struct.unpack_from("<I", toc_data, 64)[0]
+    v_cnt = struct.unpack_from("<I", toc_data, 104)[0]
+    if t_cnt > 64 or v_cnt == 0 or v_cnt > 256:
+        return toc_data, False
+    var_table_start = 136 + 12 * t_cnt
+    value_area_start = var_table_start + 20 * v_cnt
+    if value_area_start > len(toc_data):
+        return toc_data, False
+
+    buf = bytearray(toc_data)
+    wrote_int = False
+    wrote_col = False
+    for i in range(v_cnt):
+        cls, _elems, vid, off, _stride = struct.unpack_from("<5I", buf, var_table_start + 20 * i)
+        if vid == _HD2_VAR_EMISSIVE_INTENSITY and value_area_start + off + 4 <= len(buf):
+            struct.pack_into("<f", buf, value_area_start + off, float(emissive_intensity))
+            wrote_int = True
+        elif vid == _HD2_VAR_EMISSIVE_COLOR and cls >= 2 and value_area_start + off + 12 <= len(buf):
+            struct.pack_into(
+                "<3f",
+                buf,
+                value_area_start + off,
+                float(emissive_color[0]),
+                float(emissive_color[1]),
+                float(emissive_color[2]),
+            )
+            wrote_col = True
+
+    if wrote_int:
+        return bytes(buf), True
+    return toc_data, False
