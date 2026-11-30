@@ -434,13 +434,13 @@ class Mo2Vfs:
         roots = list(extra_roots or []) + self.search_roots
         for root in roots:
             for rv in rel_variants:
-                cand = root / rv
+                cand = root / rv.replace("\\", "/")
                 if cand.is_file():
                     return cand
 
         # Basename fallback for relocated eye/hair/skin DDS textures across MO2 mods
         if allow_basename_fallback and low.endswith(".dds"):
-            hit = self._resolve_dds_by_basename(Path(rel).name.lower(), low)
+            hit = self._resolve_dds_by_basename(Path(rel.replace("\\", "/")).name.lower(), low)
             if hit is not None:
                 return hit
         return None

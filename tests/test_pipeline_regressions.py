@@ -536,8 +536,8 @@ class TestConfigAndCli(unittest.TestCase):
             )
             note = apply_outfit_texture_selection(sh, "Top_1", cfg, vfs)
             self.assertIsNotNone(note)
-            self.assertTrue(sh.shader.textures[0].lower().endswith("2\\top.dds"))
-            self.assertTrue(sh.shader.textures[1].lower().endswith("2\\top_n.dds"))
+            self.assertTrue(sh.shader.textures[0].replace("\\", "/").lower().endswith("2/top.dds"))
+            self.assertTrue(sh.shader.textures[1].replace("\\", "/").lower().endswith("2/top_n.dds"))
 
     def test_stabilize_unit_lod_and_culling_bounds_reanchors_floor_bvs(self) -> None:
         # Build a minimal Stingray Unit TOC with a 144B LODGroup (step0_max=1.0, tiny floor BV at node 2)

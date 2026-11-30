@@ -30,9 +30,10 @@ _tex_cache/
 *.png
 !docs/**/*.png
 
-# Local personal configs & presets (keep *.example.json tracked)
+# Local personal configs & presets (keep *.example.json and built-in BodySlide XML tracked)
 configs/*
 !configs/*.example.json
+!configs/Milltina Lune Eclipse.xml
 
 # IDE & OS
 .vscode/
