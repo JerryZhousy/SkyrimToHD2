@@ -761,10 +761,6 @@ def _skyrim_to_source_point(pt: np.ndarray, scale: float) -> np.ndarray:
     return np.array([-pt[0] * scale, -pt[1] * scale, pt[2] * scale], dtype=np.float64)
 
 
-def _skyrim_to_source_vec(vec: np.ndarray) -> np.ndarray:
-    return np.array([-vec[0], -vec[1], vec[2]], dtype=np.float64)
-
-
 def _make_bone_world_mat(origin: np.ndarray, target_x: np.ndarray, hint_z: np.ndarray) -> np.ndarray:
     """Build an orthonormal right-handed 4x4 bone bind matrix with +X pointing along bone axis."""
     x = _normalize(target_x)

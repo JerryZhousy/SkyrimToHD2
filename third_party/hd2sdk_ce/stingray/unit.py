@@ -2,6 +2,7 @@ from math import ceil, sqrt
 import math
 import mathutils
 import bpy
+import numpy as np
 import random
 import bmesh
 
@@ -470,13 +471,17 @@ class StingrayMeshFile:
                 mesh.DEV_BoneInfoIndex = Mesh_Info.LodIndex
             # handle index formats
             IndexStride = 2
-            IndexInt = gpu.uint16
+            idx_dtype = np.uint16
+            max_idx_val = 0xffff
             if Stream_Info.IndexBuffer_Type == 1:
                 IndexStride = 4
-                IndexInt = gpu.uint32
+                idx_dtype = np.uint32
+                max_idx_val = 0xffffffff
 
             TotalIndex = 0
             mat_count = {}
+            if gpu.IsWriting():
+                idx_all = np.asarray(mesh.Indices, dtype=np.int64)
             for Section in Mesh_Info.Sections:
                 # Create mat info
                 if gpu.IsReading():
@@ -489,7 +494,6 @@ class StingrayMeshFile:
                         mat_count[mat.MatID] += 1
                         mat.IDFromName(str(self.NameHash), str(self.MaterialIDs[mat_idx]), mat_count[mat.MatID])
                         mat.MatID = str(self.MaterialIDs[mat_idx])
-                        #mat.ShortID = self.SectionsIDs[mat_idx]
                         if bpy.context.scene.Hd2ToolPanelSettings.ImportMaterials:
                             Global_TocManager.Load(mat.MatID, MaterialID, False, True)
                         else:
@@ -501,25 +505,25 @@ class StingrayMeshFile:
                     mat.NumIndices = Section.NumIndices
                     mesh.Materials.append(mat)
 
-                if gpu.IsReading(): gpu.seek(Stream_Info.IndexBufferOffset + (Section.IndexOffset*IndexStride))
+                n_tri = int(Section.NumIndices // 3)
+                if gpu.IsReading():
+                    read_off = Stream_Info.IndexBufferOffset + (Section.IndexOffset * IndexStride)
+                    gpu.seek(read_off)
+                    if n_tri > 0:
+                        tri_arr = np.frombuffer(gpu.Data, dtype=idx_dtype, count=n_tri * 3, offset=read_off).reshape(n_tri, 3)
+                        mesh.Indices[TotalIndex : TotalIndex + n_tri] = tri_arr.tolist()
+                        gpu.seek(read_off + n_tri * 3 * IndexStride)
+                    TotalIndex += n_tri
                 else:
                     Section.IndexOffset = IndexOffset
-                    PrettyPrint(f"Updated Section Offset: {Section.IndexOffset}")
-                for fidx in range(int(Section.NumIndices/3)):
-                    indices = mesh.Indices[TotalIndex]
-                    for i in range(3):
-                        value = indices[i]
-                        if not (0 <= value <= 0xffff) and IndexStride == 2:
-                            PrettyPrint(f"Index: {value} TotalIndex: {TotalIndex}indecies out of bounds", "ERROR")
+                    if n_tri > 0:
+                        sub = idx_all[TotalIndex : TotalIndex + n_tri]
+                        if sub.min() < 0 or sub.max() > max_idx_val:
+                            PrettyPrint(f"Index out of bounds in {self.NameHash}", "ERROR")
                             CompiledIncorrectly = True
-                            value = min(max(0, value), 0xffff)
-                        elif not (0 <= value <= 0xffffffff) and IndexStride == 4:
-                            PrettyPrint(f"Index: {value} TotalIndex: {TotalIndex} indecies out of bounds", "ERROR")
-                            CompiledIncorrectly = True
-                            value = min(max(0, value), 0xffffffff)
-                        indices[i] = IndexInt(value)
-                    mesh.Indices[TotalIndex] = indices
-                    TotalIndex += 1
+                            sub = np.clip(sub, 0, max_idx_val)
+                        gpu.write(np.ascontiguousarray(sub, dtype=idx_dtype).tobytes())
+                    TotalIndex += n_tri
                 IndexOffset  += Section.NumIndices
         # update stream info
         if gpu.IsWriting():
@@ -529,44 +533,217 @@ class StingrayMeshFile:
         # calculate correct vertex num (sometimes its wrong, no clue why, see 9102938b4b2aef9d->7040046837345593857)
         if gpu.IsReading():
             for mesh in OrderedMeshes[stream_idx][0]:
-                RealNumVerts = 0
-                for face in mesh.Indices:
-                    for index in face:
-                        if index > RealNumVerts:
-                            RealNumVerts = index
-                RealNumVerts += 1
+                if len(mesh.Indices) > 0:
+                    RealNumVerts = int(np.asarray(mesh.Indices, dtype=np.int64).max()) + 1
+                else:
+                    RealNumVerts = 1
                 Mesh_Info = self.MeshInfoArray[self.DEV_MeshInfoMap[mesh.MeshInfoIndex]]
                 if Mesh_Info.Sections[0].NumVertices != RealNumVerts:
                     for Section in Mesh_Info.Sections:
                         Section.NumVertices = RealNumVerts
                     self.ReInitRawMeshVerts(mesh)
 
+    @staticmethod
+    def _can_vectorize_stream_components(components):
+        specs = []
+        off = 0
+        for c in components:
+            eff_fmt = (c.Format + 4) if (c.DEVUnitVersion == 10800437 and c.Format > 16) else c.Format
+            sz = c.GetSize()
+            ct = c.Type
+            ok = False
+            if ct == StreamComponentType.POSITION and eff_fmt in (2, 35):
+                ok = True
+            elif ct in (StreamComponentType.NORMAL, StreamComponentType.TANGENT, StreamComponentType.BITANGENT) and eff_fmt in (30, 2, 3):
+                ok = True
+            elif ct == StreamComponentType.UV and eff_fmt in (1, 33):
+                ok = True
+            elif ct == StreamComponentType.COLOR and eff_fmt in (4, 3):
+                ok = True
+            elif ct == StreamComponentType.BONE_INDEX and eff_fmt in (28, 24):
+                ok = True
+            elif ct == StreamComponentType.BONE_WEIGHT and c.Index == 0 and eff_fmt in (35, 3):
+                ok = True
+            if not ok:
+                return None
+            specs.append((ct, eff_fmt, c.Index, off, sz))
+            off += sz
+        return specs
+
     def SerializeVertexBuffer(self, gpu: MemoryStream, Stream_Info, stream_idx, OrderedMeshes):
         # Vertex Buffer
         VertexOffset = 0
         if gpu.IsWriting(): Stream_Info.VertexBufferOffset = gpu.tell()
+        vec_specs = self._can_vectorize_stream_components(Stream_Info.Components)
+        stride = Stream_Info.VertexStride
         for mesh in OrderedMeshes[stream_idx][0]:
             Mesh_Info = self.MeshInfoArray[self.DEV_MeshInfoMap[mesh.MeshInfoIndex]]
+            n_v = len(mesh.VertexPositions)
             if gpu.IsWriting():
                 for Section in Mesh_Info.Sections:
                     Section.VertexOffset = VertexOffset
-                    Section.NumVertices  = len(mesh.VertexPositions)
-                    PrettyPrint(f"Updated VertexOffset Offset: {Section.VertexOffset}")
+                    Section.NumVertices  = n_v
             MainSection = Mesh_Info.Sections[0]
-            # get vertices
-            if gpu.IsReading(): gpu.seek(Stream_Info.VertexBufferOffset + (MainSection.VertexOffset*Stream_Info.VertexStride))
-            
-            for vidx in range(len(mesh.VertexPositions)):
+            if gpu.IsReading():
+                gpu.seek(Stream_Info.VertexBufferOffset + (MainSection.VertexOffset * stride))
+
+            if vec_specs is not None and n_v > 0:
                 if gpu.IsReading():
-                    pass
-                vstart = gpu.tell()
+                    read_off = gpu.tell()
+                    vbuf = np.frombuffer(gpu.Data, dtype=np.uint8, count=n_v * stride, offset=read_off).reshape(n_v, stride)
+                    for ct, eff_fmt, cidx, coff, _csz in vec_specs:
+                        if ct == StreamComponentType.POSITION:
+                            if eff_fmt == 2:
+                                mesh.VertexPositions = vbuf[:, coff:coff+12].copy().view(np.float32).reshape(n_v, 3).tolist()
+                            elif eff_fmt == 35:
+                                mesh.VertexPositions = vbuf[:, coff:coff+8].copy().view(np.float16).reshape(n_v, 4)[:, :3].astype(np.float32).tolist()
+                        elif ct == StreamComponentType.NORMAL:
+                            if eff_fmt == 30:
+                                u = vbuf[:, coff:coff+4].copy().view(np.uint32).reshape(n_v)
+                                x = (u & np.uint32(0x3ff)).astype(np.float64) * (2.0 / 1023.0) - 1.0
+                                y = ((u >> np.uint32(10)) & np.uint32(0x3ff)).astype(np.float64) * (2.0 / 1023.0) - 1.0
+                                z = 1.0 - np.abs(x) - np.abs(y)
+                                neg = z < 0.0
+                                if np.any(neg):
+                                    ox, oy = x[neg].copy(), y[neg].copy()
+                                    x[neg] = (1.0 - np.abs(oy)) * np.where(ox >= 0.0, 1.0, -1.0)
+                                    y[neg] = (1.0 - np.abs(ox)) * np.where(oy >= 0.0, 1.0, -1.0)
+                                nrm = np.stack([x, y, z], axis=1)
+                                ln = np.linalg.norm(nrm, axis=1, keepdims=True)
+                                nrm = np.where(ln > 0.0, nrm / np.maximum(ln, 1e-12), 0.0)
+                                mesh.VertexNormals = nrm.tolist()
+                            elif eff_fmt == 2:
+                                nrm = vbuf[:, coff:coff+12].copy().view(np.float32).reshape(n_v, 3).astype(np.float64)
+                                ln = np.linalg.norm(nrm, axis=1, keepdims=True)
+                                nrm = np.where(ln > 0.0, nrm / np.maximum(ln, 1e-12), 0.0)
+                                mesh.VertexNormals = nrm.tolist()
+                            elif eff_fmt == 3:
+                                nrm = vbuf[:, coff:coff+16].copy().view(np.float32).reshape(n_v, 4)[:, :3].astype(np.float64)
+                                ln = np.linalg.norm(nrm, axis=1, keepdims=True)
+                                nrm = np.where(ln > 0.0, nrm / np.maximum(ln, 1e-12), 0.0)
+                                mesh.VertexNormals = nrm.tolist()
+                        elif ct == StreamComponentType.TANGENT:
+                            if eff_fmt == 30:
+                                mesh.VertexTangents = vbuf[:, coff:coff+4].copy().view(np.uint32).reshape(n_v).tolist()
+                            elif eff_fmt == 2:
+                                mesh.VertexTangents = vbuf[:, coff:coff+12].copy().view(np.float32).reshape(n_v, 3).tolist()
+                            elif eff_fmt == 3:
+                                mesh.VertexTangents = vbuf[:, coff:coff+16].copy().view(np.float32).reshape(n_v, 4).tolist()
+                        elif ct == StreamComponentType.BITANGENT:
+                            if eff_fmt == 30:
+                                mesh.VertexBiTangents = vbuf[:, coff:coff+4].copy().view(np.uint32).reshape(n_v).tolist()
+                            elif eff_fmt == 2:
+                                mesh.VertexBiTangents = vbuf[:, coff:coff+12].copy().view(np.float32).reshape(n_v, 3).tolist()
+                            elif eff_fmt == 3:
+                                mesh.VertexBiTangents = vbuf[:, coff:coff+16].copy().view(np.float32).reshape(n_v, 4).tolist()
+                        elif ct == StreamComponentType.UV:
+                            if eff_fmt == 1:
+                                mesh.VertexUVs[cidx] = vbuf[:, coff:coff+8].copy().view(np.float32).reshape(n_v, 2).tolist()
+                            elif eff_fmt == 33:
+                                mesh.VertexUVs[cidx] = vbuf[:, coff:coff+4].copy().view(np.float16).reshape(n_v, 2).astype(np.float32).tolist()
+                        elif ct == StreamComponentType.COLOR:
+                            if eff_fmt == 4:
+                                mesh.VertexColors = (vbuf[:, coff:coff+4].astype(np.float32) / 255.0).tolist()
+                            elif eff_fmt == 3:
+                                mesh.VertexColors = vbuf[:, coff:coff+16].copy().view(np.float32).reshape(n_v, 4).tolist()
+                        elif ct == StreamComponentType.BONE_INDEX:
+                            if eff_fmt == 28:
+                                mesh.VertexBoneIndices[cidx] = vbuf[:, coff:coff+4].astype(np.int32).tolist()
+                            elif eff_fmt == 24:
+                                mesh.VertexBoneIndices[cidx] = vbuf[:, coff:coff+16].copy().view(np.uint32).reshape(n_v, 4).tolist()
+                        elif ct == StreamComponentType.BONE_WEIGHT:
+                            if eff_fmt == 35:
+                                mesh.VertexWeights = vbuf[:, coff:coff+8].copy().view(np.float16).reshape(n_v, 4).astype(np.float32).tolist()
+                            elif eff_fmt == 3:
+                                mesh.VertexWeights = vbuf[:, coff:coff+16].copy().view(np.float32).reshape(n_v, 4).tolist()
+                    gpu.seek(read_off + n_v * stride)
+                else:
+                    cache_key = (id(mesh.VertexPositions), tuple(vec_specs), stride)
+                    cached_bytes = getattr(mesh, "_cached_vbuf_pack", None)
+                    if cached_bytes is not None and cached_bytes[0] == cache_key:
+                        gpu.write(cached_bytes[1])
+                    else:
+                        vbuf = np.zeros((n_v, stride), dtype=np.uint8)
+                        for ct, eff_fmt, cidx, coff, _csz in vec_specs:
+                            if ct == StreamComponentType.POSITION:
+                                pos = np.asarray(mesh.VertexPositions, dtype=np.float32)[:, :3]
+                                if eff_fmt == 2:
+                                    vbuf[:, coff:coff+12] = np.ascontiguousarray(pos).view(np.uint8).reshape(n_v, 12)
+                                elif eff_fmt == 35:
+                                    p4 = np.zeros((n_v, 4), dtype=np.float16)
+                                    p4[:, :3] = pos.astype(np.float16)
+                                    vbuf[:, coff:coff+8] = p4.view(np.uint8).reshape(n_v, 8)
+                            elif ct == StreamComponentType.NORMAL:
+                                nrm = np.asarray(mesh.VertexNormals, dtype=np.float64)[:, :3]
+                                ln = np.linalg.norm(nrm, axis=1, keepdims=True)
+                                nrm = np.where(ln > 0.0, nrm / np.maximum(ln, 1e-12), 0.0)
+                                if eff_fmt == 30:
+                                    l1 = np.abs(nrm).sum(axis=1, keepdims=True)
+                                    ok_l1 = l1[:, 0] > 0.0
+                                    xy = np.zeros((n_v, 2), dtype=np.float64)
+                                    xy[ok_l1] = nrm[ok_l1, :2] / l1[ok_l1]
+                                    z_neg = nrm[:, 2] < 0.0
+                                    if np.any(z_neg):
+                                        ox = xy[z_neg, 0].copy()
+                                        oy = xy[z_neg, 1].copy()
+                                        xy[z_neg, 0] = (1.0 - np.abs(oy)) * np.where(ox >= 0.0, 1.0, -1.0)
+                                        xy[z_neg, 1] = (1.0 - np.abs(ox)) * np.where(oy >= 0.0, 1.0, -1.0)
+                                    r10 = np.clip((xy[:, 0] + 1.0) * (1023.0 / 2.0), 0.0, 1023.0).astype(np.uint32)
+                                    g10 = np.clip((xy[:, 1] + 1.0) * (1023.0 / 2.0), 0.0, 1023.0).astype(np.uint32)
+                                    packed_n = r10 | (g10 << np.uint32(10))
+                                    vbuf[:, coff:coff+4] = packed_n.view(np.uint8).reshape(n_v, 4)
+                                elif eff_fmt == 2:
+                                    vbuf[:, coff:coff+12] = np.ascontiguousarray(nrm.astype(np.float32)).view(np.uint8).reshape(n_v, 12)
+                                elif eff_fmt == 3:
+                                    n4 = np.zeros((n_v, 4), dtype=np.float32)
+                                    n4[:, :3] = nrm.astype(np.float32)
+                                    vbuf[:, coff:coff+16] = n4.view(np.uint8).reshape(n_v, 16)
+                            elif ct in (StreamComponentType.TANGENT, StreamComponentType.BITANGENT):
+                                src_list = mesh.VertexTangents if ct == StreamComponentType.TANGENT else mesh.VertexBiTangents
+                                if eff_fmt == 30:
+                                    if len(src_list) > 0 and isinstance(src_list[0], int):
+                                        vbuf[:, coff:coff+4] = np.asarray(src_list, dtype=np.uint32).view(np.uint8).reshape(n_v, 4)
+                                elif eff_fmt == 2:
+                                    vbuf[:, coff:coff+12] = np.ascontiguousarray(np.asarray(src_list, dtype=np.float32)[:, :3]).view(np.uint8).reshape(n_v, 12)
+                                elif eff_fmt == 3:
+                                    vbuf[:, coff:coff+16] = np.ascontiguousarray(np.asarray(src_list, dtype=np.float32)[:, :4]).view(np.uint8).reshape(n_v, 16)
+                            elif ct == StreamComponentType.UV:
+                                uv_arr = np.asarray(mesh.VertexUVs[cidx], dtype=np.float32)[:, :2]
+                                if eff_fmt == 1:
+                                    vbuf[:, coff:coff+8] = np.ascontiguousarray(uv_arr).view(np.uint8).reshape(n_v, 8)
+                                elif eff_fmt == 33:
+                                    vbuf[:, coff:coff+4] = np.ascontiguousarray(uv_arr.astype(np.float16)).view(np.uint8).reshape(n_v, 4)
+                            elif ct == StreamComponentType.COLOR:
+                                col_arr = np.asarray(mesh.VertexColors, dtype=np.float32)[:, :4]
+                                if eff_fmt == 4:
+                                    vbuf[:, coff:coff+4] = np.clip((col_arr * 255.0).astype(np.int32), 0, 255).astype(np.uint8)
+                                elif eff_fmt == 3:
+                                    vbuf[:, coff:coff+16] = np.ascontiguousarray(col_arr).view(np.uint8).reshape(n_v, 16)
+                            elif ct == StreamComponentType.BONE_INDEX:
+                                bi_arr = np.asarray(mesh.VertexBoneIndices[cidx], dtype=np.int64)[:, :4]
+                                if eff_fmt == 28:
+                                    vbuf[:, coff:coff+4] = bi_arr.astype(np.uint8)
+                                elif eff_fmt == 24:
+                                    vbuf[:, coff:coff+16] = np.ascontiguousarray(bi_arr.astype(np.uint32)).view(np.uint8).reshape(n_v, 16)
+                            elif ct == StreamComponentType.BONE_WEIGHT:
+                                bw_arr = np.asarray(mesh.VertexWeights, dtype=np.float32)[:, :4]
+                                if eff_fmt == 35:
+                                    vbuf[:, coff:coff+8] = np.ascontiguousarray(bw_arr.astype(np.float16)).view(np.uint8).reshape(n_v, 8)
+                                elif eff_fmt == 3:
+                                    vbuf[:, coff:coff+16] = np.ascontiguousarray(bw_arr).view(np.uint8).reshape(n_v, 16)
+                        raw_vbytes = vbuf.tobytes()
+                        mesh._cached_vbuf_pack = (cache_key, raw_vbytes)
+                        gpu.write(raw_vbytes)
+            else:
+                for vidx in range(n_v):
+                    vstart = gpu.tell()
 
-                for Component in Stream_Info.Components:
-                    serialize_func = FUNCTION_LUTS.SERIALIZE_MESH_LUT[Component.Type]
-                    serialize_func(gpu, mesh, Component, vidx)
+                    for Component in Stream_Info.Components:
+                        serialize_func = FUNCTION_LUTS.SERIALIZE_MESH_LUT[Component.Type]
+                        serialize_func(gpu, mesh, Component, vidx)
 
-                gpu.seek(vstart + Stream_Info.VertexStride)
-            VertexOffset += len(mesh.VertexPositions)
+                    gpu.seek(vstart + stride)
+            VertexOffset += n_v
         # update stream info
         if gpu.IsWriting():
             gpu.seek(ceil(float(gpu.tell())/16)*16)
@@ -1601,6 +1778,8 @@ def CheckUVConflicts(mesh, uvlayer):
         return None, None
 
 def PrepareMesh(og_object):
+    if og_object.get("HD2_FAST_MESH") == 1:
+        return og_object
     object = duplicate(og_object)
     bpy.ops.object.select_all(action='DESELECT')
     bpy.context.view_layer.objects.active = object
@@ -1665,17 +1844,28 @@ def compute_bone_name_hash(bone_name):
 
 def GetMeshData(og_object, Global_TocManager, Global_BoneNames):
     global Global_palettepath
+    is_fast_mesh = (og_object.get("HD2_FAST_MESH") == 1)
     object = PrepareMesh(og_object)
     bpy.context.view_layer.objects.active = object
     mesh = object.data
 
-    vertices    = [ [vert.co[0], vert.co[1], vert.co[2]] for vert in mesh.vertices]
-    normals     = [ [vert.normal[0], vert.normal[1], vert.normal[2]] for vert in mesh.vertices]
-    tangents    = [ [vert.normal[0], vert.normal[1], vert.normal[2]] for vert in mesh.vertices]
-    bitangents  = [ [vert.normal[0], vert.normal[1], vert.normal[2]] for vert in mesh.vertices]
-    colors      = [[0,0,0,0] for n in range(len(vertices))]
+    n_v = len(mesh.vertices)
+    n_loops = len(mesh.loops)
+    n_polys = len(mesh.polygons)
+
+    co_flat = np.empty(n_v * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", co_flat)
+    vertices = co_flat.reshape(n_v, 3).tolist()
+
+    vn_flat = np.empty(n_v * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("normal", vn_flat)
+    normals_arr = vn_flat.reshape(n_v, 3).copy()
+
+    tangents = normals_arr.tolist()
+    bitangents = tangents
+    colors_arr = np.zeros((n_v, 4), dtype=np.float32)
     uvs         = []
-    weights     = [[0,0,0,0] for n in range(len(vertices))]
+    weights     = [[0,0,0,0] for n in range(n_v)]
     boneIndices = []
     faces       = []
     materials   = [ RawMaterialClass() for idx in range(len(object.material_slots))]
@@ -1690,41 +1880,46 @@ def GetMeshData(og_object, Global_TocManager, Global_BoneNames):
         mat_count[mat_id] += 1
         materials[idx].IDFromName(og_object['Z_ObjectID'], str(mat_id), mat_count[mat_id])
 
+    loop_vi = np.empty(n_loops, dtype=np.int32)
+    if n_loops > 0:
+        mesh.loops.foreach_get("vertex_index", loop_vi)
+
     # get vertex color
     if mesh.vertex_colors:
         color_layer = mesh.vertex_colors.active
-        for face in object.data.polygons:
-            if color_layer == None: 
-                PrettyPrint(f"{og_object.name} Color Layer does not exist", 'ERROR')
-                break
-            for vert_idx, loop_idx in zip(face.vertices, face.loop_indices):
-                col = color_layer.data[loop_idx].color
-                colors[vert_idx] = [col[0], col[1], col[2], col[3]]
+        if color_layer is None:
+            PrettyPrint(f"{og_object.name} Color Layer does not exist", 'ERROR')
+        elif n_loops > 0:
+            col_flat = np.empty(n_loops * 4, dtype=np.float32)
+            color_layer.data.foreach_get("color", col_flat)
+            colors_arr[loop_vi] = col_flat.reshape(n_loops, 4)
+    colors = colors_arr.tolist()
 
     # get normals, tangents, bitangents
-    #mesh.calc_tangents()
-    # 4.3 compatibility change
     if bpy.app.version[0] == 4 and bpy.app.version[1] == 0:
         if not mesh.has_custom_normals:
             mesh.create_normals_split()
         mesh.calc_normals_split()
-        
-    for loop in mesh.loops:
-        normals[loop.vertex_index]    = loop.normal.normalized()
-        #tangents[loop.vertex_index]   = loop.tangent.normalized()
-        #bitangents[loop.vertex_index] = loop.bitangent.normalized()
-    # if fuckywuckynormalwormal do this bullshit
-    #LoadNormalPalette()
-    #normals = NormalsFromPalette(normals)
+
+    if n_loops > 0:
+        ln_flat = np.empty(n_loops * 3, dtype=np.float32)
+        mesh.loops.foreach_get("normal", ln_flat)
+        ln_arr = ln_flat.reshape(n_loops, 3)
+        ln_len = np.linalg.norm(ln_arr, axis=1, keepdims=True)
+        ln_arr = np.where(ln_len > 1e-12, ln_arr / np.maximum(ln_len, 1e-12), 0.0)
+        normals_arr[loop_vi] = ln_arr
+    normals = normals_arr.tolist()
+
     # get uvs
     for uvlayer in object.data.uv_layers:
-        #if len(uvs) >= 3:
-        #    break
-        texCoord = [[0,0] for vert in mesh.vertices]
-        for face in object.data.polygons:
-            for vert_idx, loop_idx in zip(face.vertices, face.loop_indices):
-                texCoord[vert_idx] = [uvlayer.data[loop_idx].uv[0], uvlayer.data[loop_idx].uv[1]*-1 + 1]
-        uvs.append(texCoord)
+        uv_arr = np.zeros((n_v, 2), dtype=np.float32)
+        if n_loops > 0:
+            uv_flat = np.empty(n_loops * 2, dtype=np.float32)
+            uvlayer.data.foreach_get("uv", uv_flat)
+            uv_l = uv_flat.reshape(n_loops, 2)
+            uv_l[:, 1] = 1.0 - uv_l[:, 1]
+            uv_arr[loop_vi] = uv_l
+        uvs.append(uv_arr.tolist())
 
     entry_id = int(og_object["Z_ObjectID"])
     try:
@@ -1742,13 +1937,14 @@ def GetMeshData(og_object, Global_TocManager, Global_BoneNames):
     transform_info = stingray_mesh_entry.TransformInfo
     light_list = stingray_mesh_entry.LightList
     lod_index = og_object["BoneInfoIndex"]
-    bone_entry = Global_TocManager.GetEntry(stingray_mesh_entry.BonesRef, BoneID, IgnorePatch=False, SearchAll=True)
+    bone_entry = None if is_fast_mesh else Global_TocManager.GetEntry(stingray_mesh_entry.BonesRef, BoneID, IgnorePatch=False, SearchAll=True)
     bone_names = []
     bone_data = None
     state_machine_data = None
-    state_machine_entry = Global_TocManager.GetEntry(stingray_mesh_entry.StateMachineRef, StateMachineID, IgnorePatch=False, SearchAll=True)
+    state_machine_entry = None if is_fast_mesh else Global_TocManager.GetEntry(stingray_mesh_entry.StateMachineRef, StateMachineID, IgnorePatch=False, SearchAll=True)
     if bone_entry is None:
-        PrettyPrint("This unit does not have any animated bone data, unable to edit bone animated state", "warn")
+        if not is_fast_mesh:
+            PrettyPrint("This unit does not have any animated bone data, unable to edit bone animated state", "warn")
     else:
         if not Global_TocManager.IsInPatch(bone_entry):
             bone_entry = Global_TocManager.AddEntryToPatch(bone_entry.FileID, BoneID)
@@ -1757,7 +1953,8 @@ def GetMeshData(og_object, Global_TocManager, Global_BoneNames):
                 bone_entry.Load()
             bone_data = bone_entry.LoadedData
     if state_machine_entry is None:
-        PrettyPrint("This unit does not have any state machine data, unable to edit bone animated state", "warn")
+        if not is_fast_mesh:
+            PrettyPrint("This unit does not have any state machine data, unable to edit bone animated state", "warn")
     else:
         if not Global_TocManager.IsInPatch(state_machine_entry):
             state_machine_entry = Global_TocManager.AddEntryToPatch(state_machine_entry.FileID, StateMachineID)
@@ -1772,10 +1969,11 @@ def GetMeshData(og_object, Global_TocManager, Global_BoneNames):
     prev_objs = bpy.context.selected_objects
     prev_mode = prev_obj.mode
     armature_obj = None
-    for modifier in og_object.modifiers:
-        if modifier.type == "ARMATURE":
-            armature_obj = modifier.object
-            break
+    if not is_fast_mesh:
+        for modifier in og_object.modifiers:
+            if modifier.type == "ARMATURE":
+                armature_obj = modifier.object
+                break
     if armature_obj is not None:
         was_hidden = armature_obj.hide_get()
         state_machine = armature_obj.get("StateMachineID", None)
@@ -2003,86 +2201,120 @@ def GetMeshData(og_object, Global_TocManager, Global_BoneNames):
         bpy.context.view_layer.objects.active = prev_obj
         bpy.ops.object.mode_set(mode=prev_mode)
     
-    # get weights
-    vert_idx = 0
-    numInfluences = 4                
+    # get weights & faces
+    numInfluences = 4
+    poly_mat_arr = np.empty(n_polys, dtype=np.int32)
+    if n_polys > 0:
+        mesh.polygons.foreach_get("material_index", poly_mat_arr)
+
+    all_tris = (n_loops == n_polys * 3)
+    if all_tris and n_polys > 0:
+        poly_verts_flat = np.empty(n_polys * 3, dtype=np.int32)
+        mesh.polygons.foreach_get("vertices", poly_verts_flat)
+        poly_verts = poly_verts_flat.reshape(n_polys, 3)
+
     if not bpy.context.scene.Hd2ToolPanelSettings.LegacyWeightNames:
         if len(object.vertex_groups) > 0:
             for g in object.vertex_groups:
                 bone_names.append(g.name)
             remap_info = [bone_names for _ in range(len(object.material_slots))]
             bone_info[lod_index].SetRemap(remap_info, transform_info)
-        
-        vertex_to_material_index = [5000 for _ in range(len(mesh.vertices))]
-        for polygon in mesh.polygons:
-            for vertex in polygon.vertices:
-                vertex_to_material_index[vertex] = polygon.material_index
-    
+
+        vertex_to_material_index = [5000 for _ in range(n_v)]
+        if all_tris and n_polys > 0:
+            v2m = np.full(n_v, 5000, dtype=np.int32)
+            for c_v in range(3):
+                v2m[poly_verts[:, c_v]] = poly_mat_arr
+            vertex_to_material_index = v2m.tolist()
+        else:
+            for polygon in mesh.polygons:
+                pmi = polygon.material_index
+                for vertex in polygon.vertices:
+                    vertex_to_material_index[vertex] = pmi
+
     if len(object.vertex_groups) > 0:
-        for vert_idx, vertex in enumerate(mesh.vertices):
-            for group_idx, group in enumerate(vertex.groups):
-                # limit influences
-                if group_idx >= numInfluences:
-                    break
-                if group.weight > 0.001:
-                    vertex_group        = object.vertex_groups[group.group]
-                    vertex_group_name   = vertex_group.name
-                    
-                    #
-                    # CHANGE THIS TO SUPPORT THE NEW BONE NAMES
-                    # HOW TO ACCESS transform_info OF STINGRAY MESH??
-                    if bpy.context.scene.Hd2ToolPanelSettings.LegacyWeightNames:
-                        parts               = vertex_group_name.split("_")
-                        HDGroupIndex        = int(parts[0])
-                        HDBoneIndex         = int(parts[1])
-                    else:
-                        material_idx = vertex_to_material_index[vert_idx]
+        legacy_w = bpy.context.scene.Hd2ToolPanelSettings.LegacyWeightNames
+        name_hash_to_real = {h: idx_nh for idx_nh, h in enumerate(transform_info.NameHashes)}
+        g_hd_cache: dict[tuple[int, int], tuple[int, int]] = {}
+        vg_list = list(object.vertex_groups)
+
+        if not legacy_w:
+            # Validate & precompute (group.index, mat_idx) -> (HDGroupIndex, HDBoneIndex)
+            g_real: list[int] = []
+            for vg in vg_list:
+                vgn = vg.name
+                try:
+                    nh = int(vgn)
+                except ValueError:
+                    nh = murmur32_hash(vgn.encode("utf-8"))
+                if nh not in name_hash_to_real:
+                    existing_names = []
+                    for i, h in enumerate(transform_info.NameHashes):
                         try:
-                            name_hash = int(vertex_group_name)
-                        except ValueError:
-                            name_hash = murmur32_hash(vertex_group_name.encode("utf-8"))
-                        HDGroupIndex = 0
-                        try:
-                            real_index = transform_info.NameHashes.index(name_hash)
-                        except ValueError:
-                            existing_names = []
-                            for i, h in enumerate(transform_info.NameHashes):
-                                try:
-                                    if i in bone_info[lod_index].RealIndices:
-                                        existing_names.append(Global_BoneNames[h])
-                                except KeyError:
-                                    existing_names.append(str(h))
-                                except IndexError:
-                                    pass
-                            if object:
-                                PrettyPrint(f"Deleting object early and exiting weight painting mode...", 'error')
-                                bpy.ops.object.mode_set(mode='OBJECT')
-                                bpy.data.objects.remove(object, do_unlink=True)
-                            raise Exception(f"\n\nVertex Group: {vertex_group_name} is not a valid vertex group for the model.\nIf you are using legacy weight names, make sure you enable the option in the settings.\n\nValid vertex group names: {existing_names}")
-                        try:
-                            HDBoneIndex = bone_info[lod_index].GetRemappedIndex(real_index, material_idx)
-                        except (ValueError, IndexError): # bone index not in remap because the bone is not in the LOD bone data
-                            HDBoneIndex = 0
-                            
-                    # get real index from remapped index -> hashIndex = bone_info[mesh.LodIndex].GetRealIndex(bone_index); boneHash = transform_info.NameHashes[hashIndex]
-                    # want to get remapped index from bone name
-                    # hash = ...
-                    # real_index = transform_info.NameHashes.index(hash)
-                    # remap = bone_info[mesh.LodIndex].GetRemappedIndex(real_index)
-                    if HDGroupIndex+1 > len(boneIndices):
-                        dif = HDGroupIndex+1 - len(boneIndices)
-                        boneIndices.extend([[[0,0,0,0] for n in range(len(mesh.vertices))]]*dif)
-                    boneIndices[HDGroupIndex][vert_idx][group_idx] = HDBoneIndex
-                    weights[vert_idx][group_idx] = group.weight
-        if boneIndices == []:
-            weights = []
+                            if i in bone_info[lod_index].RealIndices:
+                                existing_names.append(Global_BoneNames[h])
+                        except (KeyError, IndexError):
+                            pass
+                    if object is not None and object is not og_object:
+                        bpy.data.objects.remove(object, do_unlink=True)
+                    raise Exception(f"\n\nVertex Group: {vgn} is not a valid vertex group for the model.")
+                g_real.append(name_hash_to_real[nh])
+            bi_lod = bone_info[lod_index]
+            n_mats = len(object.material_slots)
+            for gi, r_idx in enumerate(g_real):
+                for mi in range(n_mats):
+                    try:
+                        hbi = bi_lod.GetRemappedIndex(r_idx, mi)
+                    except (ValueError, IndexError):
+                        hbi = 0
+                    g_hd_cache[(gi, mi)] = (0, hbi)
+            bi0 = [[0, 0, 0, 0] for _ in range(n_v)]
+            for vert_idx, vertex in enumerate(mesh.vertices):
+                v_grps = vertex.groups
+                if not v_grps:
+                    continue
+                mat_i = vertex_to_material_index[vert_idx]
+                row_bi = bi0[vert_idx]
+                row_w = weights[vert_idx]
+                slot_i = 0
+                for group in v_grps:
+                    if slot_i >= numInfluences:
+                        break
+                    gw = group.weight
+                    if gw > 0.001:
+                        cached_pair = g_hd_cache.get((group.group, mat_i))
+                        if cached_pair is None:
+                            try:
+                                hbi = bi_lod.GetRemappedIndex(g_real[group.group], mat_i)
+                            except (ValueError, IndexError):
+                                hbi = 0
+                            cached_pair = (0, hbi)
+                            g_hd_cache[(group.group, mat_i)] = cached_pair
+                        row_bi[slot_i] = cached_pair[1]
+                        row_w[slot_i] = gw
+                        slot_i += 1
+            boneIndices = [bi0]
+        else:
+            for vert_idx, vertex in enumerate(mesh.vertices):
+                for group_idx, group in enumerate(vertex.groups):
+                    if group_idx >= numInfluences:
+                        break
+                    if group.weight > 0.001:
+                        parts = vg_list[group.group].name.split("_")
+                        HDGroupIndex = int(parts[0])
+                        HDBoneIndex = int(parts[1])
+                        if HDGroupIndex + 1 > len(boneIndices):
+                            dif = HDGroupIndex + 1 - len(boneIndices)
+                            boneIndices.extend([[[0, 0, 0, 0] for n in range(n_v)]] * dif)
+                        boneIndices[HDGroupIndex][vert_idx][group_idx] = HDBoneIndex
+                        weights[vert_idx][group_idx] = group.weight
+            if boneIndices == []:
+                weights = []
     else:
         boneIndices = []
         weights     = []
     
     # set bone matrices in bone index mappings
-    # matrices in bone_info are the inverted joint matrices (for some reason)
-    # and also relative to the mesh transform
     if lod_index != -1:
         mesh_info_index = og_object["MeshInfoIndex"]
         mesh_info = stingray_mesh_entry.MeshInfoArray[mesh_info_index]
@@ -2099,25 +2331,36 @@ def GetMeshData(og_object, Global_TocManager, Global_BoneNames):
             ]
             bone_info[lod_index].Bones[i] = transform_matrix
 
-    #bpy.ops.object.mode_set(mode='OBJECT')
     # get faces
-    temp_faces = [[] for n in range(len(object.material_slots))]
-    faces_skipped = 0
-    for f in mesh.polygons:
-        try:
-            temp_faces[f.material_index].append([f.vertices[0], f.vertices[1], f.vertices[2]])
-            materials[f.material_index].NumIndices += 3
-        except IndexError:
-            faces_skipped += 1
-    if faces_skipped:
-        PrettyPrint(f"Skipping {faces_skipped} faces that were not assigned a material...", "warn")
-    for tmp in temp_faces: faces.extend(tmp)
+    n_slots = len(object.material_slots)
+    if all_tris and n_polys > 0:
+        valid_f = (poly_mat_arr >= 0) & (poly_mat_arr < n_slots)
+        if not np.all(valid_f):
+            PrettyPrint(f"Skipping {int(np.count_nonzero(~valid_f))} faces that were not assigned a material...", "warn")
+        face_chunks = []
+        for s_i in range(n_slots):
+            sm = valid_f & (poly_mat_arr == s_i)
+            cnt_s = int(np.count_nonzero(sm))
+            materials[s_i].NumIndices += cnt_s * 3
+            if cnt_s > 0:
+                face_chunks.append(poly_verts[sm])
+        faces = np.vstack(face_chunks).tolist() if face_chunks else []
+    else:
+        temp_faces = [[] for n in range(n_slots)]
+        faces_skipped = 0
+        for f in mesh.polygons:
+            try:
+                temp_faces[f.material_index].append([f.vertices[0], f.vertices[1], f.vertices[2]])
+                materials[f.material_index].NumIndices += 3
+            except IndexError:
+                faces_skipped += 1
+        if faces_skipped:
+            PrettyPrint(f"Skipping {faces_skipped} faces that were not assigned a material...", "warn")
+        for tmp in temp_faces: faces.extend(tmp)
 
     NewMesh = RawMeshClass()
     NewMesh.VertexPositions     = vertices
     NewMesh.VertexNormals       = normals
-    #NewMesh.VertexTangents      = tangents
-    #NewMesh.VertexBiTangents    = bitangents
     NewMesh.VertexColors        = colors
     NewMesh.VertexUVs           = uvs
     NewMesh.VertexWeights       = weights
@@ -2135,11 +2378,9 @@ def GetMeshData(og_object, Global_TocManager, Global_BoneNames):
         except: pass
         matNum += 1
 
-    if object is not None and object.name:
+    if object is not None and object is not og_object and object.name:
         PrettyPrint(f"Removing {object.name}")
         bpy.data.objects.remove(object, do_unlink=True)
-    else:
-        PrettyPrint(f"Current object: {object}")
     return NewMesh
 
 def GetObjectsMeshData(Global_TocManager, Global_BoneNames):

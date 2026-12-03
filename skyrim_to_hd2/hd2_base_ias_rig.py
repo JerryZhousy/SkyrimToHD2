@@ -33,6 +33,11 @@ from .ias_rig import (
     _parse_source_63_tables,
     _shift_toc_header_offsets,
 )
+from .joint_reweight import (
+    compute_knee_weight_blend,
+    compute_shoulder_reweight,
+    compute_shoulder_twist_reweight,
+)
 
 
 @dataclass
@@ -304,18 +309,20 @@ def build_base_mod_ias_custom_rig(
         add_chain(
             "chest", "phys_tape_l",
             [
-                chest_p + np.array([-0.125, +0.125, -0.105]),
-                chest_p + np.array([-0.125, +0.125, -0.285]),
+                chest_p + np.array([-0.172, +0.135, -0.060]),
+                chest_p + np.array([-0.172, +0.135, -0.215]),
+                chest_p + np.array([-0.170, +0.135, -0.370]),
             ],
-            np.array([0.000, +0.010, -0.140]),
+            np.array([0.000, +0.005, -0.125]),
         )
         add_chain(
             "chest", "phys_tape_r",
             [
-                chest_p + np.array([+0.125, +0.125, -0.105]),
-                chest_p + np.array([+0.125, +0.125, -0.285]),
+                chest_p + np.array([+0.172, +0.135, -0.060]),
+                chest_p + np.array([+0.172, +0.135, -0.215]),
+                chest_p + np.array([+0.170, +0.135, -0.370]),
             ],
-            np.array([0.000, +0.010, -0.140]),
+            np.array([0.000, +0.005, -0.125]),
         )
         if "l_elbow" in canonical_world_col and "r_elbow" in canonical_world_col:
             l_elb_p = canonical_world_col["l_elbow"][:3, 3]
@@ -481,23 +488,25 @@ def _lock_garment_armpit_weights_to_skin(
 
     out_w[use_rows, :base_k] *= (1.0 - a_sub[:, None])
 
-    for idx_local, row_v in enumerate(use_rows):
-        acc_by_h: dict[int, float] = {}
-        for ki in range(k_nn):
-            s_vi = int(nn_sub[idx_local, ki])
-            w_k = float(gw[idx_local, ki])
-            for c in range(skin_h.shape[1]):
-                bh = int(skin_h[s_vi, c])
-                bw = float(skin_w[s_vi, c])
-                if bh >= 0 and bw > 1e-6:
-                    acc_by_h[bh] = acc_by_h.get(bh, 0.0) + w_k * bw
-        top_items = sorted(acc_by_h.items(), key=lambda x: -x[1])[:6]
-        tot_s = sum(v for _, v in top_items)
-        if tot_s > 1e-9:
-            scale_a = float(a_sub[idx_local]) / tot_s
-            for sl_i, (bh, bw) in enumerate(top_items):
-                out_h[row_v, base_k + sl_i] = bh
-                out_w[row_v, base_k + sl_i] = bw * scale_a
+    m_use = len(use_rows)
+    cand_h = skin_h[nn_sub].reshape(m_use, -1)
+    cand_w = (skin_w[nn_sub] * gw[:, :, None]).reshape(m_use, -1)
+    uniq_hashes = np.unique(cand_h[(cand_h >= 0) & (cand_w > 1e-6)])
+    if len(uniq_hashes) > 0:
+        acc_mat = np.zeros((m_use, len(uniq_hashes)), dtype=np.float64)
+        for u_i, uh in enumerate(uniq_hashes):
+            acc_mat[:, u_i] = np.sum(np.where(cand_h == uh, cand_w, 0.0), axis=1)
+        k_keep = min(6, len(uniq_hashes))
+        top_idx = np.argsort(-acc_mat, axis=1)[:, :k_keep]
+        rows_u = np.arange(m_use)[:, None]
+        top_w = acc_mat[rows_u, top_idx]
+        top_h = np.where(top_w > 1e-9, uniq_hashes[top_idx], -1)
+        tot_s = top_w.sum(axis=1, keepdims=True)
+        ok_tot = tot_s[:, 0] > 1e-9
+        if np.any(ok_tot):
+            scaled_w = np.where(ok_tot[:, None], top_w * (a_sub[:, None] / np.maximum(tot_s, 1e-9)), 0.0)
+            out_h[use_rows, base_k : base_k + k_keep] = np.where(ok_tot[:, None], top_h, -1)
+            out_w[use_rows, base_k : base_k + k_keep] = scaled_w
 
     return out_h, out_w
 
@@ -511,6 +520,10 @@ def _apply_spatial_physics_weights(
     skin_ref: tuple[cKDTree, np.ndarray, np.ndarray] | None = None,
     nrms_w: np.ndarray | None = None,
     unit_role: str = "",
+    shoulder_fix: bool = True,
+    knee_blend: bool = True,
+    shoulder_twist: bool = False,
+    depth_adjusted_knees: set[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Blend smooth 3D spatial spring-bone weights onto breast/butt/hair/skirt/jacket/tail regions
     identically across body skin and Skyrim outfit layers, then snap top-4 influences to `k / 2048`!
@@ -522,7 +535,8 @@ def _apply_spatial_physics_weights(
 
     if not is_helmet and len(pts_w) > 0:
         mapped_h, mapped_w = _synchronize_girdle_and_strip_sockets(pts_w, mapped_h, mapped_w)
-        if skin_ref is not None and not is_head_accessory and not is_tail_unit:
+        # Never weight-glue loose off-shoulder jackets/coats/sleeves onto tight skin underneath!
+        if skin_ref is not None and not is_head_accessory and not is_tail_unit and not is_jacket_unit:
             mapped_h, mapped_w = _lock_garment_armpit_weights_to_skin(
                 pts_w, nrms_w, mapped_h, mapped_w, skin_ref[0], skin_ref[1], skin_ref[2],
             )
@@ -530,9 +544,9 @@ def _apply_spatial_physics_weights(
     n_v = len(pts_w)
     extra_by_name = {eb.name: eb for eb in rig.extra_bones}
 
-    # Expand influence buffer by 16 columns before top-4 reduction (breast/butt/skirt/jacket/tape/sleeve/tail/hair)
-    ext_h = np.hstack([mapped_h, np.full((n_v, 16), -1, dtype=np.int64)])
-    ext_w = np.hstack([mapped_w, np.zeros((n_v, 16), dtype=np.float64)])
+    # Expand influence buffer by 20 columns before top-4 reduction (breast/butt/skirt/jacket/tape/sleeve/tail/hair)
+    ext_h = np.hstack([mapped_h, np.full((n_v, 20), -1, dtype=np.int64)])
+    ext_w = np.hstack([mapped_w, np.zeros((n_v, 20), dtype=np.float64)])
     base_k = mapped_h.shape[1]
 
     chest_h = _murmur32_hd2("chest")
@@ -642,15 +656,25 @@ def _apply_spatial_physics_weights(
         if is_jacket_unit and len(pts_w) > 0:
             chest_z = float(rig.canonical_world_col["chest"][2, 3])
             torso_donors = {chest_h, spine2_h, spine1_h, hips_h}
+            # Measure actual jacket back/torso Z span so BOTH cropped jackets (Z=1.22..1.52) and
+            # long trenchcoats get rich smooth back-hem & side-hem spring drape!
+            torso_back_m = (np.abs(pts_w[:, 0]) < 0.22) & (pts_w[:, 1] < 0.02)
+            if np.count_nonzero(torso_back_m) >= 20:
+                j_z_bot = float(np.percentile(pts_w[torso_back_m, 2], 5))
+                j_z_top = float(np.percentile(pts_w[torso_back_m, 2], 95))
+            else:
+                j_z_bot = chest_z - 0.18
+                j_z_top = chest_z + 0.14
+            j_span = max(j_z_top - j_z_bot, 0.18)
 
             # 1. Back hem 2-bone chain (`phys_jacket_back_1/2`)
             if "phys_jacket_back_1" in extra_by_name and "phys_jacket_back_2" in extra_by_name:
-                rear_gate = 1.0 - _smoothstep(-0.085, -0.045, pts_w[:, 1])
+                rear_gate = 1.0 - _smoothstep(-0.065, -0.020, pts_w[:, 1])
                 mid_x_gate = 1.0 - _smoothstep(0.115, 0.175, np.abs(pts_w[:, 0]))
-                down_ramp = 1.0 - _smoothstep(chest_z - 0.16, chest_z + 0.01, pts_w[:, 2])
-                deep_ramp = 1.0 - _smoothstep(chest_z - 0.22, chest_z - 0.08, pts_w[:, 2])
+                down_ramp = 1.0 - _smoothstep(j_z_bot + 0.15 * j_span, j_z_bot + 0.72 * j_span, pts_w[:, 2])
+                deep_ramp = 1.0 - _smoothstep(j_z_bot, j_z_bot + 0.42 * j_span, pts_w[:, 2])
                 w_jb2 = 0.68 * rear_gate * mid_x_gate * deep_ramp
-                w_jb1 = 0.50 * rear_gate * mid_x_gate * np.maximum(0.0, down_ramp - 0.70 * deep_ramp)
+                w_jb1 = 0.54 * rear_gate * mid_x_gate * np.maximum(0.0, down_ramp - 0.65 * deep_ramp)
                 _steal_weight(torso_donors, extra_by_name["phys_jacket_back_2"].name_hash, w_jb2, base_k + 6, max_frac=0.78)
                 _steal_weight(torso_donors, extra_by_name["phys_jacket_back_1"].name_hash, w_jb1, base_k + 7, max_frac=0.72)
 
@@ -658,38 +682,51 @@ def _apply_spatial_physics_weights(
             for col_i, j_nm, sgn in ((8, "phys_jacket_l", -1.0), (9, "phys_jacket_r", +1.0)):
                 if j_nm in extra_by_name:
                     sx = sgn * pts_w[:, 0]
-                    side_g = _smoothstep(0.085, 0.130, sx) * (1.0 - _smoothstep(0.200, 0.245, sx))
-                    back_g = 1.0 - _smoothstep(0.025, 0.075, pts_w[:, 1])
-                    dn_g = 1.0 - _smoothstep(chest_z - 0.16, chest_z + 0.01, pts_w[:, 2])
-                    w_js = 0.58 * side_g * back_g * dn_g
+                    side_g = _smoothstep(0.085, 0.130, sx) * (1.0 - _smoothstep(0.205, 0.250, sx))
+                    back_g = 1.0 - _smoothstep(0.030, 0.080, pts_w[:, 1])
+                    dn_g = 1.0 - _smoothstep(j_z_bot + 0.10 * j_span, j_z_bot + 0.72 * j_span, pts_w[:, 2])
+                    w_js = 0.60 * side_g * back_g * dn_g
                     _steal_weight(torso_donors, extra_by_name[j_nm].name_hash, w_js, base_k + col_i, max_frac=0.72)
 
-            # 3. Free-hanging front jacket straps / tapes L/R (`phys_tape_l/r_1/2`)
-            for col_a, col_b, pref_t, sgn in ((10, 11, "phys_tape_l", -1.0), (12, 13, "phys_tape_r", +1.0)):
-                t1_nm, t2_nm = f"{pref_t}_1", f"{pref_t}_2"
+            # 3. Free-hanging front jacket straps / tapes L/R (3-segment ribbon chain `phys_tape_l/r_1/2/3`)
+            for col_a, col_b, col_c, pref_t, sgn in (
+                (10, 11, 12, "phys_tape_l", -1.0),
+                (13, 14, 15, "phys_tape_r", +1.0),
+            ):
+                t1_nm, t2_nm, t3_nm = f"{pref_t}_1", f"{pref_t}_2", f"{pref_t}_3"
                 if t1_nm in extra_by_name and t2_nm in extra_by_name:
                     sx = sgn * pts_w[:, 0]
-                    sx_g = _smoothstep(0.055, 0.085, sx) * (1.0 - _smoothstep(0.175, 0.215, sx))
-                    front_g = _smoothstep(0.055, 0.095, pts_w[:, 1])
-                    dn1 = 1.0 - _smoothstep(chest_z - 0.16, chest_z - 0.02, pts_w[:, 2])
-                    dn2 = 1.0 - _smoothstep(chest_z - 0.36, chest_z - 0.15, pts_w[:, 2])
-                    w_t2 = 0.86 * sx_g * front_g * dn2
-                    w_t1 = 0.62 * sx_g * front_g * np.maximum(0.0, dn1 - 0.72 * dn2)
-                    _steal_weight(torso_donors, extra_by_name[t2_nm].name_hash, w_t2, base_k + col_b, max_frac=0.88)
-                    _steal_weight(torso_donors, extra_by_name[t1_nm].name_hash, w_t1, base_k + col_a, max_frac=0.78)
+                    # Full lateral span of front-hanging jacket straps (covering wide-bust outward drape!)
+                    sx_g = _smoothstep(0.085, 0.125, sx) * (1.0 - _smoothstep(0.220, 0.255, sx))
+                    front_g = _smoothstep(0.008, 0.055, pts_w[:, 1])
+                    dn1 = 1.0 - _smoothstep(chest_z - 0.14, chest_z + 0.03, pts_w[:, 2])
+                    dn2 = 1.0 - _smoothstep(chest_z - 0.30, chest_z - 0.10, pts_w[:, 2])
+                    if t3_nm in extra_by_name:
+                        dn3 = 1.0 - _smoothstep(chest_z - 0.44, chest_z - 0.25, pts_w[:, 2])
+                        w_t3 = 0.94 * sx_g * front_g * dn3
+                        w_t2 = 0.84 * sx_g * front_g * np.maximum(0.0, dn2 - 0.78 * dn3)
+                        w_t1 = 0.68 * sx_g * front_g * np.maximum(0.0, dn1 - 0.75 * dn2)
+                        _steal_weight(torso_donors, extra_by_name[t3_nm].name_hash, w_t3, base_k + col_c, max_frac=0.94)
+                        _steal_weight(torso_donors, extra_by_name[t2_nm].name_hash, w_t2, base_k + col_b, max_frac=0.86)
+                        _steal_weight(torso_donors, extra_by_name[t1_nm].name_hash, w_t1, base_k + col_a, max_frac=0.76)
+                    else:
+                        w_t2 = 0.88 * sx_g * front_g * dn2
+                        w_t1 = 0.66 * sx_g * front_g * np.maximum(0.0, dn1 - 0.72 * dn2)
+                        _steal_weight(torso_donors, extra_by_name[t2_nm].name_hash, w_t2, base_k + col_b, max_frac=0.90)
+                        _steal_weight(torso_donors, extra_by_name[t1_nm].name_hash, w_t1, base_k + col_a, max_frac=0.78)
 
             # 4. Loose puffy sleeve underside & flared cuffs L/R (`phys_sleeve_l/r`)
             for col_i, sl_nm, sgn, elb_nm, arm_donors in (
-                (14, "phys_sleeve_l", -1.0, "l_elbow", {l_elb_h, l_sh_h}),
-                (15, "phys_sleeve_r", +1.0, "r_elbow", {r_elb_h, r_sh_h}),
+                (16, "phys_sleeve_l", -1.0, "l_elbow", {l_elb_h, l_sh_h}),
+                (17, "phys_sleeve_r", +1.0, "r_elbow", {r_elb_h, r_sh_h}),
             ):
                 if sl_nm in extra_by_name and elb_nm in rig.canonical_world_col:
                     ep = rig.canonical_world_col[elb_nm][:3, 3]
                     sx = sgn * pts_w[:, 0]
-                    out_arm_g = _smoothstep(0.28, 0.36, sx) * (1.0 - _smoothstep(0.62, 0.68, sx))
-                    hang_g = 1.0 - _smoothstep(ep[2] - 0.075, ep[2] + 0.015, pts_w[:, 2])
-                    w_sl = 0.56 * out_arm_g * hang_g
-                    _steal_weight(arm_donors, extra_by_name[sl_nm].name_hash, w_sl, base_k + col_i, max_frac=0.62)
+                    out_arm_g = _smoothstep(0.24, 0.32, sx) * (1.0 - _smoothstep(0.62, 0.68, sx))
+                    hang_g = 1.0 - _smoothstep(ep[2] - 0.060, ep[2] + 0.045, pts_w[:, 2])
+                    w_sl = 0.58 * out_arm_g * hang_g
+                    _steal_weight(arm_donors, extra_by_name[sl_nm].name_hash, w_sl, base_k + col_i, max_frac=0.64)
 
         # Dedicated multi-segment tail spring chain (`phys_tail_1..4`) for Tail Units!
         if is_tail_unit and len(pts_w) > 0 and all(f"phys_tail_{k}" in extra_by_name for k in (1, 2, 3, 4)):
@@ -712,6 +749,23 @@ def _apply_spatial_physics_weights(
             for ci, ch in enumerate(chain_hashes):
                 ext_h[:, ci] = ch
                 ext_w[:, ci] = bw_chain[:, ci]
+
+    # PR #35 joint reweighting (after spatial physics injection so `known / total_sum` naturally protects
+    # breasts, glutes, skirt flaps, jackets & tails, while keeping inboard chest/collarbone seesaw clamped).
+    if (not is_helmet) and (not is_head_accessory) and (not is_tail_unit) and len(pts_w) > 0:
+        ias_bone_pos = {nm: mat[:3, 3] for nm, mat in rig.canonical_world_col.items()}
+        if shoulder_twist:
+            ext_h, ext_w = compute_shoulder_twist_reweight(pts_w, ext_h, ext_w, ias_bone_pos)
+        if knee_blend:
+            ext_h, ext_w = compute_knee_weight_blend(
+                pts_w, ext_h, ext_w, ias_bone_pos,
+                asymmetric_sides=depth_adjusted_knees,
+            )
+        if shoulder_fix and not is_jacket_unit:
+            ext_h, ext_w = compute_shoulder_reweight(
+                pts_w, ext_h, ext_w, ias_bone_pos,
+                allow_inboard_arm_gain=False,
+            )
 
     # Merge duplicate hashes across columns
     n_cols = ext_h.shape[1]
@@ -778,6 +832,10 @@ def upgrade_merged_units_to_ias_custom_rig(
     source_names_63: list[str],
     base_skin_hexes: set[str] | None = None,
     unit_roles: dict[str, str] | None = None,
+    depth_adjusted_knees: set[str] | None = None,
+    shoulder_weight_fix: bool = True,
+    knee_joint_refit: bool = True,
+    shoulder_twist_reweight: bool = False,
 ) -> tuple[dict[str, PatchEntryPayload], list[str]]:
     """Upgrade all visual Units in `unit_entries_by_hex` in-memory to `rig` (custom feminine 63-bone
     proportions, shared C^inf posture diffeomorphism, synchronized shoulder/armpit skin-to-garment
@@ -986,6 +1044,19 @@ def upgrade_merged_units_to_ias_custom_rig(
 
             if is_base_skin and (not is_helmet) and lod_i == 0:
                 sh_sync, sw_sync = _synchronize_girdle_and_strip_sockets(pts_w_new, mapped_h, mapped_w)
+                ias_bone_pos = {nm: mat[:3, 3] for nm, mat in rig.canonical_world_col.items()}
+                if shoulder_twist_reweight:
+                    sh_sync, sw_sync = compute_shoulder_twist_reweight(pts_w_new, sh_sync, sw_sync, ias_bone_pos)
+                if knee_joint_refit:
+                    sh_sync, sw_sync = compute_knee_weight_blend(
+                        pts_w_new, sh_sync, sw_sync, ias_bone_pos,
+                        asymmetric_sides=depth_adjusted_knees,
+                    )
+                if shoulder_weight_fix:
+                    sh_sync, sw_sync = compute_shoulder_reweight(
+                        pts_w_new, sh_sync, sw_sync, ias_bone_pos,
+                        allow_inboard_arm_gain=False,
+                    )
                 # Exclude Torso's inner shoulder-socket stump (`|X| > 0.222 m` when piece spans midline)
                 # so `skin_ref` only indexes the true outer skin envelope!
                 spans_midline = (float(pts_w_new[:, 0].min()) < -0.05) and (float(pts_w_new[:, 0].max()) > 0.05)
@@ -995,8 +1066,10 @@ def upgrade_merged_units_to_ias_custom_rig(
                     sh_pad = np.hstack([sh_sync, np.full((len(pts_w_new), 5 - c_w), -1, dtype=np.int64)])
                     sw_pad = np.hstack([sw_sync, np.zeros((len(pts_w_new), 5 - c_w), dtype=np.float64)])
                 else:
-                    sh_pad = sh_sync[:, :5]
-                    sw_pad = sw_sync[:, :5]
+                    top5_ord = np.argsort(-sw_sync, axis=1)[:, :5]
+                    r_idx_s = np.arange(len(pts_w_new))[:, None]
+                    sh_pad = sh_sync[r_idx_s, top5_ord]
+                    sw_pad = sw_sync[r_idx_s, top5_ord]
                 skin_pts_chunks.append(pts_w_new[keep_outer])
                 skin_h_chunks.append(sh_pad[keep_outer])
                 skin_w_chunks.append(sw_pad[keep_outer])
@@ -1010,6 +1083,10 @@ def upgrade_merged_units_to_ias_custom_rig(
                 skin_ref=(None if is_base_skin else skin_ref),
                 nrms_w=nrm_w_new,
                 unit_role=roles_low.get(uhex.lower().removeprefix("0x"), ""),
+                shoulder_fix=shoulder_weight_fix,
+                knee_blend=knee_joint_refit,
+                shoulder_twist=shoulder_twist_reweight,
+                depth_adjusted_knees=depth_adjusted_knees,
             )
 
             all_new_pos[v_start:v_end] = pts_w_new
@@ -1086,6 +1163,8 @@ def upgrade_merged_units_to_ias_custom_rig(
             "r_clavicle": "chest",
             "l_shoulder": "l_clavicle",
             "r_shoulder": "r_clavicle",
+            "l_shoulder_twist": "l_shoulder",
+            "r_shoulder_twist": "r_shoulder",
             "l_elbow": "l_shoulder",
             "r_elbow": "r_shoulder",
             "neck": "chest",
@@ -1093,12 +1172,15 @@ def upgrade_merged_units_to_ias_custom_rig(
             "l_thigh": "hips",
             "r_thigh": "hips",
         }
-        for req_c in (
+        req_bones_list = [
             "root", "boss", "hips", "spine1", "spine2", "chest",
             "l_clavicle", "r_clavicle", "l_shoulder", "r_shoulder",
             "l_elbow", "r_elbow",
             "neck", "head", "l_thigh", "r_thigh",
-        ):
+        ]
+        if shoulder_twist_reweight:
+            req_bones_list.extend(["l_shoulder_twist", "r_shoulder_twist"])
+        for req_c in req_bones_list:
             rh = _murmur32_hd2(req_c)
             if rh not in hash_to_node_idx and req_c in rig.canonical_world_col:
                 p_nm = canon_parent_map.get(req_c)

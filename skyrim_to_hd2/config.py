@@ -152,6 +152,7 @@ class OutfitConfig:
     exclude_shapes: list[str] = field(default_factory=list)  # Shape names to exclude (e.g. duplicate 3BA body inside outfit)
     deduplicate_embedded_body: bool = True  # If outfit embeds a body mesh, prefer outfit's or base body cleanly
     toggleable_parts: list[str] = field(default_factory=list)  # Part/shape name substrings exported as toggleable VPK bodygroups
+    zap_sliders: list[str] = field(default_factory=list)  # Optional BodySlide zap slider names to force-enable (e.g. ["Hide Straps"])
 
 
 @dataclass
@@ -159,6 +160,10 @@ class RigConfig:
     repose_to_tpose: bool = True  # Critical fix for Skyrim A-pose -> ValveBiped T-pose
     align_arms_to_ramune: bool = True  # Match Ramune/L4D2 gold-standard shoulder & 50/50 upper/forearm ratios so vpk2patch never crushes sleeves
     use_dqs: bool = True  # Dual Quaternion Skinning for smooth shoulder/elbow/wrist repose
+    shoulder_weight_fix: bool = True  # PR #35: redistribute bloated shoulder weight toward clavicle/trunk
+    knee_joint_refit: bool = True  # PR #35: forward +Y knee depth alignment & asymmetric knee weight blend
+    shoulder_twist_reweight: bool = False  # PR #35 experimental: split shoulder weight onto shoulder_twist
+    leg_refit: bool = False  # Route A vpk2patch optional `--leg-refit on` (compress legs to lift sole)
     ias_custom_skeleton: bool = True  # Write genuine Skyrim female skeleton proportions & posture directly into IAS Units & .rigbin
     ias_scale: float = 1.0  # Metric scale multiplier on Skyrim skeleton for IAS custom rig (1.0 = exact Skyrim female height)
     ias_posture_strength: float = 1.0  # Strength (0.0..1.5) of Skyrim feminine lumbar poise & sleek leg stance in IAS custom rig

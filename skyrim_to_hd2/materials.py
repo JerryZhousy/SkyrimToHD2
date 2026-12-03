@@ -11,11 +11,15 @@ Prevents the classic Skyrim->HD2 material bugs:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
+import math
+import os
 from pathlib import Path
 import struct
 import subprocess
+import threading
 import numpy as np
 from PIL import Image, ImageFilter
 
@@ -25,15 +29,6 @@ from .nif_reader import NifShape, _compute_vertex_normals
 
 # DXGI formats carrying explicit sRGB transfer function (preserve stored sRGB bytes when linear=False)
 _SRGB_DXGI_FORMATS: frozenset[int] = frozenset({29, 72, 75, 78, 91, 93, 99})
-
-
-def _next_pow2_capped(val: int, cap: int) -> int:
-    if val <= 0:
-        return 64
-    p = 1
-    while p < val and p < cap:
-        p <<= 1
-    return min(p, cap)
 
 
 def _pow2_fit(w: int, h: int, max_size: int) -> tuple[int, int]:
@@ -108,6 +103,7 @@ class CompiledMaterial:
     diffuse_rgba: np.ndarray | None = field(default=None, repr=False)
     emissive_color: tuple[float, float, float] | None = None
     emissive_intensity: float = 0.0
+    translucent_spec: dict[str, object] | None = field(default=None, repr=False)
 
 
 def _is_dds_srgb_dxgi(path: Path) -> bool:
@@ -122,6 +118,35 @@ def _is_dds_srgb_dxgi(path: Path) -> bool:
     return False
 
 
+def _read_uncompressed_dds_rgba(path: Path) -> np.ndarray | None:
+    """Fast-path zero-PIL reader for uncompressed R8G8B8A8 DDS (DXGI 28/29 or standard 32bpp RGBA)."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if len(raw) < 128 or raw[:4] != b"DDS ":
+        return None
+    h, w = struct.unpack_from("<II", raw, 12)
+    fourcc = raw[84:88]
+    if fourcc == b"DX10":
+        if len(raw) < 148:
+            return None
+        dxgi = struct.unpack_from("<I", raw, 128)[0]
+        if dxgi not in (28, 29):
+            return None
+        off = 148
+    else:
+        pf_flags, _fcc, bpp, r_m, g_m, b_m, a_m = struct.unpack_from("<I4s5I", raw, 80)
+        # DDPF_RGB (0x40) | DDPF_ALPHAPIXELS (0x1)
+        if not (pf_flags & 0x40) or bpp != 32 or (r_m, g_m, b_m, a_m) != (0xFF, 0xFF00, 0xFF0000, 0xFF000000):
+            return None
+        off = 128
+    need = h * w * 4
+    if h <= 0 or w <= 0 or len(raw) < off + need:
+        return None
+    return np.frombuffer(raw, dtype=np.uint8, count=need, offset=off).reshape(h, w, 4).copy()
+
+
 class TextureDecoder:
     """Decodes Skyrim DDS textures (including BC7/BC5/DX10) to RGBA8 numpy arrays via texconv.exe."""
 
@@ -130,56 +155,119 @@ class TextureDecoder:
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._mem_cache: dict[tuple[str, bool], np.ndarray] = {}
+        self._mem_lock = threading.Lock()
+        self._key_locks: dict[tuple[str, bool], threading.Lock] = {}
+
+    def _get_key_lock(self, key: tuple[str, bool]) -> threading.Lock:
+        with self._mem_lock:
+            lk = self._key_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._key_locks[key] = lk
+            return lk
 
     def decode(self, path: Path, linear: bool = False) -> np.ndarray:
         key = (str(path.resolve()).lower(), linear)
-        if key in self._mem_cache:
-            return self._mem_cache[key].copy()
+        with self._mem_lock:
+            cached = self._mem_cache.get(key)
+        if cached is not None:
+            return cached.copy()
 
-        ext = path.suffix.lower()
-        if ext in (".png", ".tga", ".bmp", ".jpg", ".jpeg", ".webp"):
-            img = Image.open(path).convert("RGBA")
-            arr = np.array(img, dtype=np.uint8)
-            self._mem_cache[key] = arr
-            return arr.copy()
+        with self._get_key_lock(key):
+            with self._mem_lock:
+                cached = self._mem_cache.get(key)
+            if cached is not None:
+                return cached.copy()
 
-        # DDS: use texconv.exe for bulletproof BC7/BC5/DX10/sRGB support!
-        if self.texconv.is_file():
-            is_srgb_dds = (not linear) and _is_dds_srgb_dxgi(path)
-            digest = hashlib.sha1(f"{path.resolve()}|{path.stat().st_mtime_ns}|{linear}|{is_srgb_dds}".encode()).hexdigest()[:16]
-            sub = self.cache_dir / digest
-            sub.mkdir(parents=True, exist_ok=True)
-            out_png = sub / (path.stem + ".png")
-            if not out_png.is_file():
-                cmd = [
-                    str(self.texconv),
-                    "-nologo",
-                    "-y",
-                    "-ft", "png",
-                    "-o", str(sub),
-                ]
-                if is_srgb_dds:
-                    # Keep exact sRGB bytes instead of applying x^2.2 sRGB->linear darkening!
-                    cmd += ["-f", "R8G8B8A8_UNORM_SRGB"]
-                else:
-                    cmd += ["-f", "R8G8B8A8_UNORM"]
-                cmd.append(str(path))
-                proc = subprocess.run(cmd, capture_output=True, text=True)
-                if proc.returncode != 0 or not out_png.is_file():
-                    # Retry without -f override in case of exotic format
-                    cmd2 = [str(self.texconv), "-nologo", "-y", "-ft", "png", "-o", str(sub), str(path)]
-                    subprocess.run(cmd2, capture_output=True, text=True)
-            if out_png.is_file():
-                img = Image.open(out_png).convert("RGBA")
+            ext = path.suffix.lower()
+            if ext in (".png", ".tga", ".bmp", ".jpg", ".jpeg", ".webp"):
+                img = Image.open(path).convert("RGBA")
                 arr = np.array(img, dtype=np.uint8)
-                self._mem_cache[key] = arr
+                with self._mem_lock:
+                    self._mem_cache[key] = arr
                 return arr.copy()
 
-        # Fallback: Pillow native DDS reader (works for DXT1/DXT3/DXT5/uncompressed)
-        img = Image.open(path).convert("RGBA")
-        arr = np.array(img, dtype=np.uint8)
-        self._mem_cache[key] = arr
-        return arr.copy()
+            # Fast-path uncompressed RGBA8 DDS without spawning texconv
+            if ext == ".dds":
+                arr_raw = _read_uncompressed_dds_rgba(path)
+                if arr_raw is not None:
+                    with self._mem_lock:
+                        self._mem_cache[key] = arr_raw
+                    return arr_raw.copy()
+
+            # DDS: use texconv.exe for bulletproof BC7/BC5/DX10/sRGB support!
+            # Output uncompressed DX10 RGBA8 DDS (zero zlib compression & zero PIL decode overhead!)
+            if self.texconv.is_file():
+                is_srgb_dds = (not linear) and _is_dds_srgb_dxgi(path)
+                digest = hashlib.sha1(f"{path.resolve()}|{path.stat().st_mtime_ns}|{linear}|{is_srgb_dds}".encode()).hexdigest()[:16]
+                sub = self.cache_dir / digest
+                sub.mkdir(parents=True, exist_ok=True)
+                out_dds = sub / (path.stem + ".dds")
+                out_png = sub / (path.stem + ".png")
+                if not out_dds.is_file() and not out_png.is_file():
+                    fmt = "R8G8B8A8_UNORM_SRGB" if is_srgb_dds else "R8G8B8A8_UNORM"
+                    cmd = [
+                        str(self.texconv),
+                        "-nologo",
+                        "-y",
+                        "-m", "1",
+                        "-dx10",
+                        "-ft", "dds",
+                        "-f", fmt,
+                        "-o", str(sub),
+                        str(path),
+                    ]
+                    proc = subprocess.run(cmd, capture_output=True, text=True)
+                    if proc.returncode != 0 or not out_dds.is_file():
+                        # Fallback to PNG without -f override in case of exotic format
+                        cmd2 = [str(self.texconv), "-nologo", "-y", "-ft", "png", "-o", str(sub), str(path)]
+                        subprocess.run(cmd2, capture_output=True, text=True)
+                if out_dds.is_file():
+                    arr = _read_uncompressed_dds_rgba(out_dds)
+                    if arr is not None:
+                        with self._mem_lock:
+                            self._mem_cache[key] = arr
+                        return arr.copy()
+                if out_png.is_file():
+                    img = Image.open(out_png).convert("RGBA")
+                    arr = np.array(img, dtype=np.uint8)
+                    with self._mem_lock:
+                        self._mem_cache[key] = arr
+                    return arr.copy()
+
+            # Fallback: Pillow native DDS reader (works for DXT1/DXT3/DXT5/uncompressed)
+            img = Image.open(path).convert("RGBA")
+            arr = np.array(img, dtype=np.uint8)
+            with self._mem_lock:
+                self._mem_cache[key] = arr
+            return arr.copy()
+
+    def predecode_batch(self, items: list[tuple[Path, bool]], max_workers: int | None = None) -> None:
+        """Decode unique `(path, linear)` textures concurrently using `texconv.exe`."""
+        uniq: dict[tuple[str, bool], tuple[Path, bool]] = {}
+        for p, lin in items:
+            if not p or not p.is_file():
+                continue
+            k = (str(p.resolve()).lower(), lin)
+            with self._mem_lock:
+                if k in self._mem_cache:
+                    continue
+            uniq.setdefault(k, (p, lin))
+        if len(uniq) <= 1:
+            for p, lin in uniq.values():
+                try:
+                    self.decode(p, linear=lin)
+                except Exception:
+                    pass
+            return
+        workers = max_workers or min(8, os.cpu_count() or 4, len(uniq))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(self.decode, p, lin) for p, lin in uniq.values()]
+            for f in futs:
+                try:
+                    f.result()
+                except Exception:
+                    pass
 
 
 def _resize_rgba(rgba: np.ndarray, max_size: int) -> np.ndarray:
@@ -404,6 +492,97 @@ def sanitize_mat_name(name: str) -> str:
     return s[:48] if s else "mat"
 
 
+def _build_hex_micro_weave_textures(size: int = 1024, cols: int = 42) -> tuple[np.ndarray, np.ndarray]:
+    """Synthesize seamless `(diffuse_rgba, tangent_normal_rgba)` dark tactical carbon-hexagonal
+    micro-weave textures for uniform featureless sheer-bodysuit islands (e.g. `EFR_MainSuit.t__sheer`),
+    giving crisp visible dark tech-mesh relief on HD2 `advanced` PBR with zero invisibility."""
+    # Exact seamless regular pointy-top hexagonal tiling:
+    # horizontal center pitch = 1.0, double-row vertical pitch = sqrt(3).
+    sqrt3 = math.sqrt(3.0)
+    rows = max(4, int(round(cols / sqrt3)))
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32) / float(size)
+    hx = xx * float(cols)
+    hy = yy * float(rows) * sqrt3
+
+    # Nearest hex center in sub-grid A: (i, j * sqrt(3))
+    ax = np.round(hx)
+    ay = np.round(hy / sqrt3) * sqrt3
+    dx1 = hx - ax
+    dy1 = hy - ay
+    d1_sq = dx1 * dx1 + dy1 * dy1
+
+    # Nearest hex center in sub-grid B: (i + 0.5, (j + 0.5) * sqrt(3))
+    bx = np.floor(hx) + 0.5
+    by = (np.floor(hy / sqrt3) + 0.5) * sqrt3
+    dx2 = hx - bx
+    dy2 = hy - by
+    d2_sq = dx2 * dx2 + dy2 * dy2
+
+    use_a = d1_sq <= d2_sq
+    rx = np.where(use_a, dx1, dx2)
+    ry = np.where(use_a, dy1, dy2)
+
+    # Exact Euclidean perpendicular distance to ALL 6 regular hexagon walls (inradius = 0.5):
+    # vertical walls |rx| = 0.5 AND all four 60-degree diagonal walls 0.5*|rx| + (sqrt(3)/2)*|ry| = 0.5.
+    arx = np.abs(rx)
+    ary = np.abs(ry)
+    hex_r = np.maximum(arx, 0.5 * arx + (0.5 * sqrt3) * ary)
+    wall_d = np.maximum(0.5 - hex_r, 0.0)
+
+    # Smoothstep anti-aliased fine hexagonal wall mask (1.0 on wall, 0.0 in cell interior)
+    t = np.clip((0.085 - wall_d) / 0.045, 0.0, 1.0)
+    line_w = t * t * (3.0 - 2.0 * t)
+
+    # Sleek dark charcoal-black spandex with refined subtle cool-slate hexagonal ridges
+    diff = np.empty((size, size, 4), dtype=np.uint8)
+    base_r = 18.0 + 12.0 * line_w
+    base_g = 20.0 + 18.0 * line_w
+    base_b = 23.0 + 22.0 * line_w
+    diff[:, :, 0] = np.clip(np.round(base_r), 0, 255).astype(np.uint8)
+    diff[:, :, 1] = np.clip(np.round(base_g), 0, 255).astype(np.uint8)
+    diff[:, :, 2] = np.clip(np.round(base_b), 0, 255).astype(np.uint8)
+    diff[:, :, 3] = 255
+
+    # Smooth embossed tangent-space normal from heightfield `line_w`
+    gx = (np.roll(line_w, -1, axis=1) - np.roll(line_w, 1, axis=1)) * 0.5
+    gy = (np.roll(line_w, -1, axis=0) - np.roll(line_w, 1, axis=0)) * 0.5
+    strength = 0.95
+    nx = -gx * strength
+    ny = -gy * strength
+    nz = np.ones_like(nx)
+    inv_l = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz)
+    nrm = np.empty((size, size, 4), dtype=np.uint8)
+    nrm[:, :, 0] = np.clip(np.round((nx * inv_l * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    nrm[:, :, 1] = np.clip(np.round((ny * inv_l * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    nrm[:, :, 2] = np.clip(np.round((nz * inv_l * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    nrm[:, :, 3] = 255
+    return diff, nrm
+
+
+def _dilate_visible_rgb(rgb: np.ndarray, vis_mask: np.ndarray, passes: int = 3) -> np.ndarray:
+    """Flood visible RGB colors outward into transparent pixels so BC7/mips never bleed black halos."""
+    out = rgb.copy()
+    if not np.any(vis_mask):
+        out[:] = 240
+        return out
+    fallback = np.clip(np.round(out[vis_mask].astype(np.float32).mean(axis=0)), 140, 255).astype(np.uint8)
+    cur_m = vis_mask.copy()
+    for _ in range(passes):
+        dil_rgb = out.copy()
+        dil_m = cur_m.copy()
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            sm = np.roll(cur_m, (dy, dx), axis=(0, 1))
+            sr = np.roll(out, (dy, dx), axis=(0, 1))
+            fill = (~dil_m) & sm
+            if np.any(fill):
+                dil_rgb[fill] = sr[fill]
+                dil_m[fill] = True
+        out = dil_rgb
+        cur_m = dil_m
+    out[~cur_m] = fallback
+    return out
+
+
 class MaterialCompiler:
     """Compiles Skyrim NifShape shaders into Source VMT + VTF pairs inside `materials/models/<model>/`."""
 
@@ -416,11 +595,12 @@ class MaterialCompiler:
         facetint_path: Path | None = None,
         skin_tone_lift: tuple[tuple[float, float, float], float] | None = None,
         use_erin_skin: bool = False,
+        decoder: TextureDecoder | None = None,
     ) -> None:
         self.cfg = cfg
         self.vfs = vfs
         self.model_folder = model_folder.strip("/").replace("\\", "/")
-        self.decoder = TextureDecoder(cfg.paths.texconv, cache_dir)
+        self.decoder = decoder or TextureDecoder(cfg.paths.texconv, cache_dir)
         self.facetint_path = facetint_path
         self.skin_tone_lift = skin_tone_lift
         self.use_erin_skin = use_erin_skin or (cfg.body.preset.lower() == "erin")
@@ -431,6 +611,53 @@ class MaterialCompiler:
             except Exception:
                 self._facetint_rgba = None
         self._used_names: set[str] = set()
+        self._resize_cache: dict[tuple[str, bool, int], np.ndarray] = {}
+        self._normal_cache: dict[tuple[str, int, bool], tuple[np.ndarray | None, str | None]] = {}
+        self._compiled_cache: dict[tuple[object, ...], CompiledMaterial] = {}
+
+    def predecode_shapes(self, shapes: list[NifShape]) -> None:
+        """Decode all unique diffuse/normal/glow/overlay DDS textures concurrently."""
+        items: list[tuple[Path, bool]] = []
+        mcfg = self.cfg.materials
+        for s in shapes:
+            sh = s.shader
+            for rel, lin in (
+                (sh.diffuse_path, False),
+                (sh.normal_path, True) if mcfg.include_normal_maps else ("", True),
+                (sh.glow_or_sk_path, False),
+            ):
+                if rel:
+                    rp = self.vfs.resolve(rel)
+                    if rp is not None:
+                        items.append((rp, lin))
+            for ov in sh.emissive_overlays:
+                for rel in (ov.get("diffuse_path") or "", ov.get("glow_path") or ""):
+                    if rel:
+                        rp = self.vfs.resolve(rel)
+                        if rp is not None:
+                            items.append((rp, False))
+        if items:
+            self.decoder.predecode_batch(items)
+
+    def _decode_resized(self, path: Path, linear: bool, max_size: int) -> np.ndarray:
+        ck = (str(path.resolve()).lower(), linear, int(max_size))
+        cached = self._resize_cache.get(ck)
+        if cached is not None:
+            return cached.copy()
+        arr = self.decoder.decode(path, linear=linear)
+        res = _resize_rgba(arr, max_size)
+        self._resize_cache[ck] = res
+        return res.copy()
+
+    def _get_prepared_normal(self, norm_path: Path, max_size: int, flip_green: bool) -> tuple[np.ndarray | None, str | None]:
+        nk = (str(norm_path.resolve()).lower(), int(max_size), bool(flip_green))
+        if nk in self._normal_cache:
+            nc, rej = self._normal_cache[nk]
+            return (nc.copy() if nc is not None else None), rej
+        norm_rgba = self._decode_resized(norm_path, linear=True, max_size=max_size)
+        norm_clean, rej = _prepare_tangent_normal(norm_rgba, flip_green=flip_green)
+        self._normal_cache[nk] = (norm_clean, rej)
+        return (norm_clean.copy() if norm_clean is not None else None), rej
 
     def _unique_name(self, base: str) -> str:
         stem = sanitize_mat_name(base)
@@ -444,8 +671,12 @@ class MaterialCompiler:
         self._used_names.add(out)
         return out
 
-    def compile_shape_material(self, shape: NifShape, role_prefix: str) -> CompiledMaterial:
-        mat_name = self._unique_name(f"{role_prefix}_{shape.name}")
+    def compile_shape_material(
+        self,
+        shape: NifShape,
+        role_prefix: str,
+        dedup_extra: object = None,
+    ) -> CompiledMaterial:
         diag: list[str] = []
         textures: dict[str, bytes] = {}
         sh = shape.shader
@@ -486,12 +717,10 @@ class MaterialCompiler:
             diff_rgba = np.full((64, 64, 4), [190, 190, 190, 255], dtype=np.uint8)
         else:
             try:
-                diff_rgba = self.decoder.decode(diff_path, linear=False)
+                diff_rgba = self._decode_resized(diff_path, linear=False, max_size=mcfg.max_texture_size)
             except Exception as exc:
                 diag.append(f"diffuse decode failed ({diff_path.name}: {exc}), using gray fallback")
                 diff_rgba = np.full((64, 64, 4), [190, 190, 190, 255], dtype=np.uint8)
-
-        diff_rgba = _resize_rgba(diff_rgba, mcfg.max_texture_size)
 
         # 2. Apply FaceGen facetint onto dynamic head face mesh
         is_face = (
@@ -501,6 +730,9 @@ class MaterialCompiler:
             and "brow" not in shape.name.lower()
             and "eye" not in shape.name.lower()
         )
+        skin_tint_key: object = None
+        hair_tint_key: object = None
+        vc_tint_key: object = None
         if is_face and self._facetint_rgba is not None:
             diff_rgba = _composite_facetint(diff_rgba, self._facetint_rgba)
             diag.append(f"baked FaceGen facetint ({self.facetint_path.name if self.facetint_path else ''})")
@@ -510,8 +742,9 @@ class MaterialCompiler:
             ht = self.cfg.head.hair_tint_rgb if (not is_lash_shape and self.cfg.head.hair_tint_rgb) else sh.hair_tint
             if ht is not None:
                 tint = np.array(ht, dtype=np.float32)
-                rgb = diff_rgba[:, :, :3].astype(np.float32) / 255.0
                 if not np.allclose(tint, [1.0, 1.0, 1.0], atol=0.05):
+                    hair_tint_key = tuple(round(float(x), 3) for x in tint)
+                    rgb = diff_rgba[:, :, :3].astype(np.float32) / 255.0
                     rgb = np.clip(rgb * tint[None, None, :], 0.0, 1.0)
                     diff_rgba[:, :, :3] = np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8)
                     diag.append(f"baked hair_tint={tuple(round(float(x), 2) for x in tint)}")
@@ -519,10 +752,12 @@ class MaterialCompiler:
         # 4. Apply SkinTintColor / Creation Engine SkinTone porcelain lift (body / hands / feet match face 1:1!)
         if sh.shader_type == 5 and self.cfg.body.skin_tint_rgb is not None:
             st = np.array(self.cfg.body.skin_tint_rgb, dtype=np.float32)
+            skin_tint_key = ("rgb", tuple(round(float(x), 3) for x in st))
             rgb = np.clip((diff_rgba[:, :, :3].astype(np.float32) / 255.0) * st[None, None, :], 0.0, 1.0)
             diff_rgba[:, :, :3] = np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8)
         elif sh.shader_type == 5 and not is_face and self.skin_tone_lift is not None:
             st_rgb, st_a = self.skin_tone_lift
+            skin_tint_key = ("lift", tuple(round(float(x), 3) for x in st_rgb), round(float(st_a), 3))
             rgb = apply_skintone_lift(diff_rgba[:, :, :3].astype(np.float32) / 255.0, st_rgb, st_a)
             diff_rgba[:, :, :3] = np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8)
             diag.append(f"applied SkinTone porcelain lift {tuple(round(float(x), 2) for x in st_rgb)}")
@@ -531,6 +766,7 @@ class MaterialCompiler:
         if mcfg.bake_vertex_colors and sh.has_vertex_colors and shape.colors is not None and len(shape.colors) > 0:
             mean_vc = shape.colors[:, :3].mean(axis=0)
             if not np.allclose(mean_vc, [1.0, 1.0, 1.0], atol=0.08) and float(mean_vc.max()) > 0.05:
+                vc_tint_key = tuple(round(float(x), 3) for x in mean_vc)
                 rgb = np.clip((diff_rgba[:, :, :3].astype(np.float32) / 255.0) * mean_vc[None, None, :], 0.0, 1.0)
                 diff_rgba[:, :, :3] = np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8)
                 diag.append(f"baked vertex color mean={tuple(round(float(x), 2) for x in mean_vc)}")
@@ -553,16 +789,43 @@ class MaterialCompiler:
         mid_frac = float(((alpha_ch >= 13) & (alpha_ch <= 242)).mean())
         low_frac = float((alpha_ch < 128).mean())
 
-        # HD2 `alphaclip` cannot do continuous translucency: if a Skyrim mesh only sets alpha_blend
-        # with uniform/tinted vinyl alpha (zero pixels < 128, e.g. a_min=132..180), switching to
-        # `alphaclip` loses PBR/emissive and hides the piece in armory screens without true blending.
+        # HD2 `alphaclip` cannot do continuous translucency: it Bayer-dithers semi-transparent
+        # latex/PVC/glass into a coarse pixel dot-grid and strips PBR/emissive. For non-alpha-test
+        # `has_alpha_blend` meshes, sample alpha ONLY inside the shape's actual UV triangles
+        # (ignoring empty a=0 UV atlas gutters!) and enter `alphaclip` only when genuine transparent
+        # cutout holes (a < 64) exist on the rendered surface.
         is_special_alpha = is_eye_shape or is_lash_shape or is_brow_shape or is_hairline_cap
+        samp_min_a = min_a
+        samp_p50_a = float(np.median(alpha_ch))
+        samp_rgb_mean: tuple[float, float, float] | None = None
+        samp_rgb_std: float = 255.0
         if is_special_alpha or sh.has_alpha_test:
             wants_alpha = (sh.has_alpha_test or sh.has_alpha_blend) and (min_a < 245) and (low_frac > 0.002 or mid_frac > 0.01)
+        elif sh.has_alpha_blend:
+            samp_cutout_frac = float((alpha_ch < 64).mean())
+            if len(shape.uvs) > 0:
+                ah, aw = alpha_ch.shape[:2]
+                uv_pts = shape.uvs
+                if len(shape.triangles) > 0:
+                    uv_pts = np.vstack([uv_pts, shape.uvs[shape.triangles].mean(axis=1)])
+                px = np.clip((np.mod(uv_pts[:, 0], 1.0) * (aw - 1)).astype(np.int32), 0, aw - 1)
+                py = np.clip((np.mod(uv_pts[:, 1], 1.0) * (ah - 1)).astype(np.int32), 0, ah - 1)
+                samp_a = alpha_ch[py, px]
+                samp_min_a = int(samp_a.min())
+                samp_p50_a = float(np.median(samp_a))
+                samp_cutout_frac = float((samp_a < 64).mean())
+                vis_s = samp_a >= 32
+                if np.any(vis_s):
+                    vis_rgb_u8 = diff_rgba[py[vis_s], px[vis_s], :3].astype(np.float32)
+                    rgb_m = vis_rgb_u8.mean(axis=0) / 255.0
+                    samp_rgb_mean = (float(rgb_m[0]), float(rgb_m[1]), float(rgb_m[2]))
+                    samp_rgb_std = float(vis_rgb_u8.std())
+            wants_alpha = (samp_min_a < 64) and (samp_cutout_frac > 0.02)
         else:
-            wants_alpha = sh.has_alpha_blend and (min_a < 128) and (low_frac > 0.005)
+            wants_alpha = False
         is_semi_transparent = False
         alpha_ref = mcfg.alpha_test_threshold
+        orig_alpha_u8 = alpha_ch.copy()
 
         if wants_alpha:
             if is_eye_shape or is_lash_shape:
@@ -583,13 +846,82 @@ class MaterialCompiler:
         else:
             diff_rgba[:, :, 3] = 255
 
+        # Check compiled-material deduplication cache before running overlays, VTF packing, and normal stats!
+        norm_rel = sh.normal_path
+        is_msn = sh.is_model_space_normal or ("_msn." in norm_rel.lower())
+        is_anime_erin_face = is_face and (
+            "erin" in shape.name.lower()
+            or "erin" in (norm_rel or "").lower()
+            or "erin" in (sh.diffuse_path or "").lower()
+            or self.use_erin_skin
+        )
+        norm_path_resolved = self.vfs.resolve(norm_rel) if norm_rel else None
+        glow_path_resolved = self.vfs.resolve(sh.glow_or_sk_path) if sh.glow_or_sk_path else None
+        overlays_key = tuple(
+            (
+                str(ov.get("diffuse_path") or "").lower(),
+                str(ov.get("glow_path") or "").lower(),
+                bool(ov.get("is_glow_pass", False)),
+                bool(ov.get("has_alpha_test", False)),
+                tuple(round(float(c), 3) for c in ov.get("emissive_color", (0.0, 0.0, 0.0))),
+                round(float(ov.get("emissive_mult", 0.0)), 3),
+            )
+            for ov in sh.emissive_overlays
+        )
+        dedup_key = (
+            str(diff_path.resolve()).lower() if diff_path else None,
+            str(norm_path_resolved.resolve()).lower() if norm_path_resolved else None,
+            str(glow_path_resolved.resolve()).lower() if glow_path_resolved else None,
+            sh.shader_type,
+            bool(sh.has_alpha_test),
+            bool(sh.has_alpha_blend),
+            int(sh.alpha_threshold),
+            round(float(sh.alpha), 3),
+            bool(sh.is_double_sided),
+            bool(is_msn),
+            bool(is_face),
+            bool(is_anime_erin_face),
+            bool(is_eye_shape),
+            bool(is_lash_shape),
+            bool(is_brow_shape),
+            bool(is_hairline_cap),
+            skin_tint_key,
+            hair_tint_key,
+            vc_tint_key,
+            bool(wants_alpha),
+            bool(is_semi_transparent),
+            round(float(alpha_ref), 4),
+            int(samp_min_a),
+            round(float(samp_p50_a), 1),
+            tuple(round(x, 3) for x in samp_rgb_mean) if samp_rgb_mean is not None else None,
+            round(float(samp_rgb_std), 2),
+            round(float(sh.emissive_mult), 3),
+            tuple(round(float(c), 3) for c in sh.emissive_color),
+            overlays_key,
+            dedup_extra,
+        )
+        # Never dedup MSN-to-TSN face meshes because per-shape vertex normals bake into TSN
+        can_dedup = not (is_msn and is_face and not is_anime_erin_face and mcfg.include_normal_maps and mcfg.convert_msn_to_tsn)
+        if can_dedup:
+            cached_cm = self._compiled_cache.get(dedup_key)
+            if cached_cm is not None:
+                return cached_cm
+
+        mat_name = self._unique_name(f"{role_prefix}_{shape.name}")
+
+        is_translucent_net = shape.name.endswith("__net") or any(
+            isinstance(ov, dict) and ov.get("kind") == "translucent_net" for ov in (sh.emissive_overlays or [])
+        )
+        is_sheer_weave_cup = shape.name.endswith("__sheer")
         # 6B. Composite merged coplanar decal / emissive overlays (deduplicated from Z-fighting shells!)
         merged_glow_mask: np.ndarray | None = None
         merged_emissive_rgb: tuple[float, float, float] | None = None
         merged_emissive_mult: float = 0.0
-        if (not is_eye_shape) and (not wants_alpha) and sh.emissive_overlays:
+        if (not is_eye_shape) and (not wants_alpha) and (not is_translucent_net) and sh.emissive_overlays:
             dh, dw = diff_rgba.shape[:2]
             for ov in sh.emissive_overlays:
+                if isinstance(ov, dict) and ov.get("kind") == "translucent_net":
+                    continue
                 ov_diff_rel = ov.get("diffuse_path") or ""
                 ov_glow_rel = ov.get("glow_path") or ""
                 ov_is_glow = bool(ov.get("is_glow_pass", False))
@@ -645,18 +977,32 @@ class MaterialCompiler:
                     # Skip empty or full-frame noise/gradient masks that would wash out the base texture
                     continue
 
+                # Accumulate emissive mask for genuine colored/high-mult glow passes (skip subtle white
+                # mask decals like `.tg2`/`.mg2` with em<=1.25 so crisp white prints don't bloom out!)
+                is_colored_glow = (max(ov_em_col) - min(ov_em_col)) > 0.10
+                is_emissive_accent = bool(
+                    ov_is_glow
+                    and ov_em_mult > 0.25
+                    and max(ov_em_col) > 0.15
+                    and (is_colored_glow or ov_em_mult >= 1.5)
+                )
+
                 # Composite sparse decal/glow RGB onto base diffuse so lettering & neon accents stay crisp
+                # (subdue additive colored glow passes so belly/glove cyan hexagons stay moody dark-teal
+                # rather than neon-washed white!)
                 if ov_diff_rgba is not None:
                     ov_rgb = ov_diff_rgba[:, :, :3].astype(np.float32) / 255.0
                     base_rgb = diff_rgba[:, :, :3].astype(np.float32) / 255.0
-                    blend_m = np.clip(ov_a if ov_has_at else mask, 0.0, 1.0)[:, :, None]
-                    comp_rgb = base_rgb * (1.0 - blend_m) + ov_rgb * blend_m
+                    if is_emissive_accent and not ov_has_at:
+                        m3 = np.clip(mask, 0.0, 1.0)[:, :, None]
+                        comp_rgb = base_rgb * (1.0 - 0.50 * m3) + (ov_rgb * 0.45) * m3
+                    else:
+                        blend_m = np.clip(ov_a if ov_has_at else mask, 0.0, 1.0)[:, :, None]
+                        comp_rgb = base_rgb * (1.0 - blend_m) + ov_rgb * blend_m
                     diff_rgba[:, :, :3] = np.clip(np.round(comp_rgb * 255.0), 0, 255).astype(np.uint8)
                     diag.append(f"composited coplanar overlay {ov.get('name', '')} (cov={cov * 100:.2f}%)")
 
-                # Accumulate emissive mask for genuine glow passes (skip subtle white mask passes if colored glow exists)
-                is_colored_glow = (max(ov_em_col) - min(ov_em_col)) > 0.10
-                if ov_is_glow and ov_em_mult > 0.25 and max(ov_em_col) > 0.15 and (is_colored_glow or ov_em_mult >= 1.5 or ov_glow_rgba is not None):
+                if is_emissive_accent:
                     if merged_glow_mask is None:
                         merged_glow_mask = mask.copy()
                     else:
@@ -673,6 +1019,17 @@ class MaterialCompiler:
                             tinted /= pk
                             merged_emissive_rgb = (float(tinted[0]), float(tinted[1]), float(tinted[2]))
 
+        # For split uniform dark sheer-bodysuit islands (`__sheer`, e.g. `EFR_MainSuit.t__sheer`),
+        # HD2's glass-visor `translucent.material` makes near-black fabric 100% invisible! Synthesize
+        # a completely smooth, pattern-free glossy jet-black wet-latex `advanced.material` (low roughness
+        # + dual-lobe Clearcoat specular, zero hexagons) matching the smooth glossy latex bodysuit silhouette!
+        synth_weave_norm: np.ndarray | None = None
+        if is_sheer_weave_cup:
+            diff_rgba = np.full((64, 64, 4), [10, 11, 13, 255], dtype=np.uint8)
+            synth_weave_norm = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
+            wants_alpha = False
+            diag.append("synthesized smooth glossy black latex PBR for uniform sheer cup (zero pattern)")
+
         # Preview average color (weighted by visible pixels)
         vis = diff_rgba[:, :, 3] > 32
         if np.any(vis):
@@ -686,30 +1043,26 @@ class MaterialCompiler:
 
         # 7. Tangent-space normal map (skip _msn on anime Erin faces so shading uses clean smooth vertex normals!)
         bump_stem: str | None = None
-        norm_rel = sh.normal_path
-        is_msn = sh.is_model_space_normal or ("_msn." in norm_rel.lower())
-        is_anime_erin_face = is_face and (
-            "erin" in shape.name.lower()
-            or "erin" in (norm_rel or "").lower()
-            or "erin" in (sh.diffuse_path or "").lower()
-            or self.use_erin_skin
-        )
-        if mcfg.include_normal_maps and norm_rel and not is_msn and not (is_lash_shape or is_eye_shape):
-            norm_path = self.vfs.resolve(norm_rel)
+        norm_clean_for_translucent: np.ndarray | None = None
+        if synth_weave_norm is not None and mcfg.include_normal_maps:
+            bump_stem = f"{mat_name}_n"
+            norm_clean_for_translucent = synth_weave_norm
+            textures[bump_stem] = encode_vtf_rgba8888(synth_weave_norm)
+        elif mcfg.include_normal_maps and norm_rel and not is_msn and not (is_lash_shape or is_eye_shape):
+            norm_path = norm_path_resolved
             if norm_path is not None:
                 try:
-                    norm_rgba = self.decoder.decode(norm_path, linear=True)
-                    norm_rgba = _resize_rgba(norm_rgba, mcfg.max_texture_size)
-                    norm_clean, rej = _prepare_tangent_normal(norm_rgba, flip_green=mcfg.flip_normal_green)
+                    norm_clean, rej = self._get_prepared_normal(norm_path, mcfg.max_texture_size, mcfg.flip_normal_green)
                     if norm_clean is not None:
                         bump_stem = f"{mat_name}_n"
+                        norm_clean_for_translucent = norm_clean
                         textures[bump_stem] = encode_vtf_rgba8888(norm_clean)
                     elif rej:
                         diag.append(f"normal skipped ({norm_path.name}): {rej}")
                 except Exception as exc:
                     diag.append(f"normal decode failed ({norm_path.name}: {exc})")
         elif is_msn and is_face and not is_anime_erin_face and mcfg.include_normal_maps and mcfg.convert_msn_to_tsn and norm_rel:
-            norm_path = self.vfs.resolve(norm_rel)
+            norm_path = norm_path_resolved
             if norm_path is not None:
                 try:
                     msn_rgba = self.decoder.decode(norm_path, linear=True)
@@ -758,7 +1111,7 @@ class MaterialCompiler:
                         if pk > 1e-4:
                             ec /= pk
                         emissive_color_out = (float(ec[0]), float(ec[1]), float(ec[2]))
-                        emissive_intensity_out = float(np.clip(sh.emissive_mult * 8.0, 5.0, 14.0))
+                        emissive_intensity_out = float(np.clip(sh.emissive_mult * 2.5, 1.8, 4.5))
                 except Exception:
                     pass
         elif (
@@ -777,23 +1130,248 @@ class MaterialCompiler:
             if pk > 1e-4:
                 tinted /= pk
             emissive_color_out = (float(tinted[0]), float(tinted[1]), float(tinted[2]))
-            emissive_intensity_out = float(np.clip(sh.emissive_mult * 10.0, 6.0, 16.0))
+            emissive_intensity_out = float(np.clip(sh.emissive_mult * 2.5, 1.8, 4.0))
             diag.append(
                 f"uniform HD2 emissive enabled color={tuple(round(c, 2) for c in emissive_color_out)} "
                 f"intensity={emissive_intensity_out:.1f}"
             )
         elif merged_glow_mask is not None and not wants_alpha and not is_eye_shape:
-            # Sparse emissive accents merged from coplanar glow overlay shell (e.g. `.mg` / `.g`)
+            # Sparse emissive accents merged from coplanar glow overlay shell (e.g. `.mg` / `.tg`
+            # belly & glove honeycomb glow): keep subdued (0.40..0.75) below HDR white-out bloom!
             g_u8 = np.clip(np.round(merged_glow_mask * 255.0), 0, 255).astype(np.uint8)
             g_rgba = np.stack([g_u8, g_u8, g_u8, np.full_like(g_u8, 255)], axis=-1)
             g_rgba = _resize_rgba(g_rgba, min(mcfg.max_texture_size, 1024))
             glow_stem = f"{mat_name}_g"
             textures[glow_stem] = encode_vtf_rgba8888(g_rgba)
             emissive_color_out = merged_emissive_rgb or (0.2, 0.85, 1.0)
-            emissive_intensity_out = float(np.clip(max(merged_emissive_mult, 2.0) * 2.5, 6.0, 12.0))
+            emissive_intensity_out = float(np.clip(max(merged_emissive_mult, 1.0) * 0.16, 0.40, 0.75))
             diag.append(
                 f"merged overlay HD2 emissive enabled color={tuple(round(c, 2) for c in emissive_color_out)} "
-                f"intensity={emissive_intensity_out:.1f}"
+                f"intensity={emissive_intensity_out:.2f}"
+            )
+
+        # 8B. Custom HD2 shader upgrades:
+        #   0) Smooth glossy black latex (`__sheer`, e.g. `EFR_MainSuit.t__sheer`) -> custom
+        #      `advanced.material` with low roughness (`0.15`) + dual-lobe Clearcoat specular, zero hexagons!
+        #   1) Companion patterned mesh-net shells (`__net`, e.g. `EFR_Jacket.j__net`) -> 2048px crisp
+        #      depth-writing full-RGB `alphaclip.material` preserving fine cyan-blue hexagonal mesh lines
+        #      & solid opaque patches over the translucent PVC base!
+        #   2) Continuous semi-transparent PVC/glass (`samp_p50_a <= 185`) -> `translucent.material`
+        #      with balanced smoky-frosted PVC sheen visible cleanly through the honeycomb holes!
+        #   3) Ultra-sparse binary cutout decals (`low_frac >= 0.94`, e.g. `EFR_Jacket.j2`/`g2`) ->
+        #      full-RGB depth-writing zero-dirt `alphaclip.material` sitting cleanly above the jacket!
+        translucent_spec: dict[str, object] | None = None
+        if is_sheer_weave_cup and not is_face and sh.shader_type != 5:
+            translucent_spec = {
+                "kind": "glossy_latex",
+                "base_color_rgb": (10, 11, 13),
+                "roughness_u8": 38,
+                "metallic_u8": 0,
+                "clearcoat_intensity": 0.85,
+                "clearcoat_roughness": 0.10,
+            }
+            emissive_color_out = None
+            emissive_intensity_out = 0.0
+            glow_stem = None
+            use_uniform_selfillum = False
+            diag.append("HD2 custom glossy_latex advanced.material queued (rough=0.15, clearcoat=0.85, zero pattern)")
+        elif is_translucent_net and not is_face and sh.shader_type != 5:
+            # Decode full-res diffuse (up to 2048px) so thin 2px honeycomb lines stay razor-sharp!
+            raw_net_rgba = diff_rgba
+            if diff_path is not None:
+                try:
+                    raw_net_rgba = self.decoder.decode(diff_path, linear=False)
+                except Exception:
+                    raw_net_rgba = diff_rgba
+            th, tw = raw_net_rgba.shape[:2]
+            tw2, th2 = _pow2_fit(tw, th, 2048)
+            rgb_src = raw_net_rgba[:, :, :3].astype(np.float32)
+            a_src = raw_net_rgba[:, :, 3]
+            mx_src = raw_net_rgba[:, :, :3].max(axis=2)
+            vis_m = (mx_src >= 22) | (a_src >= 200)
+            is_fine_line = (mx_src >= 22) & (a_src < 200)
+            # Gently lift dark-teal/cyan honeycomb lines so they pop cleanly as crisp blue mesh
+            rgb_boost = rgb_src.copy()
+            rgb_boost[is_fine_line] = np.clip(rgb_boost[is_fine_line] * 1.85 + np.array([8.0, 30.0, 34.0], dtype=np.float32), 0.0, 255.0)
+            rgb_u8 = _dilate_visible_rgb(np.clip(np.round(rgb_boost), 0, 255).astype(np.uint8), vis_m, passes=3)
+            a_bin = np.where(vis_m, 255, 0).astype(np.uint8)
+            if (tw2, th2) != (tw, th):
+                rgb_res = np.array(Image.fromarray(rgb_u8, mode="RGB").resize((tw2, th2), Image.Resampling.LANCZOS), dtype=np.uint8)
+                a_res = np.array(Image.fromarray(a_bin, mode="L").resize((tw2, th2), Image.Resampling.BILINEAR), dtype=np.uint8)
+                # Use 64 threshold after downscale so thin 2px honeycomb lines remain 100% continuous
+                a_res = np.where(a_res >= 64, 255, 0).astype(np.uint8)
+            else:
+                rgb_res = rgb_u8
+                a_res = a_bin
+
+            base_col_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
+            base_col_rgba[:, :, :3] = rgb_res
+            base_col_rgba[:, :, 3] = 255
+
+            opac_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
+            opac_rgba[:, :, 0] = a_res
+            opac_rgba[:, :, 1] = a_res
+            opac_rgba[:, :, 2] = a_res
+            opac_rgba[:, :, 3] = a_res
+
+            # Use the garment's real tangent normal map (with satin roughness ~0.32) so wrinkles match PVC base
+            if norm_clean_for_translucent is not None:
+                nh, nw = norm_clean_for_translucent.shape[:2]
+                ntw, nth = _pow2_fit(nw, nh, 1024)
+                n_arr = (
+                    np.array(Image.fromarray(norm_clean_for_translucent, mode="RGBA").resize((ntw, nth), Image.Resampling.LANCZOS), dtype=np.uint8)
+                    if (ntw, nth) != (nw, nh)
+                    else norm_clean_for_translucent.copy()
+                )
+                n_arr[:, :, 3] = 82  # Satin PVC-mesh roughness (~0.32)
+            else:
+                n_arr = np.full((64, 64, 4), [128, 128, 255, 82], dtype=np.uint8)
+
+            translucent_spec = {
+                "kind": "alphaclip",
+                "base_color_rgba": base_col_rgba,
+                "opacity_mask_rgba": opac_rgba,
+                "normal_rough_rgba": n_arr,
+                "opacity_threshold": 0.5,
+            }
+            emissive_color_out = None
+            emissive_intensity_out = 0.0
+            glow_stem = None
+            use_uniform_selfillum = False
+            diag.append(
+                f"HD2 patterned mesh-net shell upgraded to {tw2}x{th2} full-RGB alphaclip "
+                f"(cov={float((a_res >= 128).mean()) * 100:.1f}%, Dirt=0)"
+            )
+        elif (
+            sh.has_alpha_blend
+            and not sh.has_alpha_test
+            and not wants_alpha
+            and not is_special_alpha
+            and not is_face
+            and not is_sheer_weave_cup
+            and sh.shader_type != 5
+            and samp_min_a >= 64
+            and samp_p50_a <= 185.0
+        ):
+            t_max = min(mcfg.max_texture_size, 1024)
+            a_img = Image.fromarray(orig_alpha_u8, mode="L")
+            th, tw = orig_alpha_u8.shape[:2]
+            tw2, th2 = _pow2_fit(tw, th, t_max)
+            if (tw2, th2) != (tw, th):
+                a_res = np.array(a_img.resize((tw2, th2), Image.Resampling.LANCZOS), dtype=np.uint8)
+            else:
+                a_res = orig_alpha_u8
+            nro = np.empty((th2, tw2, 4), dtype=np.uint8)
+            if norm_clean_for_translucent is not None:
+                nh, nw = norm_clean_for_translucent.shape[:2]
+                if (nw, nh) != (tw2, th2):
+                    n_res = np.array(
+                        Image.fromarray(norm_clean_for_translucent, mode="RGBA").resize((tw2, th2), Image.Resampling.LANCZOS),
+                        dtype=np.uint8,
+                    )
+                else:
+                    n_res = norm_clean_for_translucent
+                nro[:, :, 0] = n_res[:, :, 0]
+                nro[:, :, 1] = n_res[:, :, 1]
+            else:
+                nro[:, :, 0] = 128
+                nro[:, :, 1] = 128
+            nro[:, :, 2] = 64  # Glossy-satin smoky PVC film roughness (~0.25)
+            nro[:, :, 3] = a_res
+
+            raw_rgb = samp_rgb_mean if samp_rgb_mean is not None else (pcol[0] / 255.0, pcol[1] / 255.0, pcol[2] / 255.0)
+            rgb_arr = np.array(raw_rgb, dtype=np.float32)
+            # Keep smoky cool slate/charcoal tint visible inside HD2's translucent glass shader
+            # (near-zero BaseColor vanishes; 0.045..0.075 renders crisp cool smoked translucent vinyl!)
+            tint_lin = np.power(np.clip(rgb_arr, 0.0, 1.0), 1.5)
+            if float(rgb_arr.max()) < 0.32:
+                luma = float(0.299 * tint_lin[0] + 0.587 * tint_lin[1] + 0.114 * tint_lin[2])
+                tint_lin = 0.65 * np.array([luma, luma, luma], dtype=np.float32) + 0.35 * tint_lin
+                if float(tint_lin.max()) < 0.055:
+                    tint_lin = np.array([0.042, 0.058, 0.064], dtype=np.float32)
+            elif float(tint_lin.max()) > 0.55:
+                # Subdue neon-bright cyan translucent accents (e.g. `EFR_Glove.t`) so they don't glare
+                tint_lin = tint_lin * 0.50
+            base_col = (
+                float(np.clip(tint_lin[0], 0.030, 1.0)),
+                float(np.clip(tint_lin[1], 0.036, 1.0)),
+                float(np.clip(tint_lin[2], 0.040, 1.0)),
+            )
+            med_a_01 = max(samp_p50_a / 255.0, 0.25)
+            opacity_base = float(np.clip(0.38 / med_a_01, 0.42, 0.72))
+            rough_base = 0.22
+            spec_base = 0.30
+            translucent_spec = {
+                "kind": "translucent",
+                "base_color_rgb": base_col,
+                "opacity_base": opacity_base,
+                "roughness_base": rough_base,
+                "specular_base": spec_base,
+                "normal_rough_opacity_rgba": nro,
+            }
+            emissive_color_out = None
+            emissive_intensity_out = 0.0
+            glow_stem = None
+            use_uniform_selfillum = False
+            diag.append(
+                f"HD2 translucent shader queued (smoky_pvc, p50_a={samp_p50_a:.0f}, "
+                f"opacity_base={opacity_base:.2f}, rough={rough_base:.2f}, spec={spec_base:.2f}, "
+                f"base_color={tuple(round(c, 3) for c in base_col)})"
+            )
+        elif (
+            sh.has_alpha_test
+            and not sh.has_alpha_blend
+            and wants_alpha
+            and not is_special_alpha
+            and not is_face
+            and sh.shader_type != 5
+            and low_frac >= 0.94
+        ):
+            # Ultra-sparse alpha-test cutout decals (>94% transparent, e.g. printed jacket lettering `j2`/`g2`):
+            # Synthesize a true depth-writing, full-RGB, zero-dirt `alphaclip.material` with dilated visible RGB!
+            t_max = min(mcfg.max_texture_size, 1024)
+            th, tw = orig_alpha_u8.shape[:2]
+            tw2, th2 = _pow2_fit(tw, th, t_max)
+            a_thr = max(sh.alpha_threshold, 64)
+            vis_m = orig_alpha_u8 >= a_thr
+            rgb_work = _dilate_visible_rgb(diff_rgba[:, :, :3], vis_m, passes=3)
+
+            a_bin = np.where(vis_m, 255, 0).astype(np.uint8)
+            if (tw2, th2) != (tw, th):
+                rgb_res = np.array(Image.fromarray(rgb_work, mode="RGB").resize((tw2, th2), Image.Resampling.LANCZOS), dtype=np.uint8)
+                a_res = np.array(Image.fromarray(a_bin, mode="L").resize((tw2, th2), Image.Resampling.BILINEAR), dtype=np.uint8)
+                a_res = np.where(a_res >= 96, 255, 0).astype(np.uint8)
+            else:
+                rgb_res = rgb_work
+                a_res = a_bin
+
+            base_col_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
+            base_col_rgba[:, :, :3] = rgb_res
+            base_col_rgba[:, :, 3] = 255
+
+            opac_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
+            opac_rgba[:, :, 0] = a_res
+            opac_rgba[:, :, 1] = a_res
+            opac_rgba[:, :, 2] = a_res
+            opac_rgba[:, :, 3] = a_res
+
+            # Small 64x64 flat satin normal/roughness map (128,128,255, roughness=110 ~0.43)
+            flat_nrm_rgba = np.empty((64, 64, 4), dtype=np.uint8)
+            flat_nrm_rgba[:, :, 0] = 128
+            flat_nrm_rgba[:, :, 1] = 128
+            flat_nrm_rgba[:, :, 2] = 255
+            flat_nrm_rgba[:, :, 3] = 110
+
+            translucent_spec = {
+                "kind": "alphaclip",
+                "base_color_rgba": base_col_rgba,
+                "opacity_mask_rgba": opac_rgba,
+                "normal_rough_rgba": flat_nrm_rgba,
+                "opacity_threshold": 0.5,
+            }
+            diag.append(
+                f"HD2 sparse cutout decal upgraded to full-RGB depth-writing alphaclip "
+                f"(cov={(1.0 - low_frac) * 100:.2f}%, Dirt=0)"
             )
 
         # 9. Build VMT text tailored to HD2ModManager's SourceMaterialConverter & VmtDocument!
@@ -821,7 +1399,7 @@ class MaterialCompiler:
         lines.append("}")
         vmt_text = "\n".join(lines) + "\n"
 
-        return CompiledMaterial(
+        compiled_out = CompiledMaterial(
             name=mat_name,
             vmt_text=vmt_text,
             textures=textures,
@@ -830,7 +1408,11 @@ class MaterialCompiler:
             diffuse_rgba=diff_rgba,
             emissive_color=emissive_color_out,
             emissive_intensity=emissive_intensity_out,
+            translucent_spec=translucent_spec,
         )
+        if can_dedup:
+            self._compiled_cache[dedup_key] = compiled_out
+        return compiled_out
 
 
 # Stingray HD2 `advanced` Material shader variable IDs (verified against HD2ModManager Hd2MaterialAsset.cs)
@@ -882,3 +1464,354 @@ def patch_hd2_material_emissive(
     if wrote_int:
         return bytes(buf), True
     return toc_data, False
+
+
+# Stingray HD2 `translucent` Material (`Parent=0x84e5de1cc6b74ada`) shader variable IDs
+_HD2_VAR_DIRT_GLOBAL_AMOUNT = 0xA3351311
+_HD2_VAR_OPACITY_BASE = 0xAB58E70D
+_HD2_VAR_ROUGHNESS_BASE = 0x4DEC56F9
+_HD2_VAR_SPECULAR_BASE = 0x393CF79E
+_HD2_VAR_TRANSLUCENT_BASE_COLOR = 0xCB577B8F
+
+
+def _build_dx10_rgba8_dds(rgba: np.ndarray) -> bytes:
+    """Build a minimal valid 148-byte DX10 DDS (`R8G8B8A8_UNORM`, dxgi=28, 1 mip) + pixel bytes."""
+    h, w, _ = rgba.shape
+    hdr = bytearray(148)
+    hdr[0:4] = b"DDS "
+    # dwSize=124, dwFlags=CAPS|HEIGHT|WIDTH|PIXELFORMAT|PITCH (0x100F), height, width, pitch=w*4, depth=1, mipCount=1
+    struct.pack_into("<7I", hdr, 4, 124, 0x100F, h, w, w * 4, 1, 1)
+    # DDS_PIXELFORMAT at offset 76: dwSize=32, dwFlags=DDPF_FOURCC(4), dwFourCC='DX10'
+    struct.pack_into("<II4s", hdr, 76, 32, 4, b"DX10")
+    # dwCaps at offset 108: DDSCAPS_TEXTURE (0x1000)
+    struct.pack_into("<I", hdr, 108, 0x1000)
+    # DX10 header at offset 128: dxgiFormat=28 (R8G8B8A8_UNORM), dim=TEXTURE2D(3), miscFlag=0, arraySize=1, miscFlags2=0
+    struct.pack_into("<5I", hdr, 128, 28, 3, 0, 1, 0)
+    return bytes(hdr) + np.ascontiguousarray(rgba, dtype=np.uint8).tobytes()
+
+
+def _encode_rgba_to_hd2_texture(
+    rgba: np.ndarray,
+    texconv_exe: Path | None,
+    cache_dir: Path | None,
+    tag: str,
+    srgb: bool = False,
+) -> tuple[bytes, bytes]:
+    """Encode `(H, W, 4)` uint8 RGBA into Stingray `(toc_340B, gpu_bytes)`.
+
+    Uses `texconv.exe -f BC7_UNORM(_SRGB) -m 1 -dx10 -y` when available (matching HD2ModManager
+    `Hd2TextureAsset.WriteToc()`), falling back to uncompressed DX10 `R8G8B8A8_UNORM(_SRGB)`.
+    """
+    dds_bytes: bytes | None = None
+    bc7_fmt = "BC7_UNORM_SRGB" if srgb else "BC7_UNORM"
+    if texconv_exe is not None and texconv_exe.is_file() and cache_dir is not None:
+        src_dir = cache_dir / "_bc7_src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        raw_src = bytearray(_build_dx10_rgba8_dds(rgba))
+        if srgb:
+            struct.pack_into("<I", raw_src, 128, 29)  # DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        src_dds = src_dir / f"{tag}.dds"
+        out_dds = cache_dir / f"{tag}.dds"
+        src_dds.write_bytes(raw_src)
+        cmd = [
+            str(texconv_exe),
+            "-f", bc7_fmt,
+            "-m", "1",
+            "-dx10",
+            "-y",
+            "-nologo",
+            "-o", str(cache_dir),
+            str(src_dds),
+        ]
+        if srgb:
+            cmd.insert(1, "-srgb")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if proc.returncode == 0 and out_dds.is_file():
+            raw = out_dds.read_bytes()
+            if len(raw) > 148 and raw[0:4] == b"DDS " and raw[84:88] == b"DX10":
+                dds_bytes = raw
+    if dds_bytes is None:
+        raw_fb = bytearray(_build_dx10_rgba8_dds(rgba))
+        if srgb:
+            struct.pack_into("<I", raw_fb, 128, 29)  # DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        dds_bytes = bytes(raw_fb)
+
+    # Exact 340-byte Stingray Texture TOC layout (`Hd2TextureAsset.WriteToc`):
+    # u32 UnkId(0), u32 Unk1(0), u32 Unk2(0xFFFFFFFF), 15*12B zeroed mip table, 148B DX10 DDS header
+    toc = bytearray(340)
+    struct.pack_into("<III", toc, 0, 0, 0, 0xFFFFFFFF)
+    toc[192:340] = dds_bytes[:148]
+    return bytes(toc), dds_bytes[148:]
+
+
+def _encode_normal_rough_opacity_to_hd2_texture(
+    rgba: np.ndarray,
+    texconv_exe: Path | None,
+    cache_dir: Path | None,
+    tag: str,
+) -> tuple[bytes, bytes]:
+    return _encode_rgba_to_hd2_texture(rgba, texconv_exe=texconv_exe, cache_dir=cache_dir, tag=f"{tag}_nro", srgb=False)
+
+
+def build_hd2_translucent_material_and_texture(
+    mat_id: int,
+    spec: dict[str, object],
+    texconv_exe: Path | None = None,
+    cache_dir: Path | None = None,
+    template_path: Path | None = None,
+) -> tuple[bytes, int, bytes, bytes]:
+    """Synthesize a genuine HD2 Stingray `translucent.material` (`Parent=0x84e5de1cc6b74ada`)
+    plus its paired `NormalXyRoughnessOpacity` (`TYPE_TEXTURE`) asset.
+
+    Returns `(mat_toc_bytes, tex_id_u64, tex_toc_340b, tex_gpu_bytes)`.
+    """
+    tmpl = template_path or (
+        Path(__file__).resolve().parent.parent / "third_party" / "hd2sdk_ce" / "materials" / "translucent.material"
+    )
+    if not tmpl.is_file():
+        raise FileNotFoundError(f"HD2 translucent.material template not found at {tmpl}")
+
+    buf = bytearray(tmpl.read_bytes())
+    t_cnt = struct.unpack_from("<I", buf, 64)[0]
+    v_cnt = struct.unpack_from("<I", buf, 104)[0]
+    if t_cnt < 1 or len(buf) < 136 + 12 * t_cnt + 20 * v_cnt:
+        raise ValueError(f"Invalid translucent.material template ({len(buf)} bytes)")
+
+    # Deterministic unique 64-bit Stingray Texture ID derived from Material ID
+    tex_digest = hashlib.blake2b(f"hd2_translucent_nro|{mat_id:016x}".encode("utf-8"), digest_size=8).digest()
+    tex_id = int.from_bytes(tex_digest, "little")
+
+    rgba = np.asarray(spec["normal_rough_opacity_rgba"], dtype=np.uint8)
+    tex_toc, tex_gpu = _encode_normal_rough_opacity_to_hd2_texture(
+        rgba, texconv_exe=texconv_exe, cache_dir=cache_dir, tag=f"tr_{mat_id:016x}"
+    )
+
+    # Bind TexIDs[0] (`NormalXyRoughnessOpacity`, offset 136 + 4*t_cnt)
+    struct.pack_into("<Q", buf, 136 + 4 * t_cnt, tex_id)
+
+    base_col = tuple(float(c) for c in spec["base_color_rgb"])  # type: ignore[arg-type]
+    opacity_base = float(spec.get("opacity_base", 0.55))
+    roughness_base = float(spec.get("roughness_base", 0.08))
+    specular_base = float(spec.get("specular_base", 0.55))
+
+    var_table_start = 136 + 12 * t_cnt
+    value_area_start = var_table_start + 20 * v_cnt
+    for i in range(v_cnt):
+        cls, _elems, vid, off, _stride = struct.unpack_from("<5I", buf, var_table_start + 20 * i)
+        at = value_area_start + off
+        if vid == _HD2_VAR_DIRT_GLOBAL_AMOUNT and at + 4 <= len(buf):
+            struct.pack_into("<f", buf, at, 0.0)
+        elif vid == _HD2_VAR_OPACITY_BASE and at + 4 <= len(buf):
+            struct.pack_into("<f", buf, at, opacity_base)
+        elif vid == _HD2_VAR_ROUGHNESS_BASE and at + 4 <= len(buf):
+            struct.pack_into("<f", buf, at, roughness_base)
+        elif vid == _HD2_VAR_SPECULAR_BASE and at + 4 <= len(buf):
+            struct.pack_into("<f", buf, at, specular_base)
+        elif vid == _HD2_VAR_TRANSLUCENT_BASE_COLOR and cls >= 2 and at + 12 <= len(buf):
+            struct.pack_into("<3f", buf, at, base_col[0], base_col[1], base_col[2])
+
+    return bytes(buf), tex_id, tex_toc, tex_gpu
+
+
+_HD2_VAR_OPACITY_THRESHOLD = 0x529A4AAF
+
+
+def build_hd2_alphaclip_material_and_textures(
+    mat_id: int,
+    spec: dict[str, object],
+    texconv_exe: Path | None = None,
+    cache_dir: Path | None = None,
+    template_path: Path | None = None,
+) -> tuple[bytes, list[tuple[int, bytes, bytes]]]:
+    """Synthesize a genuine HD2 Stingray `alphaclip.material` (`DirtGlobalAmount=0.0`)
+    plus its 3 paired `TYPE_TEXTURE` assets:
+      - slot 0: NormalXyAoRoughMap (`BC7_UNORM`)
+      - slot 1: OpacityMask (`BC7_UNORM`, binary 0/255)
+      - slot 2: BaseColor (`BC7_UNORM_SRGB`, color-dilated full RGB)
+    """
+    tmpl = template_path or (
+        Path(__file__).resolve().parent.parent / "third_party" / "hd2sdk_ce" / "materials" / "alphaclip.material"
+    )
+    if not tmpl.is_file():
+        raise FileNotFoundError(f"HD2 alphaclip.material template not found at {tmpl}")
+
+    buf = bytearray(tmpl.read_bytes())
+    t_cnt = struct.unpack_from("<I", buf, 64)[0]
+    v_cnt = struct.unpack_from("<I", buf, 104)[0]
+    if t_cnt < 3 or len(buf) < 136 + 12 * t_cnt + 20 * v_cnt:
+        raise ValueError(f"Invalid alphaclip.material template ({len(buf)} bytes)")
+
+    def _tid(suffix: str) -> int:
+        return int.from_bytes(
+            hashlib.blake2b(f"hd2_alphaclip_{suffix}|{mat_id:016x}".encode("utf-8"), digest_size=8).digest(),
+            "little",
+        )
+
+    nrm_id = _tid("nrm")
+    opc_id = _tid("opc")
+    col_id = _tid("col")
+
+    nrm_toc, nrm_gpu = _encode_rgba_to_hd2_texture(
+        np.asarray(spec["normal_rough_rgba"], dtype=np.uint8),
+        texconv_exe=texconv_exe, cache_dir=cache_dir, tag=f"ac_{mat_id:016x}_nrm", srgb=False,
+    )
+    opc_toc, opc_gpu = _encode_rgba_to_hd2_texture(
+        np.asarray(spec["opacity_mask_rgba"], dtype=np.uint8),
+        texconv_exe=texconv_exe, cache_dir=cache_dir, tag=f"ac_{mat_id:016x}_opc", srgb=False,
+    )
+    col_toc, col_gpu = _encode_rgba_to_hd2_texture(
+        np.asarray(spec["base_color_rgba"], dtype=np.uint8),
+        texconv_exe=texconv_exe, cache_dir=cache_dir, tag=f"ac_{mat_id:016x}_col", srgb=True,
+    )
+
+    tex_ids_off = 136 + 4 * t_cnt
+    struct.pack_into("<Q", buf, tex_ids_off + 0, nrm_id)
+    struct.pack_into("<Q", buf, tex_ids_off + 8, opc_id)
+    struct.pack_into("<Q", buf, tex_ids_off + 16, col_id)
+
+    opac_thr = float(spec.get("opacity_threshold", 0.5))
+    var_table_start = 136 + 12 * t_cnt
+    value_area_start = var_table_start + 20 * v_cnt
+    for i in range(v_cnt):
+        _cls, _elems, vid, off, _stride = struct.unpack_from("<5I", buf, var_table_start + 20 * i)
+        at = value_area_start + off
+        if vid == _HD2_VAR_DIRT_GLOBAL_AMOUNT and at + 4 <= len(buf):
+            struct.pack_into("<f", buf, at, 0.0)
+        elif vid == _HD2_VAR_OPACITY_THRESHOLD and at + 4 <= len(buf):
+            struct.pack_into("<f", buf, at, opac_thr)
+
+    return bytes(buf), [
+        (nrm_id, nrm_toc, nrm_gpu),
+        (opc_id, opc_toc, opc_gpu),
+        (col_id, col_toc, col_gpu),
+    ]
+
+
+_HD2_VAR_CLEARCOAT_INTENSITY = 0xB132B95E
+_HD2_VAR_CLEARCOAT_ROUGHNESS = 0x868E1F43
+_HD2_VAR_SUBSURFACE_INTENSITY = 0x38DAE7BD
+_HD2_VAR_MICRO_AO_INTENSITY = 0x6A0B8014
+
+
+def build_hd2_glossy_latex_material_and_textures(
+    mat_id: int,
+    spec: dict[str, object],
+    texconv_exe: Path | None = None,
+    cache_dir: Path | None = None,
+    template_path: Path | None = None,
+) -> tuple[bytes, list[tuple[int, bytes, bytes]]]:
+    """Synthesize a smooth, pattern-free glossy black wet-latex HD2 `advanced.material`
+    with low NAR roughness (`~0.15`), dielectric metallic (`0`), and dual-lobe Clearcoat specular.
+      - slot 2 (`Nar`): smooth normal `(128, 128, 255)` + low roughness alpha (`BC7_UNORM`)
+      - slot 3 (`IlluminateData`): pure dielectric `0` (`BC7_UNORM`)
+      - slot 5 (`AlbedoEmissive`): sleek obsidian base color + alpha `0` (`BC7_UNORM_SRGB`)
+    """
+    tmpl = template_path or (
+        Path(__file__).resolve().parent.parent / "third_party" / "hd2sdk_ce" / "materials" / "advanced.material"
+    )
+    if not tmpl.is_file():
+        raise FileNotFoundError(f"HD2 advanced.material template not found at {tmpl}")
+
+    buf = bytearray(tmpl.read_bytes())
+    t_cnt = struct.unpack_from("<I", buf, 64)[0]
+    v_cnt = struct.unpack_from("<I", buf, 104)[0]
+    if t_cnt <= 5 or len(buf) < 136 + 12 * t_cnt + 20 * v_cnt:
+        raise ValueError(f"Invalid advanced.material template ({len(buf)} bytes)")
+
+    def _tid(suffix: str) -> int:
+        return int.from_bytes(
+            hashlib.blake2b(f"hd2_glossy_latex_{suffix}|{mat_id:016x}".encode("utf-8"), digest_size=8).digest(),
+            "little",
+        )
+
+    rgb = tuple(int(c) for c in spec.get("base_color_rgb", (10, 11, 13)))  # type: ignore[arg-type]
+    rough_u8 = int(np.clip(int(spec.get("roughness_u8", 38)), 10, 255))
+    metal_u8 = int(np.clip(int(spec.get("metallic_u8", 0)), 0, 255))
+    cc_int = float(spec.get("clearcoat_intensity", 0.85))
+    cc_rough = float(spec.get("clearcoat_roughness", 0.10))
+
+    nar_rgba = np.full((64, 64, 4), [128, 128, 255, rough_u8], dtype=np.uint8)
+    met_rgba = np.full((64, 64, 4), [metal_u8, metal_u8, metal_u8, 255], dtype=np.uint8)
+    alb_rgba = np.full((64, 64, 4), [rgb[0], rgb[1], rgb[2], 0], dtype=np.uint8)
+
+    nar_id, met_id, alb_id = _tid("nar"), _tid("met"), _tid("alb")
+    nar_toc, nar_gpu = _encode_rgba_to_hd2_texture(nar_rgba, texconv_exe, cache_dir, f"gl_{mat_id:016x}_nar", srgb=False)
+    met_toc, met_gpu = _encode_rgba_to_hd2_texture(met_rgba, texconv_exe, cache_dir, f"gl_{mat_id:016x}_met", srgb=False)
+    alb_toc, alb_gpu = _encode_rgba_to_hd2_texture(alb_rgba, texconv_exe, cache_dir, f"gl_{mat_id:016x}_alb", srgb=True)
+
+    # Bind slot 2 (Nar), slot 3 (IlluminateData/Metallic), slot 5 (AlbedoEmissive)
+    tid_base = 136 + 4 * t_cnt
+    struct.pack_into("<Q", buf, tid_base + 8 * 2, nar_id)
+    struct.pack_into("<Q", buf, tid_base + 8 * 3, met_id)
+    struct.pack_into("<Q", buf, tid_base + 8 * 5, alb_id)
+
+    var_table_start = 136 + 12 * t_cnt
+    value_area_start = var_table_start + 20 * v_cnt
+    for i in range(v_cnt):
+        _cls, _elems, vid, off, _stride = struct.unpack_from("<5I", buf, var_table_start + 20 * i)
+        at = value_area_start + off
+        if at + 4 > len(buf):
+            continue
+        if vid == _HD2_VAR_CLEARCOAT_INTENSITY:
+            struct.pack_into("<f", buf, at, cc_int)
+        elif vid == _HD2_VAR_CLEARCOAT_ROUGHNESS:
+            struct.pack_into("<f", buf, at, cc_rough)
+        elif vid == _HD2_VAR_SUBSURFACE_INTENSITY:
+            struct.pack_into("<f", buf, at, 0.0)
+        elif vid == _HD2_VAR_MICRO_AO_INTENSITY:
+            struct.pack_into("<f", buf, at, 0.0)
+        elif vid == _HD2_VAR_EMISSIVE_INTENSITY:
+            struct.pack_into("<f", buf, at, 0.0)
+
+    return bytes(buf), [
+        (nar_id, nar_toc, nar_gpu),
+        (met_id, met_toc, met_gpu),
+        (alb_id, alb_toc, alb_gpu),
+    ]
+
+
+def build_hd2_custom_material_and_textures(
+    mat_id: int,
+    spec: dict[str, object],
+    texconv_exe: Path | None = None,
+    cache_dir: Path | None = None,
+) -> tuple[bytes, list[tuple[int, bytes, bytes]]]:
+    """Dispatch `translucent_spec` to `translucent.material`, `alphaclip.material`, or `glossy_latex`."""
+    kind = str(spec.get("kind", "translucent"))
+    if kind == "glossy_latex":
+        return build_hd2_glossy_latex_material_and_textures(
+            mat_id=mat_id, spec=spec, texconv_exe=texconv_exe, cache_dir=cache_dir
+        )
+    if kind == "alphaclip":
+        return build_hd2_alphaclip_material_and_textures(
+            mat_id=mat_id, spec=spec, texconv_exe=texconv_exe, cache_dir=cache_dir
+        )
+    mat_toc, tex_id, tex_toc, tex_gpu = build_hd2_translucent_material_and_texture(
+        mat_id=mat_id, spec=spec, texconv_exe=texconv_exe, cache_dir=cache_dir
+    )
+    return mat_toc, [(tex_id, tex_toc, tex_gpu)]
+
+
+def build_hd2_custom_materials_batch(
+    specs_by_mid: dict[int, dict[str, object]],
+    texconv_exe: Path | None = None,
+    cache_dir: Path | None = None,
+    max_workers: int | None = None,
+) -> dict[int, tuple[bytes, list[tuple[int, bytes, bytes]]]]:
+    """Build multiple HD2 custom `translucent` / `alphaclip` materials & BC7 textures concurrently."""
+    if len(specs_by_mid) <= 1:
+        return {
+            mid: build_hd2_custom_material_and_textures(mid, sp, texconv_exe=texconv_exe, cache_dir=cache_dir)
+            for mid, sp in specs_by_mid.items()
+        }
+    workers = max_workers or min(8, os.cpu_count() or 4, len(specs_by_mid))
+    out: dict[int, tuple[bytes, list[tuple[int, bytes, bytes]]]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {
+            ex.submit(build_hd2_custom_material_and_textures, mid, sp, texconv_exe, cache_dir): mid
+            for mid, sp in specs_by_mid.items()
+        }
+        for fut, mid in futs.items():
+            out[mid] = fut.result()
+    return out

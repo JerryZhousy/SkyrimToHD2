@@ -6,6 +6,7 @@ verification images of BOTH the Source T-pose model and the post-vpk2patch HD2 U
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
@@ -168,17 +169,17 @@ def _render_panel(
             px_s = np.repeat(ix0[sub], counts) + (local % bw_r)
             py_s = np.repeat(iy0[sub], counts) + (local // bw_r)
 
-            sx = px_s.astype(np.float64) + 0.5
-            sy = py_s.astype(np.float64) + 0.5
-            ax, ay = x0[rep_t], y0[rep_t]
-            bx, by = x1[rep_t], y1[rep_t]
-            cx_, cy_ = x2[rep_t], y2[rep_t]
+            sx = px_s.astype(np.float32) + np.float32(0.5)
+            sy = py_s.astype(np.float32) + np.float32(0.5)
+            ax, ay = x0[rep_t].astype(np.float32), y0[rep_t].astype(np.float32)
+            bx, by = x1[rep_t].astype(np.float32), y1[rep_t].astype(np.float32)
+            cx_, cy_ = x2[rep_t].astype(np.float32), y2[rep_t].astype(np.float32)
             denom = (by - cy_) * (ax - cx_) + (cx_ - bx) * (ay - cy_)
-            ok_d = np.abs(denom) > 1e-8
-            safe_d = np.where(ok_d, denom, 1.0)
+            ok_d = np.abs(denom) > 1e-6
+            safe_d = np.where(ok_d, denom, np.float32(1.0))
             w0 = ((by - cy_) * (sx - cx_) + (cx_ - bx) * (sy - cy_)) / safe_d
             w1 = ((cy_ - ay) * (sx - cx_) + (ax - cx_) * (sy - cy_)) / safe_d
-            w2 = 1.0 - w0 - w1
+            w2 = np.float32(1.0) - w0 - w1
             inside = ok_d & (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
             if np.any(inside):
                 pidx = py_s[inside] * width + px_s[inside]
@@ -334,23 +335,29 @@ def render_source_preview_sheet(
 
     w = panel_size
     h = panel_size
-    p_front = _render_panel(verts, tris, tri_cols, "front", w, h, bones=bones, title="Source T-Pose: Front + Rig")
-    p_back = _render_panel(verts, tris, tri_cols, "back", w, h, bones=None, title="Source T-Pose: Back")
-    p_left = _render_panel(verts, tris, tri_cols, "left", w, h, bones=bones, title="Source T-Pose: Side + Rig")
-
     head_bounds = (head_p[0] - 6.8, head_p[0] + 6.8, head_p[2] - 4.2, head_p[2] + 9.4)
-    p_head = _render_panel(verts, tris, tri_cols, "front", w, h, bounds=head_bounds, bones=None, title="Zoom: Face, Makeup & Neck Seam")
-
     arm_umin = min(l_sh[0], l_ha[0]) - 4.0
     arm_umax = max(l_sh[0], l_f2[0]) + 4.0
     arm_z = 0.5 * (l_sh[2] + l_ha[2])
     arm_bounds = (arm_umin, arm_umax, arm_z - 14.0, arm_z + 14.0)
-    p_arm = _render_panel(verts, tris, tri_cols, "front", w, h, bounds=arm_bounds, bones=bones, title="Zoom: Left Arm & Hand (Front)")
-
     hand_cx = 0.5 * (l_ha[0] + l_f2[0])
     hand_cy = -0.5 * (l_ha[1] + l_f2[1])
     hand_bounds = (hand_cx - 7.5, hand_cx + 7.5, hand_cy - 7.5, hand_cy + 7.5)
-    p_hand_top = _render_panel(verts, tris, tri_cols, "top", w, h, bounds=hand_bounds, bones=bones, title="Zoom: Left Hand (Top / Palm-Down Check)")
+
+    panel_specs = [
+        ("front", None, bones, "Source T-Pose: Front + Rig"),
+        ("back", None, None, "Source T-Pose: Back"),
+        ("left", None, bones, "Source T-Pose: Side + Rig"),
+        ("front", head_bounds, None, "Zoom: Face, Makeup & Neck Seam"),
+        ("front", arm_bounds, bones, "Zoom: Left Arm & Hand (Front)"),
+        ("top", hand_bounds, bones, "Zoom: Left Hand (Top / Palm-Down Check)"),
+    ]
+    with ThreadPoolExecutor(max_workers=min(6, len(panel_specs))) as ex:
+        panels = list(ex.map(
+            lambda sp: _render_panel(verts, tris, tri_cols, sp[0], w, h, bounds=sp[1], bones=sp[2], title=sp[3]),
+            panel_specs,
+        ))
+    p_front, p_back, p_left, p_head, p_arm, p_hand_top = panels
 
     sheet = Image.new("RGB", (w * 3, h * 2), (16, 18, 24))
     sheet.paste(p_front, (0, 0))
@@ -405,16 +412,23 @@ def render_hd2_units_preview_sheet(
 
     w = panel_size
     h = panel_size
-    p_front = _render_panel(verts, tris, tri_cols, "front", w, h, coord_mode="hd2", title="HD2 Post-Retarget: Front")
-    p_back = _render_panel(verts, tris, tri_cols, "back", w, h, coord_mode="hd2", title="HD2 Post-Retarget: Back")
-    p_side = _render_panel(verts, tris, tri_cols, "left", w, h, coord_mode="hd2", title="HD2 Post-Retarget: Side")
-
-    # Zoom upper body + arms/hands
     zmax = float(verts[:, 2].max())
     zmin = float(verts[:, 2].min())
     zh = zmax - zmin
     arm_bounds = (-0.65, 0.65, zmin + zh * 0.42, zmax + 0.05)
-    p_arms = _render_panel(verts, tris, tri_cols, "front", w, h, bounds=arm_bounds, coord_mode="hd2", title="HD2 Post-Retarget: Upper Body & Hands")
+
+    panel_specs = [
+        ("front", None, "HD2 Post-Retarget: Front"),
+        ("back", None, "HD2 Post-Retarget: Back"),
+        ("left", None, "HD2 Post-Retarget: Side"),
+        ("front", arm_bounds, "HD2 Post-Retarget: Upper Body & Hands"),
+    ]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        panels = list(ex.map(
+            lambda sp: _render_panel(verts, tris, tri_cols, sp[0], w, h, bounds=sp[1], coord_mode="hd2", title=sp[2]),
+            panel_specs,
+        ))
+    p_front, p_back, p_side, p_arms = panels
 
     sheet = Image.new("RGB", (w * 2, h * 2), (16, 18, 24))
     sheet.paste(p_front, (0, 0))

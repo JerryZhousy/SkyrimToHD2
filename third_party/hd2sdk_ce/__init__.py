@@ -1117,12 +1117,36 @@ class TocManager():
             raise Exception("No patch exists, please create one first")
         self.ActivePatch.AddEntry(Entry, ReloadUI=ReloadUI)
         
-    def AddEntryToPatchID(self, Entry, dest_id, ReloadUI=True) -> TocEntry:
+    def AddEntryToPatchID(self, Entry, dest_id, ReloadUI=True, copy_loaded=True) -> TocEntry:
         if self.ActivePatch == None:
             raise Exception("No patch exists, please create one first")
             
         if Entry != None:
-            PatchEntry = deepcopy(Entry)
+            if copy_loaded:
+                PatchEntry = deepcopy(Entry)
+            else:
+                PatchEntry = TocEntry()
+                PatchEntry.FileID = Entry.FileID
+                PatchEntry.TypeID = Entry.TypeID
+                PatchEntry.TocDataOffset = Entry.TocDataOffset
+                PatchEntry.StreamOffset = Entry.StreamOffset
+                PatchEntry.GpuResourceOffset = Entry.GpuResourceOffset
+                PatchEntry.Unknown1 = Entry.Unknown1
+                PatchEntry.Unknown2 = Entry.Unknown2
+                PatchEntry.TocDataSize = Entry.TocDataSize
+                PatchEntry.StreamSize = Entry.StreamSize
+                PatchEntry.GpuResourceSize = Entry.GpuResourceSize
+                PatchEntry.Unknown3 = Entry.Unknown3
+                PatchEntry.Unknown4 = Entry.Unknown4
+                PatchEntry.EntryIndex = Entry.EntryIndex
+                PatchEntry.TocData = bytearray(Entry.TocData)
+                PatchEntry.GpuData = bytearray(Entry.GpuData)
+                PatchEntry.StreamData = bytearray(Entry.StreamData)
+                PatchEntry.TocData_OLD = bytearray(Entry.TocData_OLD)
+                PatchEntry.GpuData_OLD = bytearray(Entry.GpuData_OLD)
+                PatchEntry.StreamData_OLD = bytearray(Entry.StreamData_OLD)
+                PatchEntry.IsModified = Entry.IsModified
+                PatchEntry.IsCreated = Entry.IsCreated
             PatchEntry.FileID = dest_id
             self.ActivePatch.AddEntry(PatchEntry, override=True, ReloadUI=ReloadUI)
             return PatchEntry
