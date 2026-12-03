@@ -9,7 +9,7 @@ fitting/rigging/serializing the Skyrim outfit meshes in native HD2 space inside 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -1836,57 +1836,17 @@ def _bucket_outfit_parts_smart(
     return [b for b in buckets if b]
 
 
-def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
-    """Execute the full `Existing HD2 Mod Body (Blender Extract) + Skyrim Outfit (Blender Fit)` build."""
-    from .pipeline import BuildReport, _collect_extra_bone_hierarchy, _strip_weight_suffix
-
-    out_dir = Path(cfg.output_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    work_dir = out_dir if cfg.hd2.keep_unpacked else (out_dir / "_work")
-    work_dir.mkdir(parents=True, exist_ok=True)
-
-    warnings: list[str] = []
-    hd2_logs: list[str] = []
-    morphed_sets_log: list[dict[str, Any]] = []
-
-    blender_exe = Path(cfg.paths.blender_exe)
-    if not blender_exe.is_file():
-        raise FileNotFoundError(f"Blender executable not found at {blender_exe}. Set paths.blender_exe or --blender-exe.")
-
-    # 1. Resolve existing HD2 base mod (body patch + material patch + spare armor slots)
-    base_mod = resolve_hd2_base_mod(cfg, cfg.body.base_hd2_mod)
-    hd2_logs.append(f"Resolved base HD2 mod: {base_mod.display_name} ({base_mod.body_patch_path})")
-    hd2_logs.append(
-        f"Base mod units: {len(base_mod.visual_body_units)} visual body, "
-        f"{len(base_mod.helmet_units)} helmet, {len(base_mod.spare_units)} spare slots; "
-        f"detected armor={base_mod.detected_armor_code}"
-    )
-
-    effective_armor = cfg.hd2.ias_armor.strip() or base_mod.detected_armor_code or "DP-8"
-    is_cross_armor = bool(base_mod.detected_armor_code and effective_armor.upper() != base_mod.detected_armor_code.upper())
-    if is_cross_armor:
-        hd2_logs.append(
-            f"Retargeting base mod ({base_mod.detected_armor_code}) onto target armor {effective_armor}."
-        )
-
-    # 2. Load Skyrim reference skeleton, Skyrim 3BA/Erin reference body, and Skyrim outfit NIFs
-    vfs = Mo2Vfs(cfg)
-    skel_path = vfs.resolve_skeleton()
-    skel = SkyrimSkeleton.load(skel_path)
-
-    diff_cache = DiffCache()
-    ref_body_preset = "3ba" if cfg.body.preset.lower() in ("hd2_mod", "none", "") else cfg.body.preset
-    body_bs = resolve_preset(cfg.body.bodyslide_preset, vfs)
-    outfit_bs_spec = cfg.outfit.bodyslide_preset if cfg.outfit.bodyslide_preset else cfg.body.bodyslide_preset
-    outfit_bs = resolve_preset(outfit_bs_spec, vfs)
-
-    # Load Skyrim reference body (`femalebody_1` + `femalehands_1`) as cross-body morph cage
-    ref_cfg = ProjectConfig.from_dict(cfg.to_dict())
-    ref_cfg.body.preset = ref_body_preset
-    ref_vfs = Mo2Vfs(ref_cfg)
-    body_nifs = ref_vfs.resolve_body_nifs()
-    body_slidersets = find_body_slidersets(ref_body_preset, ref_vfs, cfg.paths.erin_mod, cfg.paths.body_3ba_mod, True, True)
-
+def _load_skyrim_reference_shapes(
+    cfg: ProjectConfig,
+    skel: SkyrimSkeleton,
+    body_bs: Any,
+    ref_vfs: Mo2Vfs,
+    body_nifs: dict[str, Path],
+    body_slidersets: dict[str, Any],
+    diff_cache: DiffCache,
+    morphed_sets_log: list[dict[str, Any]],
+) -> list[NifShape]:
+    """Load the Skyrim 3BA/Erin reference body (+ hands/feet) used as the cross-body fit cage."""
     sky_ref_shapes: list[NifShape] = []
     for role in ("body", "hands", "feet"):
         p = body_nifs.get(role)
@@ -1910,8 +1870,19 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
             if len(s.vertices) > 0 and len(s.triangles) > 0:
                 align_shape_to_skeleton(s, skel)
                 sky_ref_shapes.append(s)
+    return sky_ref_shapes
 
-    # Discover & morph Skyrim outfit NIFs (stripping any embedded 3BA body shapes!)
+
+def _load_and_morph_outfit_nifs(
+    cfg: ProjectConfig,
+    vfs: Mo2Vfs,
+    outfit_bs: Any,
+    diff_cache: DiffCache,
+    morphed_sets_log: list[dict[str, Any]],
+) -> tuple[list[tuple[str, NifFile, bool]], bool]:
+    """Discover and BodySlide-morph the Skyrim outfit NIFs; returns `(loaded, has_boots)`."""
+    from .pipeline import _strip_weight_suffix
+
     outfit_parts = vfs.discover_outfit_nifs()
     outfit_slidersets = find_outfit_slidersets(Path(cfg.outfit.mod_dir), preferred_zaps=cfg.outfit.zap_sliders) if cfg.outfit.mod_dir else []
     outfit_ss_by_key: dict[str, SliderSetDef] = {}
@@ -1945,14 +1916,26 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
         if is_boot_part:
             has_boots = True
         outfit_nifs_loaded.append((op.label, nf_o, is_boot_part))
+    return outfit_nifs_loaded, has_boots
 
-    extra_world, extra_parents = _collect_extra_bone_hierarchy([nf for _, nf, _ in outfit_nifs_loaded])
 
-    # Filter shapes & apply outfit color variant / texture overrides
+def _filter_outfit_shapes(
+    cfg: ProjectConfig,
+    vfs: Mo2Vfs,
+    skel: SkyrimSkeleton,
+    outfit_nifs_loaded: list[tuple[str, NifFile, bool]],
+    tex_decoder: TextureDecoder,
+    morphed_sets_log: list[dict[str, Any]],
+    hd2_logs: list[str],
+) -> tuple[list[tuple[str, list[NifShape], bool]], list[NifShape]]:
+    """Filter outfit shapes, apply colour/texture variants, dedupe coplanar overlays.
+
+    Returns `(outfit_part_shapes, boot_foot_ref_shapes)` where the latter holds the embedded
+    arched high-heel feet (`feetShape`) captured as the exact 3D shoe-last reference.
+    """
     excl_shapes = [x.lower() for x in cfg.outfit.exclude_shapes]
     outfit_part_shapes: list[tuple[str, list[NifShape], bool]] = []
     boot_foot_ref_shapes: list[NifShape] = []
-    shared_tex_decoder = TextureDecoder(cfg.paths.texconv, work_dir / "_tex_cache")
     for label, nf, is_boot_part in outfit_nifs_loaded:
         kept_s: list[NifShape] = []
         for s in nf.shapes:
@@ -1986,7 +1969,7 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
                     if rp is None or not rp.is_file():
                         return None
                     try:
-                        return shared_tex_decoder.decode(rp, linear=False)
+                        return tex_decoder.decode(rp, linear=False)
                     except Exception:
                         return None
 
@@ -2001,68 +1984,48 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
 
     if not outfit_part_shapes:
         raise RuntimeError("No Skyrim outfit shapes remained after filtering.")
+    return outfit_part_shapes, boot_foot_ref_shapes
 
-    # 3. Compile Skyrim outfit materials into genuine HD2 Stingray Material + Texture entries
-    shape_to_mat_name, mat_name_to_id, outfit_asset_entries, emissive_patched = _compile_outfit_materials_to_hd2(
-        cfg, vfs, skel, extra_world, extra_parents,
-        [(lbl, shs) for lbl, shs, _ in outfit_part_shapes],
-        work_dir, warnings,
-        decoder=shared_tex_decoder,
-    )
-    hd2_logs.append(
-        f"Compiled {len(mat_name_to_id)} Skyrim outfit HD2 materials "
-        f"({len(outfit_asset_entries)} asset entries, {emissive_patched} HD2 emissive materials activated)."
-    )
 
-    # 4. Pose Sky_Ref_Body and Skyrim outfit shapes onto the base HD2 mod's skeleton
-    hd2_bone_pos = _extract_hd2_bone_positions(cfg, base_mod)
-    fk_ctx = _build_skyrim_to_hd2_bone_transforms(skel, hd2_bone_pos)
+@dataclass
+class _OutfitPayloadStage:
+    """Result of packing every bucketed outfit group into the Blender worker npz payload."""
 
-    # Measure base mod's ground sole Z from foot-bearing visual body units
-    foot_units = [u for u in base_mod.visual_body_units if u.min_z_world < 0.12]
-    base_sole_z = min((u.min_z_world for u in foot_units), default=0.0)
+    npz_payload: dict[str, np.ndarray] = field(default_factory=dict)
+    outfit_group_specs: list[dict[str, Any]] = field(default_factory=list)
+    parts_report: list[dict[str, Any]] = field(default_factory=list)
+    boot_max_z: float = 0.0
+    boot_shared_z_shift: float | None = None
 
-    sky_v_list, sky_f_list, sky_r_list = [], [], []
-    sv_cur = 0
-    for s in sky_ref_shapes:
-        pv, pr = _deform_nif_shape_to_hd2(s, skel, extra_parents, fk_ctx, is_boot=False)
-        sky_v_list.append(pv)
-        sky_f_list.append(s.triangles.astype(np.int32) + sv_cur)
-        sky_r_list.append(pr)
-        sv_cur += len(pv)
-    sky_verts = np.vstack(sky_v_list)
-    sky_faces = np.vstack(sky_f_list)
-    sky_regs = np.concatenate(sky_r_list)
 
-    # Group spare HD2 Unit slots & assign outfit parts
-    slot_groups, template_units = _group_spare_unit_slots(base_mod.spare_units, base_mod.visual_body_units)
-    if not slot_groups:
-        raise RuntimeError(f"Base HD2 mod '{base_mod.display_name}' has 0 spare hidden armor Unit slots.")
+def _build_outfit_group_payload(
+    *,
+    bucketed_parts: list[list[tuple[str, list[NifShape], bool]]],
+    active_slot_groups: list[Any],
+    sky_verts: np.ndarray,
+    sky_faces: np.ndarray,
+    sky_regs: np.ndarray,
+    shape_to_mat_name: dict[int, str],
+    mat_name_to_id: dict[str, int],
+    base_sole_z: float,
+    skel: SkyrimSkeleton,
+    extra_parents: dict[str, str],
+    fk_ctx: Any,
+    boot_foot_ref_shapes: list[NifShape],
+) -> _OutfitPayloadStage:
+    """Deform every bucketed outfit group into HD2 space and pack the npz arrays the worker consumes."""
+    from .pipeline import _strip_weight_suffix
 
-    retarget_plan: dict[str, Any] | None = None
-    active_slot_groups = slot_groups
-    if is_cross_armor:
-        retarget_plan = _plan_cross_armor_retarget(cfg, base_mod, effective_armor, slot_groups)
-        active_slot_groups = retarget_plan["active_src_groups"]
-        hd2_logs.append(
-            f"Cross-armor slot plan ({base_mod.detected_armor_code} -> {effective_armor}): "
-            f"{len(active_slot_groups)} active outfit slot groups, "
-            f"{len(retarget_plan['extra_dummy_hexes'])} hidden closure units."
-        )
-
-    bucketed_parts = _bucket_outfit_parts_smart(outfit_part_shapes, active_slot_groups)
-    # Match active_slot_groups length to non-empty buckets
-    active_slot_groups = active_slot_groups[: len(bucketed_parts)]
-
+    stage = _OutfitPayloadStage()
     npz_payload: dict[str, np.ndarray] = {
         "sky_verts": sky_verts,
         "sky_faces": sky_faces,
         "sky_regs": sky_regs,
     }
     outfit_group_specs: list[dict[str, Any]] = []
+    parts_report: list[dict[str, Any]] = []
     boot_max_z = 0.0
     boot_shared_z_shift: float | None = None
-    parts_report: list[dict[str, Any]] = []
 
     for gi, bucket in enumerate(bucketed_parts):
         gv_list, gf_list, guv_list, greg_list, gmi_list = [], [], [], [], []
@@ -2187,6 +2150,154 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
             bfc += len(bpv)
         npz_payload["boot_foot_verts"] = np.vstack(bf_v_list)
         npz_payload["boot_foot_faces"] = np.vstack(bf_f_list)
+
+    stage.npz_payload = npz_payload
+    stage.outfit_group_specs = outfit_group_specs
+    stage.parts_report = parts_report
+    stage.boot_max_z = boot_max_z
+    stage.boot_shared_z_shift = boot_shared_z_shift
+    return stage
+
+
+def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
+    """Execute the full `Existing HD2 Mod Body (Blender Extract) + Skyrim Outfit (Blender Fit)` build."""
+    from .pipeline import BuildReport, _collect_extra_bone_hierarchy, _strip_weight_suffix
+
+    out_dir = Path(cfg.output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = out_dir if cfg.hd2.keep_unpacked else (out_dir / "_work")
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    warnings: list[str] = []
+    hd2_logs: list[str] = []
+    morphed_sets_log: list[dict[str, Any]] = []
+
+    blender_exe = Path(cfg.paths.blender_exe)
+    if not blender_exe.is_file():
+        raise FileNotFoundError(f"Blender executable not found at {blender_exe}. Set paths.blender_exe or --blender-exe.")
+
+    # 1. Resolve existing HD2 base mod (body patch + material patch + spare armor slots)
+    base_mod = resolve_hd2_base_mod(cfg, cfg.body.base_hd2_mod)
+    hd2_logs.append(f"Resolved base HD2 mod: {base_mod.display_name} ({base_mod.body_patch_path})")
+    hd2_logs.append(
+        f"Base mod units: {len(base_mod.visual_body_units)} visual body, "
+        f"{len(base_mod.helmet_units)} helmet, {len(base_mod.spare_units)} spare slots; "
+        f"detected armor={base_mod.detected_armor_code}"
+    )
+
+    effective_armor = cfg.hd2.ias_armor.strip() or base_mod.detected_armor_code or "DP-8"
+    is_cross_armor = bool(base_mod.detected_armor_code and effective_armor.upper() != base_mod.detected_armor_code.upper())
+    if is_cross_armor:
+        hd2_logs.append(
+            f"Retargeting base mod ({base_mod.detected_armor_code}) onto target armor {effective_armor}."
+        )
+
+    # 2. Load Skyrim reference skeleton, Skyrim 3BA/Erin reference body, and Skyrim outfit NIFs
+    vfs = Mo2Vfs(cfg)
+    skel_path = vfs.resolve_skeleton()
+    skel = SkyrimSkeleton.load(skel_path)
+
+    diff_cache = DiffCache()
+    ref_body_preset = "3ba" if cfg.body.preset.lower() in ("hd2_mod", "none", "") else cfg.body.preset
+    body_bs = resolve_preset(cfg.body.bodyslide_preset, vfs)
+    outfit_bs_spec = cfg.outfit.bodyslide_preset if cfg.outfit.bodyslide_preset else cfg.body.bodyslide_preset
+    outfit_bs = resolve_preset(outfit_bs_spec, vfs)
+
+    # Load Skyrim reference body (`femalebody_1` + `femalehands_1`) as cross-body morph cage
+    ref_cfg = ProjectConfig.from_dict(cfg.to_dict())
+    ref_cfg.body.preset = ref_body_preset
+    ref_vfs = Mo2Vfs(ref_cfg)
+    body_nifs = ref_vfs.resolve_body_nifs()
+    body_slidersets = find_body_slidersets(ref_body_preset, ref_vfs, cfg.paths.erin_mod, cfg.paths.body_3ba_mod, True, True)
+
+    sky_ref_shapes = _load_skyrim_reference_shapes(
+        cfg, skel, body_bs, ref_vfs, body_nifs, body_slidersets, diff_cache, morphed_sets_log,
+    )
+
+    # Discover & morph Skyrim outfit NIFs (stripping any embedded 3BA body shapes!)
+    outfit_nifs_loaded, has_boots = _load_and_morph_outfit_nifs(
+        cfg, vfs, outfit_bs, diff_cache, morphed_sets_log,
+    )
+
+    extra_world, extra_parents = _collect_extra_bone_hierarchy([nf for _, nf, _ in outfit_nifs_loaded])
+
+    # Filter shapes & apply outfit color variant / texture overrides
+    shared_tex_decoder = TextureDecoder(cfg.paths.texconv, work_dir / "_tex_cache")
+    outfit_part_shapes, boot_foot_ref_shapes = _filter_outfit_shapes(
+        cfg, vfs, skel, outfit_nifs_loaded, shared_tex_decoder, morphed_sets_log, hd2_logs,
+    )
+
+    # 3. Compile Skyrim outfit materials into genuine HD2 Stingray Material + Texture entries
+    shape_to_mat_name, mat_name_to_id, outfit_asset_entries, emissive_patched = _compile_outfit_materials_to_hd2(
+        cfg, vfs, skel, extra_world, extra_parents,
+        [(lbl, shs) for lbl, shs, _ in outfit_part_shapes],
+        work_dir, warnings,
+        decoder=shared_tex_decoder,
+    )
+    hd2_logs.append(
+        f"Compiled {len(mat_name_to_id)} Skyrim outfit HD2 materials "
+        f"({len(outfit_asset_entries)} asset entries, {emissive_patched} HD2 emissive materials activated)."
+    )
+
+    # 4. Pose Sky_Ref_Body and Skyrim outfit shapes onto the base HD2 mod's skeleton
+    hd2_bone_pos = _extract_hd2_bone_positions(cfg, base_mod)
+    fk_ctx = _build_skyrim_to_hd2_bone_transforms(skel, hd2_bone_pos)
+
+    # Measure base mod's ground sole Z from foot-bearing visual body units
+    foot_units = [u for u in base_mod.visual_body_units if u.min_z_world < 0.12]
+    base_sole_z = min((u.min_z_world for u in foot_units), default=0.0)
+
+    sky_v_list, sky_f_list, sky_r_list = [], [], []
+    sv_cur = 0
+    for s in sky_ref_shapes:
+        pv, pr = _deform_nif_shape_to_hd2(s, skel, extra_parents, fk_ctx, is_boot=False)
+        sky_v_list.append(pv)
+        sky_f_list.append(s.triangles.astype(np.int32) + sv_cur)
+        sky_r_list.append(pr)
+        sv_cur += len(pv)
+    sky_verts = np.vstack(sky_v_list)
+    sky_faces = np.vstack(sky_f_list)
+    sky_regs = np.concatenate(sky_r_list)
+
+    # Group spare HD2 Unit slots & assign outfit parts
+    slot_groups, template_units = _group_spare_unit_slots(base_mod.spare_units, base_mod.visual_body_units)
+    if not slot_groups:
+        raise RuntimeError(f"Base HD2 mod '{base_mod.display_name}' has 0 spare hidden armor Unit slots.")
+
+    retarget_plan: dict[str, Any] | None = None
+    active_slot_groups = slot_groups
+    if is_cross_armor:
+        retarget_plan = _plan_cross_armor_retarget(cfg, base_mod, effective_armor, slot_groups)
+        active_slot_groups = retarget_plan["active_src_groups"]
+        hd2_logs.append(
+            f"Cross-armor slot plan ({base_mod.detected_armor_code} -> {effective_armor}): "
+            f"{len(active_slot_groups)} active outfit slot groups, "
+            f"{len(retarget_plan['extra_dummy_hexes'])} hidden closure units."
+        )
+
+    bucketed_parts = _bucket_outfit_parts_smart(outfit_part_shapes, active_slot_groups)
+    # Match active_slot_groups length to non-empty buckets
+    active_slot_groups = active_slot_groups[: len(bucketed_parts)]
+
+    payload_stage = _build_outfit_group_payload(
+        bucketed_parts=bucketed_parts,
+        active_slot_groups=active_slot_groups,
+        sky_verts=sky_verts,
+        sky_faces=sky_faces,
+        sky_regs=sky_regs,
+        shape_to_mat_name=shape_to_mat_name,
+        mat_name_to_id=mat_name_to_id,
+        base_sole_z=base_sole_z,
+        skel=skel,
+        extra_parents=extra_parents,
+        fk_ctx=fk_ctx,
+        boot_foot_ref_shapes=boot_foot_ref_shapes,
+    )
+    npz_payload = payload_stage.npz_payload
+    outfit_group_specs = payload_stage.outfit_group_specs
+    parts_report = payload_stage.parts_report
+    boot_max_z = payload_stage.boot_max_z
+    boot_shared_z_shift = payload_stage.boot_shared_z_shift
 
     # Choose canonical non-overlapping visual body units for extraction (`Stocky` + `Any`, or `Slim` if no `Stocky`)
     stocky_slots_seen = {(u.slot, u.piece_type) for u in base_mod.visual_body_units if u.body_type == "Stocky"}
