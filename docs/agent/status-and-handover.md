@@ -95,6 +95,7 @@ HD2ModManager\mods 现成角色 (-本体 + -材质包/-material) + MO2 天际服
 
 | 日期 | 涉及文件 | 摘要 |
 | --- | --- | --- |
+| 2026-12-03 | `materials.py` | `compile_shape_material` 741 → 501 行：抽出 `_resolve_diffuse_and_tints`（阶段 1-5）、`_resolve_alpha_mode`（阶段 6）、`_composite_coplanar_overlays`（阶段 6B）、`_build_vmt_text`（阶段 9）与 `_DiffuseStage`/`_AlphaStage`/`_OverlayStage` 三个 dataclass；路线 A 19 个材质与基线 `materials` 数组（名称/贴图集/诊断串）逐字节一致，EvilFall 重建材质数与名称、几何、IAS 校验全一致 |
 | 2026-12-03 | `pipeline.py`, `hd2_bridge.py`, `materials.py`, `skeleton.py`, `joint_reweight.py`, `THIRD_PARTY_NOTICES.md`, `.gitignore` | 仓库卫生清理（`joint_reweight.py` 纳入版本控制、个人配置入 `.gitignore`、删死函数与未用 import、补第三方许可声明）+ `run_pipeline` 639 → 215 行按阶段拆分；路线 A 重建与基线逐项一致，IAS DLL 与 `hd2mod import inspect` 全通 |
 | 2026-12-01 | `blender_worker.py` | 修 Cat Walker 封闭绑带高跟靴脚趾/小腿穿袜穿靴三处根因（`delta_calf` 夹紧、`s_out` 符号反转、脚腔径向护栏） |
 | 2026-12-01 | `materials.py`, `config.py`, `bodyslide.py`, `hd2_base_mod.py`, `blender_worker.py` | Cat Walker 跨护甲重映射 `O-3 → UF-16`、Zap 剔除水平挂带、`DXT5` 非 DX10 DDS 头解包修复 |

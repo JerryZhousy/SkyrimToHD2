@@ -25,7 +25,7 @@ from PIL import Image, ImageFilter
 
 from .config import ProjectConfig
 from .mo2 import Mo2Vfs
-from .nif_reader import NifShape, _compute_vertex_normals
+from .nif_reader import NifShape, NifShader, _compute_vertex_normals
 
 # DXGI formats carrying explicit sRGB transfer function (preserve stored sRGB bytes when linear=False)
 _SRGB_DXGI_FORMATS: frozenset[int] = frozenset({29, 72, 75, 78, 91, 93, 99})
@@ -92,6 +92,51 @@ def encode_vtf_rgba8888(rgba: np.ndarray) -> bytes:
     struct.pack_into("<H", hdr, 63, 1)  # depth = 1
     return bytes(hdr) + np.ascontiguousarray(rgba).tobytes()
 
+
+@dataclass
+class _DiffuseStage:
+    """Output of stages 1-5 (diffuse decode + facetint + all tints)."""
+
+    diff_rgba: np.ndarray | None = None
+    diff_path: Path | None = None
+    is_eye_shape: bool = False
+    is_lash_shape: bool = False
+    is_face: bool = False
+    skin_tint_key: object = None
+    hair_tint_key: object = None
+    vc_tint_key: object = None
+    diag: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _AlphaStage:
+    """Output of stage 6 (alpha mode resolution)."""
+
+    diff_rgba: np.ndarray | None = None
+    orig_alpha_u8: np.ndarray | None = None
+    is_brow_shape: bool = False
+    is_hairline_cap: bool = False
+    is_special_alpha: bool = False
+    wants_alpha: bool = False
+    is_semi_transparent: bool = False
+    alpha_ref: float = 0.5
+    low_frac: float = 0.0
+    samp_min_a: int = 255
+    samp_p50_a: float = 255.0
+    samp_rgb_mean: tuple[float, float, float] | None = None
+    samp_rgb_std: float = 255.0
+    diag: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _OverlayStage:
+    """Output of stage 6B (coplanar decal / emissive overlay compositing)."""
+
+    diff_rgba: np.ndarray | None = None
+    merged_glow_mask: np.ndarray | None = None
+    merged_emissive_rgb: tuple[float, float, float] | None = None
+    merged_emissive_mult: float = 0.0
+    diag: list[str] = field(default_factory=list)
 
 @dataclass
 class CompiledMaterial:
@@ -671,16 +716,11 @@ class MaterialCompiler:
         self._used_names.add(out)
         return out
 
-    def compile_shape_material(
-        self,
-        shape: NifShape,
-        role_prefix: str,
-        dedup_extra: object = None,
-    ) -> CompiledMaterial:
-        diag: list[str] = []
-        textures: dict[str, bytes] = {}
-        sh = shape.shader
+    def _resolve_diffuse_and_tints(self, shape: NifShape, role_prefix: str, sh: NifShader) -> _DiffuseStage:
+        """Stages 1-5: resolve and decode the diffuse map, then bake facetint and every tint into it."""
         mcfg = self.cfg.materials
+        stage = _DiffuseStage()
+        diag = stage.diag
 
         # 1. Resolve & decode diffuse texture (with Erin skin override for Erin body/hands/feet & eye fallback!)
         raw_diff_rel = sh.diffuse_path
@@ -771,7 +811,32 @@ class MaterialCompiler:
                 diff_rgba[:, :, :3] = np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8)
                 diag.append(f"baked vertex color mean={tuple(round(float(x), 2) for x in mean_vc)}")
 
-        # 6. Determine alpha mode cleanly from BOTH NiAlphaProperty AND actual alpha pixels!
+        stage.diff_rgba = diff_rgba
+        stage.diff_path = diff_path
+        stage.is_eye_shape = is_eye_shape
+        stage.is_lash_shape = is_lash_shape
+        stage.is_face = is_face
+        stage.skin_tint_key = skin_tint_key
+        stage.hair_tint_key = hair_tint_key
+        stage.vc_tint_key = vc_tint_key
+        return stage
+
+    def _resolve_alpha_mode(
+        self,
+        shape: NifShape,
+        role_prefix: str,
+        sh: NifShader,
+        diff_rgba: np.ndarray,
+        *,
+        is_eye_shape: bool,
+        is_lash_shape: bool,
+        is_face: bool,
+    ) -> _AlphaStage:
+        """Stage 6: decide opaque / alpha-test / semi-transparent from NiAlphaProperty plus real pixels."""
+        mcfg = self.cfg.materials
+        stage = _AlphaStage()
+        diag = stage.diag
+
         is_brow_shape = ("brow" in role_prefix.lower() or "brow" in shape.name.lower()) and not is_eye_shape
         is_hairline_cap = shape.name.lower() in ("hl", "hairline") or (
             "_hair_" in role_prefix.lower() and shape.name.lower().startswith("hl")
@@ -846,74 +911,34 @@ class MaterialCompiler:
         else:
             diff_rgba[:, :, 3] = 255
 
-        # Check compiled-material deduplication cache before running overlays, VTF packing, and normal stats!
-        norm_rel = sh.normal_path
-        is_msn = sh.is_model_space_normal or ("_msn." in norm_rel.lower())
-        is_anime_erin_face = is_face and (
-            "erin" in shape.name.lower()
-            or "erin" in (norm_rel or "").lower()
-            or "erin" in (sh.diffuse_path or "").lower()
-            or self.use_erin_skin
-        )
-        norm_path_resolved = self.vfs.resolve(norm_rel) if norm_rel else None
-        glow_path_resolved = self.vfs.resolve(sh.glow_or_sk_path) if sh.glow_or_sk_path else None
-        overlays_key = tuple(
-            (
-                str(ov.get("diffuse_path") or "").lower(),
-                str(ov.get("glow_path") or "").lower(),
-                bool(ov.get("is_glow_pass", False)),
-                bool(ov.get("has_alpha_test", False)),
-                tuple(round(float(c), 3) for c in ov.get("emissive_color", (0.0, 0.0, 0.0))),
-                round(float(ov.get("emissive_mult", 0.0)), 3),
-            )
-            for ov in sh.emissive_overlays
-        )
-        dedup_key = (
-            str(diff_path.resolve()).lower() if diff_path else None,
-            str(norm_path_resolved.resolve()).lower() if norm_path_resolved else None,
-            str(glow_path_resolved.resolve()).lower() if glow_path_resolved else None,
-            sh.shader_type,
-            bool(sh.has_alpha_test),
-            bool(sh.has_alpha_blend),
-            int(sh.alpha_threshold),
-            round(float(sh.alpha), 3),
-            bool(sh.is_double_sided),
-            bool(is_msn),
-            bool(is_face),
-            bool(is_anime_erin_face),
-            bool(is_eye_shape),
-            bool(is_lash_shape),
-            bool(is_brow_shape),
-            bool(is_hairline_cap),
-            skin_tint_key,
-            hair_tint_key,
-            vc_tint_key,
-            bool(wants_alpha),
-            bool(is_semi_transparent),
-            round(float(alpha_ref), 4),
-            int(samp_min_a),
-            round(float(samp_p50_a), 1),
-            tuple(round(x, 3) for x in samp_rgb_mean) if samp_rgb_mean is not None else None,
-            round(float(samp_rgb_std), 2),
-            round(float(sh.emissive_mult), 3),
-            tuple(round(float(c), 3) for c in sh.emissive_color),
-            overlays_key,
-            dedup_extra,
-        )
-        # Never dedup MSN-to-TSN face meshes because per-shape vertex normals bake into TSN
-        can_dedup = not (is_msn and is_face and not is_anime_erin_face and mcfg.include_normal_maps and mcfg.convert_msn_to_tsn)
-        if can_dedup:
-            cached_cm = self._compiled_cache.get(dedup_key)
-            if cached_cm is not None:
-                return cached_cm
+        stage.diff_rgba = diff_rgba
+        stage.orig_alpha_u8 = orig_alpha_u8
+        stage.is_brow_shape = is_brow_shape
+        stage.is_hairline_cap = is_hairline_cap
+        stage.is_special_alpha = is_special_alpha
+        stage.wants_alpha = wants_alpha
+        stage.is_semi_transparent = is_semi_transparent
+        stage.alpha_ref = float(alpha_ref)
+        stage.low_frac = low_frac
+        stage.samp_min_a = samp_min_a
+        stage.samp_p50_a = samp_p50_a
+        stage.samp_rgb_mean = samp_rgb_mean
+        stage.samp_rgb_std = samp_rgb_std
+        return stage
 
-        mat_name = self._unique_name(f"{role_prefix}_{shape.name}")
+    def _composite_coplanar_overlays(
+        self,
+        sh: NifShader,
+        diff_rgba: np.ndarray,
+        *,
+        is_eye_shape: bool,
+        wants_alpha: bool,
+        is_translucent_net: bool,
+    ) -> _OverlayStage:
+        """Stage 6B: composite merged coplanar decal / emissive overlays onto the base diffuse."""
+        stage = _OverlayStage(diff_rgba=diff_rgba)
+        diag = stage.diag
 
-        is_translucent_net = shape.name.endswith("__net") or any(
-            isinstance(ov, dict) and ov.get("kind") == "translucent_net" for ov in (sh.emissive_overlays or [])
-        )
-        is_sheer_weave_cup = shape.name.endswith("__sheer")
-        # 6B. Composite merged coplanar decal / emissive overlays (deduplicated from Z-fighting shells!)
         merged_glow_mask: np.ndarray | None = None
         merged_emissive_rgb: tuple[float, float, float] | None = None
         merged_emissive_mult: float = 0.0
@@ -1019,6 +1044,170 @@ class MaterialCompiler:
                             tinted /= pk
                             merged_emissive_rgb = (float(tinted[0]), float(tinted[1]), float(tinted[2]))
 
+        stage.merged_glow_mask = merged_glow_mask
+        stage.merged_emissive_rgb = merged_emissive_rgb
+        stage.merged_emissive_mult = merged_emissive_mult
+        return stage
+
+    def _build_vmt_text(
+        self,
+        *,
+        diff_stem: str,
+        bump_stem: str | None,
+        glow_stem: str | None,
+        wants_alpha: bool,
+        alpha_ref: float,
+        is_semi_transparent: bool,
+        is_double_sided: bool,
+        use_uniform_selfillum: bool,
+    ) -> str:
+        """Stage 9: build VMT text tailored to HD2ModManager's SourceMaterialConverter & VmtDocument."""
+        base_vtf_ref = f"models/{self.model_folder}/{diff_stem}"
+        lines = [
+            '"VertexLitGeneric"',
+            "{",
+            f'    "$basetexture" "{base_vtf_ref}"',
+        ]
+        if bump_stem is not None:
+            lines.append(f'    "$bumpmap" "models/{self.model_folder}/{bump_stem}"')
+        if wants_alpha:
+            lines.append('    "$alphatest" "1"')
+            lines.append(f'    "$alphatestreference" "{alpha_ref:.3f}"')
+            if is_semi_transparent:
+                lines.append('    "$allowalphatocoverage" "1"')
+            lines.append('    "$nocull" "1"')
+        elif is_double_sided:
+            lines.append('    "$nocull" "1"')
+        if glow_stem is not None:
+            lines.append('    "$selfillum" "1"')
+            lines.append(f'    "$selfillummask" "models/{self.model_folder}/{glow_stem}"')
+        elif use_uniform_selfillum:
+            lines.append('    "$selfillum" "1"')
+        lines.append("}")
+        return "\n".join(lines) + "\n"
+
+    def compile_shape_material(
+        self,
+        shape: NifShape,
+        role_prefix: str,
+        dedup_extra: object = None,
+    ) -> CompiledMaterial:
+        diag: list[str] = []
+        textures: dict[str, bytes] = {}
+        sh = shape.shader
+        mcfg = self.cfg.materials
+
+        # 1-5. Resolve/decode diffuse, bake FaceGen facetint, then hair/skin/vertex-color tints
+        diffuse_stage = self._resolve_diffuse_and_tints(shape, role_prefix, sh)
+        diff_rgba = diffuse_stage.diff_rgba
+        diff_path = diffuse_stage.diff_path
+        is_eye_shape = diffuse_stage.is_eye_shape
+        is_lash_shape = diffuse_stage.is_lash_shape
+        is_face = diffuse_stage.is_face
+        skin_tint_key = diffuse_stage.skin_tint_key
+        hair_tint_key = diffuse_stage.hair_tint_key
+        vc_tint_key = diffuse_stage.vc_tint_key
+        diag.extend(diffuse_stage.diag)
+        # 6. Determine alpha mode cleanly from BOTH NiAlphaProperty AND actual alpha pixels!
+        alpha_stage = self._resolve_alpha_mode(
+            shape, role_prefix, sh, diff_rgba,
+            is_eye_shape=is_eye_shape,
+            is_lash_shape=is_lash_shape,
+            is_face=is_face,
+        )
+        diff_rgba = alpha_stage.diff_rgba
+        diag.extend(alpha_stage.diag)
+        orig_alpha_u8 = alpha_stage.orig_alpha_u8
+        is_brow_shape = alpha_stage.is_brow_shape
+        is_hairline_cap = alpha_stage.is_hairline_cap
+        is_special_alpha = alpha_stage.is_special_alpha
+        wants_alpha = alpha_stage.wants_alpha
+        is_semi_transparent = alpha_stage.is_semi_transparent
+        alpha_ref = alpha_stage.alpha_ref
+        low_frac = alpha_stage.low_frac
+        samp_min_a = alpha_stage.samp_min_a
+        samp_p50_a = alpha_stage.samp_p50_a
+        samp_rgb_mean = alpha_stage.samp_rgb_mean
+        samp_rgb_std = alpha_stage.samp_rgb_std
+        # Check compiled-material deduplication cache before running overlays, VTF packing, and normal stats!
+        norm_rel = sh.normal_path
+        is_msn = sh.is_model_space_normal or ("_msn." in norm_rel.lower())
+        is_anime_erin_face = is_face and (
+            "erin" in shape.name.lower()
+            or "erin" in (norm_rel or "").lower()
+            or "erin" in (sh.diffuse_path or "").lower()
+            or self.use_erin_skin
+        )
+        norm_path_resolved = self.vfs.resolve(norm_rel) if norm_rel else None
+        glow_path_resolved = self.vfs.resolve(sh.glow_or_sk_path) if sh.glow_or_sk_path else None
+        overlays_key = tuple(
+            (
+                str(ov.get("diffuse_path") or "").lower(),
+                str(ov.get("glow_path") or "").lower(),
+                bool(ov.get("is_glow_pass", False)),
+                bool(ov.get("has_alpha_test", False)),
+                tuple(round(float(c), 3) for c in ov.get("emissive_color", (0.0, 0.0, 0.0))),
+                round(float(ov.get("emissive_mult", 0.0)), 3),
+            )
+            for ov in sh.emissive_overlays
+        )
+        dedup_key = (
+            str(diff_path.resolve()).lower() if diff_path else None,
+            str(norm_path_resolved.resolve()).lower() if norm_path_resolved else None,
+            str(glow_path_resolved.resolve()).lower() if glow_path_resolved else None,
+            sh.shader_type,
+            bool(sh.has_alpha_test),
+            bool(sh.has_alpha_blend),
+            int(sh.alpha_threshold),
+            round(float(sh.alpha), 3),
+            bool(sh.is_double_sided),
+            bool(is_msn),
+            bool(is_face),
+            bool(is_anime_erin_face),
+            bool(is_eye_shape),
+            bool(is_lash_shape),
+            bool(is_brow_shape),
+            bool(is_hairline_cap),
+            skin_tint_key,
+            hair_tint_key,
+            vc_tint_key,
+            bool(wants_alpha),
+            bool(is_semi_transparent),
+            round(float(alpha_ref), 4),
+            int(samp_min_a),
+            round(float(samp_p50_a), 1),
+            tuple(round(x, 3) for x in samp_rgb_mean) if samp_rgb_mean is not None else None,
+            round(float(samp_rgb_std), 2),
+            round(float(sh.emissive_mult), 3),
+            tuple(round(float(c), 3) for c in sh.emissive_color),
+            overlays_key,
+            dedup_extra,
+        )
+        # Never dedup MSN-to-TSN face meshes because per-shape vertex normals bake into TSN
+        can_dedup = not (is_msn and is_face and not is_anime_erin_face and mcfg.include_normal_maps and mcfg.convert_msn_to_tsn)
+        if can_dedup:
+            cached_cm = self._compiled_cache.get(dedup_key)
+            if cached_cm is not None:
+                return cached_cm
+
+        mat_name = self._unique_name(f"{role_prefix}_{shape.name}")
+
+        is_translucent_net = shape.name.endswith("__net") or any(
+            isinstance(ov, dict) and ov.get("kind") == "translucent_net" for ov in (sh.emissive_overlays or [])
+        )
+        is_sheer_weave_cup = shape.name.endswith("__sheer")
+        # 6B. Composite merged coplanar decal / emissive overlays (deduplicated from Z-fighting shells!)
+        overlay_stage = self._composite_coplanar_overlays(
+            sh, diff_rgba,
+            is_eye_shape=is_eye_shape,
+            wants_alpha=wants_alpha,
+            is_translucent_net=is_translucent_net,
+        )
+        diff_rgba = overlay_stage.diff_rgba
+        diag.extend(overlay_stage.diag)
+        merged_glow_mask = overlay_stage.merged_glow_mask
+        merged_emissive_rgb = overlay_stage.merged_emissive_rgb
+        merged_emissive_mult = overlay_stage.merged_emissive_mult
         # For split uniform dark sheer-bodysuit islands (`__sheer`, e.g. `EFR_MainSuit.t__sheer`),
         # HD2's glass-visor `translucent.material` makes near-black fabric 100% invisible! Synthesize
         # a completely smooth, pattern-free glossy jet-black wet-latex `advanced.material` (low roughness
@@ -1375,30 +1564,16 @@ class MaterialCompiler:
             )
 
         # 9. Build VMT text tailored to HD2ModManager's SourceMaterialConverter & VmtDocument!
-        base_vtf_ref = f"models/{self.model_folder}/{diff_stem}"
-        lines = [
-            '"VertexLitGeneric"',
-            "{",
-            f'    "$basetexture" "{base_vtf_ref}"',
-        ]
-        if bump_stem is not None:
-            lines.append(f'    "$bumpmap" "models/{self.model_folder}/{bump_stem}"')
-        if wants_alpha:
-            lines.append('    "$alphatest" "1"')
-            lines.append(f'    "$alphatestreference" "{alpha_ref:.3f}"')
-            if is_semi_transparent:
-                lines.append('    "$allowalphatocoverage" "1"')
-            lines.append('    "$nocull" "1"')
-        elif sh.is_double_sided:
-            lines.append('    "$nocull" "1"')
-        if glow_stem is not None:
-            lines.append('    "$selfillum" "1"')
-            lines.append(f'    "$selfillummask" "models/{self.model_folder}/{glow_stem}"')
-        elif use_uniform_selfillum:
-            lines.append('    "$selfillum" "1"')
-        lines.append("}")
-        vmt_text = "\n".join(lines) + "\n"
-
+        vmt_text = self._build_vmt_text(
+            diff_stem=diff_stem,
+            bump_stem=bump_stem,
+            glow_stem=glow_stem,
+            wants_alpha=wants_alpha,
+            alpha_ref=alpha_ref,
+            is_semi_transparent=is_semi_transparent,
+            is_double_sided=sh.is_double_sided,
+            use_uniform_selfillum=use_uniform_selfillum,
+        )
         compiled_out = CompiledMaterial(
             name=mat_name,
             vmt_text=vmt_text,
