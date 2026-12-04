@@ -19,12 +19,45 @@ import numpy as np
 from .materials import CompiledMaterial
 from .skeleton import RetargetedPart, SourceBoneSpec
 
+try:
+    import meshopt as _meshopt  # type: ignore
+except ImportError:
+    _meshopt = None
 
 _MAX_CHUNK_VERTS = 60000
 
 
+def _optimize_part_mesh_cache(part: RetargetedPart) -> RetargetedPart:
+    """Reorder triangles & vertices for GPU vertex-cache / fetch locality via meshopt (no winding flip)."""
+    if _meshopt is None or len(part.triangles) == 0 or len(part.vertices) == 0:
+        return part
+    try:
+        tris_u32 = np.ascontiguousarray(part.triangles, dtype=np.uint32)
+        new_tris, remap, used = _meshopt.reorder_mesh(tris_u32, triangles=True, optsize=False)
+        if used <= 0 or len(new_tris) != len(part.triangles) * 3:
+            return part
+        used_mask = remap < used
+        inv = np.empty(used, dtype=np.int64)
+        inv[remap[used_mask]] = np.flatnonzero(used_mask)
+        return RetargetedPart(
+            name=part.name,
+            material_key=part.material_key,
+            vertices=part.vertices[inv],
+            normals=part.normals[inv],
+            uvs=part.uvs[inv],
+            triangles=np.asarray(new_tris, dtype=np.int32).reshape(-1, 3),
+            bone_indices=part.bone_indices[inv],
+            bone_weights=part.bone_weights[inv],
+            toggleable=part.toggleable,
+            source_shape=part.source_shape,
+        )
+    except Exception:
+        return part
+
+
 def _split_part_chunks(part: RetargetedPart) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """Ensure each Source mesh/strip-group has <= 60,000 vertices (VTX uses uint16 indices)."""
+    part = _optimize_part_mesh_cache(part)
     n_v = len(part.vertices)
     if n_v <= _MAX_CHUNK_VERTS:
         return [(part.vertices, part.normals, part.uvs, part.triangles, part.bone_indices, part.bone_weights)]

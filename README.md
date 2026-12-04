@@ -36,6 +36,8 @@
 
 ```powershell
 pip install -e .
+# 可选：安装内存 DDS 解码与 BSA/ESP 加速包（imagecodecs + bethkit）
+pip install -e ".[fast]"
 ```
 
 ### 外部工具与路径配置
@@ -45,7 +47,7 @@ pip install -e .
 | 组件 | 环境变量 | 用途 |
 | --- | --- | --- |
 | MO2 根目录 | `SKYRIM_TO_HD2_MO2_ROOT` | 读取当前 profile 的 `modlist.txt` 虚拟文件系统与 `overwrite` |
-| HD2ModManager | `SKYRIM_TO_HD2_HD2_MANAGER_ROOT` | 调用 `bin\hd2mod.exe`、`texconv.exe` 与 `tools\hd2unit.py` |
+| HD2ModManager | `SKYRIM_TO_HD2_HD2_MANAGER_ROOT` | 调用 `bin\hd2mod.exe` 与 `texconv.exe` |
 | HD2 角色模组库 | `SKYRIM_TO_HD2_HD2_MODS_LIBRARY` | `hd2_mod` 路线扫描现成角色 `-本体` 与 `-材质包` |
 | Blender | `SKYRIM_TO_HD2_BLENDER_EXE` | `hd2_mod` 路线无头运行 `blender_worker.py` + `third_party\hd2sdk_ce` |
 | Helldivers 2 数据目录 | `SKYRIM_TO_HD2_HD2_GAME_DATA` | 查询目标原版护甲归档 Unit ID 与资产闭包 |

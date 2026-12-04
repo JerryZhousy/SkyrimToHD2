@@ -548,37 +548,30 @@ def _load_facegen_sliders_and_tris(
         except OSError:
             pass
 
-    tools_dir = vfs.mo2_root / "tools"
-    if (tools_dir / "bsa_extractor.py").is_file():
-        import sys
-        if str(tools_dir) not in sys.path:
-            sys.path.insert(0, str(tools_dir))
-        import bsa_extractor as be  # type: ignore
+    from .mo2 import open_bsa_archive
 
-        for bsa in bsa_paths:
-            try:
-                arc = be.open_archive(str(bsa))
-            except Exception:
-                continue
-            with open(bsa, "rb") as bfp:
-                for entry in arc.entries:
-                    ep = entry["path"].replace("\\", "/").lower()
-                    if ep.endswith(".ini") and "facegenmorphs" in ep and "/sliders/" in ep:
-                        if "beast" in ep or "argonian" in ep:
-                            continue
-                        try:
-                            txt = arc.read_data(bfp, entry).decode("utf-8-sig", errors="replace")
-                            parse_slider_ini_text(txt)
-                        except Exception:
-                            pass
-                    elif ep.endswith(".tri"):
-                        role = _classify_tri_role(ep)
-                        if not role:
-                            continue
-                        try:
-                            ingest_tri(role, None, arc.read_data(bfp, entry))
-                        except Exception:
-                            pass
+    for bsa in bsa_paths:
+        arc = open_bsa_archive(bsa, mo2_root=vfs.mo2_root)
+        if arc is None:
+            continue
+        with arc:
+            for ep in arc.keys():
+                if ep.endswith(".ini") and "facegenmorphs" in ep and "/sliders/" in ep:
+                    if "beast" in ep or "argonian" in ep:
+                        continue
+                    try:
+                        txt = arc.read(ep).decode("utf-8-sig", errors="replace")
+                        parse_slider_ini_text(txt)
+                    except Exception:
+                        pass
+                elif ep.endswith(".tri"):
+                    role = _classify_tri_role(ep)
+                    if not role:
+                        continue
+                    try:
+                        ingest_tri(role, None, arc.read(ep))
+                    except Exception:
+                        pass
 
     if cache_file is not None:
         try:

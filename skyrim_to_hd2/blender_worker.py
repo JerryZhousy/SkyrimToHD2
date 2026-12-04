@@ -23,6 +23,7 @@ from pathlib import Path
 import struct
 import sys
 import time
+from typing import Any
 
 import bpy
 import mathutils
@@ -380,9 +381,14 @@ def _fit_outfit_mesh_to_hd2_body(
     hd2_face_nose_y: float | None = None,
     hd2_face_eye_bot_z: float | None = None,
     is_boot_v: np.ndarray | None = None,
-) -> tuple[np.ndarray, int]:
+) -> tuple[np.ndarray, int, list[dict[str, Any]]]:
     """Deform a posed Skyrim outfit mesh onto the HD2 base body while preserving multi-layer garment
-    spacing, loose jacket/sleeve drape volume, and rigid head-accessory geometry."""
+    spacing, loose jacket/sleeve drape volume, and rigid head-accessory geometry.
+
+    Returns `(fitted_verts, anti_clip_pushed_count, rigid_breast_capsules)` where the capsule list
+    describes every seated rigid breast attachment in HD2 world space so the IAS stage can bind it
+    rigidly to the matching breast spring bone.
+    """
     out_v = verts.copy().astype(np.float32)
     n_v = len(out_v)
 
@@ -702,6 +708,11 @@ def _fit_outfit_mesh_to_hd2_body(
     # the fitted bodysuit breast apex when present) rather than adding `h_nip - s_nip`, which would
     # double-shift attachments that lacked BodySlide breast sliders! Preserves 100% rigid 3D shape
     # (`edge_max == 1.000`) while seating the cap snugly on the breast center and keeping rear rings inside.
+    # Before seating, each side is rigidly re-oriented so its protrusion axis follows the target breast
+    # surface normal at the nipple: Skyrim 3BA/CBBE breasts are narrower and set wider apart than an
+    # anime HD2 base body, so a rigid nipple cover authored for them keeps its ~30 deg outward splay and
+    # ends up sticking sideways off the much rounder, forward-facing HD2 bust.
+    rigid_attach_capsules: list[dict[str, Any]] = []
     if phys_tag is not None and np.any(phys_tag == 6):
         m6 = phys_tag == 6
         non_rigid_suit = (phys_tag == 0) & (~is_embedded_v)
@@ -712,7 +723,23 @@ def _fit_outfit_mesh_to_hd2_body(
             h_bm = ((hd2_verts[:, 0] < -0.03) if sign_x < 0.0 else (hd2_verts[:, 0] > 0.03)) & (hd2_verts[:, 2] >= 1.22) & (hd2_verts[:, 2] <= 1.46)
             if not np.any(h_bm):
                 continue
-            h_nip = hd2_verts[h_bm][int(np.argmax(hd2_verts[h_bm, 1]))]
+            h_nip_idx = int(np.argmax(hd2_verts[h_bm, 1]))
+            h_nip = hd2_verts[h_bm][h_nip_idx]
+            tgt_nrm = None
+            if hd2_normals is not None and len(hd2_normals) == len(hd2_verts):
+                h_nrm = hd2_normals[h_bm]
+                # At the front-most point of a convex bust the surface normal is exactly the viewing
+                # (forward) direction, so the apex vertex normal is the true nipple axis. Only fall back
+                # to the 1.2 cm cap average when that single normal looks degenerate.
+                apex_n = h_nrm[h_nip_idx]
+                ln = float(np.linalg.norm(apex_n))
+                if ln > 1e-6 and (apex_n / ln)[1] > 0.70:
+                    tgt_nrm = apex_n / ln
+                else:
+                    near_cap = np.linalg.norm(hd2_verts[h_bm] - h_nip, axis=1) < 0.012
+                    avg_n = h_nrm[near_cap].mean(axis=0) if np.any(near_cap) else apex_n
+                    ln = float(np.linalg.norm(avg_n))
+                    tgt_nrm = (avg_n / ln) if ln > 1e-6 else None
             tgt_x = float(h_nip[0])
             tgt_z = float(h_nip[2])
             tgt_surf_y = float(h_nip[1])
@@ -731,7 +758,31 @@ def _fit_outfit_mesh_to_hd2_body(
                     tgt_surf_y = max(tgt_surf_y, float(np.percentile(sv_nr[near_nip, 1], 95)))
                     cap_protrusion = 0.0065
 
+            # Rigid re-orientation: swing the piece's own protrusion axis onto the target breast normal.
+            # Pivot on the front cap (the part touching the breast) so the long rear piston swings *inward*
+            # inside the ribcage instead of sideways through the chest wall. The axis estimate depends on
+            # which vertices fall in the front/rear bands, so re-estimate after each swing and iterate to a
+            # fixed point instead of trusting one pass.
             side_pts = out_v[side_m]
+            if tgt_nrm is not None:
+                front_y = float(side_pts[:, 1].max())
+                cap_pre = side_pts[side_pts[:, 1] >= front_y - 0.018]
+                pivot = (cap_pre if len(cap_pre) >= 4 else side_pts).mean(axis=0).astype(np.float64)
+                total_deg = 0.0
+                for _iter in range(4):
+                    axis_now = _rigid_attachment_axis(side_pts)
+                    if axis_now is None:
+                        break
+                    ang = math.degrees(math.acos(float(np.clip(axis_now @ tgt_nrm, -1.0, 1.0))))
+                    if ang < 1.0 or total_deg >= 45.0:
+                        break
+                    R = _swing_rot_clamped(axis_now, tgt_nrm, max_deg=45.0 - total_deg)
+                    if np.allclose(R, np.eye(3)):
+                        break
+                    side_pts = ((side_pts.astype(np.float64) - pivot) @ R.T + pivot).astype(np.float32)
+                    out_v[side_m] = side_pts
+                    total_deg += ang
+
             side_max_y = float(side_pts[:, 1].max())
             cap_pts = side_pts[side_pts[:, 1] >= side_max_y - 0.018]
             if len(cap_pts) < 4:
@@ -746,6 +797,26 @@ def _fit_outfit_mesh_to_hd2_body(
                 tgt_z - cap_cz,
             ], dtype=np.float32) * float(fit_strength)
             out_v[side_m] += rigid_d
+
+            # Export the seated piece as a world-space capsule so the IAS rig can bind it rigidly to
+            # the matching breast spring bone (`phys_breast_l/r`) instead of the static `chest` bone.
+            seated = out_v[side_m]
+            axis = _rigid_attachment_axis(seated)
+            if axis is not None and len(seated) >= 24:
+                c = seated.mean(axis=0).astype(np.float64)
+                proj = (seated - c) @ axis
+                half_len = float(np.max(np.abs(proj)))
+                perp = (seated - c) - np.outer(proj, axis)
+                # Tight bound around the real piece (the widest part is usually the rear ring) so the
+                # capsule never swallows neighbouring pure-`chest` geometry such as hanging front tapes.
+                radius = min(float(np.max(np.linalg.norm(perp, axis=1))) + 0.002, 0.075)
+                rigid_attach_capsules.append({
+                    "side": int(sign_x),
+                    "a": (c - axis * half_len).tolist(),
+                    "b": (c + axis * half_len).tolist(),
+                    "r": round(radius, 5),
+                    "verts": int(len(seated)),
+                })
 
     # Pass 4: Face-level rigid head accessory alignment (masks/respirators/lower-face visors).
     # Anime/VRC HD2 base mods often place the chin/mouth 2-4 cm higher than Skyrim's standard head bone;
@@ -779,7 +850,7 @@ def _fit_outfit_mesh_to_hd2_body(
                 if dy_face > 1e-4:
                     out_v[:, 1] += hw_blend * dy_face
 
-    return out_v, pushed_count
+    return out_v, pushed_count, rigid_attach_capsules
 
 
 def _rot_x(angle_rad: float) -> np.ndarray:
@@ -812,6 +883,32 @@ def _swing_rot_clamped(u_from: np.ndarray, u_to: np.ndarray, max_deg: float = 8.
 def _smoothstep01(x: np.ndarray) -> np.ndarray:
     t = np.clip(x, 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
+
+
+def _rigid_attachment_axis(pts: np.ndarray) -> np.ndarray | None:
+    """Estimate the protrusion axis of a rigid breast-mounted attachment (nipple cover / toy).
+
+    The axis is the rear->front chord of the piece (mean of the front 15% minus mean of the rear 15%
+    along `+Y`), which is the direction the piece actually sticks out of the breast. A covariance
+    eigenvector is deliberately *not* used here: these pieces are short stubby cups whose widest
+    direction is usually the cup's own radial span, not its mounting axis.
+    Returns a unit `+Y`-oriented vector, or `None` when the piece is too flat to have an axis.
+    """
+    if len(pts) < 24:
+        return None
+    y = pts[:, 1]
+    front = pts[y >= float(np.percentile(y, 85))]
+    rear = pts[y <= float(np.percentile(y, 15))]
+    if len(front) < 8 or len(rear) < 8:
+        return None
+    chord = front.mean(axis=0) - rear.mean(axis=0)
+    chord_len = float(np.linalg.norm(chord))
+    if chord_len < 0.004:
+        return None
+    axis = chord / chord_len
+    if axis[1] < 0.0:
+        axis = -axis
+    return axis / float(np.linalg.norm(axis))
 
 
 def _align_boot_coaxially_to_hd2_legs(
@@ -1653,7 +1750,7 @@ def main() -> None:
             )
 
         # Fit outfit geometry onto extracted HD2 base body
-        fitted_v, n_pushed = _fit_outfit_mesh_to_hd2_body(
+        fitted_v, n_pushed, grp_rigid_capsules = _fit_outfit_mesh_to_hd2_body(
             verts=verts,
             faces=faces,
             regs=regs,
@@ -1871,7 +1968,12 @@ def main() -> None:
             g_file = out_unit_dir / f"{hex_id}.gpu.bin"
             t_file.write_bytes(updated_toc)
             g_file.write_bytes(bytes(dest_ent.GpuData))
-            modified_units[hex_id] = {"toc": str(t_file), "gpu": str(g_file), "role": f"outfit:{g_name}"}
+            modified_units[hex_id] = {
+                "toc": str(t_file),
+                "gpu": str(g_file),
+                "role": f"outfit:{g_name}",
+                "rigid_breast_capsules": grp_rigid_capsules,
+            }
 
             bpy.data.objects.remove(out_obj, do_unlink=True)
 

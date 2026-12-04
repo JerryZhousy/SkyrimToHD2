@@ -16,7 +16,6 @@ import os
 from pathlib import Path
 import struct
 import subprocess
-import sys
 from typing import Any
 import numpy as np
 
@@ -264,12 +263,9 @@ def lift_patch_sole_to_ground(
 
     Returns the applied vertical lift in meters (0.0 if already >= target_min_z).
     """
-    tools_dir = Path(cfg.paths.hd2_manager_root) / "tools"
-    if not (tools_dir / "hd2unit.py").is_file() or not patch_file.is_file():
+    if not patch_file.is_file():
         return 0.0
-    if str(tools_dir) not in sys.path:
-        sys.path.insert(0, str(tools_dir))
-    import hd2unit  # type: ignore
+    from . import hd2unit
     from .ias_exporter import TYPE_UNIT, parse_patch_toc, write_patch_triad
 
     hdr_prefix, _toff, entries = parse_patch_toc(patch_file)
@@ -368,12 +364,7 @@ def relax_patch_shoulder_hump(
     """
     if drop_m <= 1e-4 or not patch_file.is_file():
         return 0.0
-    tools_dir = Path(cfg.paths.hd2_manager_root) / "tools"
-    if not (tools_dir / "hd2unit.py").is_file():
-        return 0.0
-    if str(tools_dir) not in sys.path:
-        sys.path.insert(0, str(tools_dir))
-    import hd2unit  # type: ignore
+    from . import hd2unit
     from .ias_exporter import TYPE_UNIT, parse_patch_toc, write_patch_triad
 
     hdr_prefix, _toff, entries = parse_patch_toc(patch_file)

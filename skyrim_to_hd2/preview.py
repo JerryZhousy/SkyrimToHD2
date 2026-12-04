@@ -1,7 +1,7 @@
 """Fast multi-view preview renderer (Front/Back/Left/Right + Zoomed Head & Hands + Skeleton Overlay).
 
-Works with pure numpy + Pillow (no OpenGL/Blender required) so every build produces visual
-verification images of BOTH the Source T-pose model and the post-vpk2patch HD2 Unit!
+Uses headless ModernGL GPU rasterization when available (with automatic fallback to pure numpy + Pillow
+CPU Z-buffer) so every build produces fast visual verification images of BOTH Source and HD2 models.
 """
 
 from __future__ import annotations
@@ -14,8 +14,255 @@ from PIL import Image, ImageDraw
 from .materials import CompiledMaterial
 from .skeleton import RetargetedPart, SourceBoneSpec
 
+try:
+    import moderngl as _moderngl  # type: ignore
+except ImportError:
+    _moderngl = None
 
-def _render_panel(
+_GL_VERT_SRC = """
+#version 330
+in vec3 in_pos;
+in vec3 in_norm;
+in vec3 in_col;
+out vec3 v_norm;
+out vec3 v_col;
+uniform int u_view;
+uniform float u_s;
+uniform float u_cx;
+uniform float u_cy;
+uniform float u_scale_x;
+uniform float u_scale_y;
+uniform float u_y_bias;
+uniform float u_zmin;
+uniform float u_zspan;
+void main() {
+    float x = in_pos.x;
+    float y = in_pos.y;
+    float z = in_pos.z;
+    float u;
+    float v_up;
+    float depth;
+    if (u_view == 0) {
+        u = u_s * x; v_up = z; depth = -u_s * y;
+    } else if (u_view == 1) {
+        u = -u_s * x; v_up = z; depth = u_s * y;
+    } else if (u_view == 2) {
+        u = u_s * y; v_up = z; depth = u_s * x;
+    } else if (u_view == 3) {
+        u = -u_s * y; v_up = z; depth = -u_s * x;
+    } else {
+        u = u_s * x; v_up = -u_s * y; depth = z;
+    }
+    float ndc_x = (u - u_cx) * u_scale_x;
+    float ndc_y = (v_up - u_cy) * u_scale_y - u_y_bias;
+    float t = clamp((depth - u_zmin) / u_zspan, 0.0, 1.0);
+    float ndc_z = (1.0 - 2.0 * t) * 0.98;
+    gl_Position = vec4(ndc_x, ndc_y, ndc_z, 1.0);
+    v_norm = in_norm;
+    v_col = in_col;
+}
+"""
+
+_GL_FRAG_SRC = """
+#version 330
+in vec3 v_norm;
+in vec3 v_col;
+out vec4 fragColor;
+uniform vec3 u_light_dir;
+void main() {
+    float ndotl = abs(dot(normalize(v_norm), u_light_dir));
+    float shade = clamp(0.32 + 0.68 * ndotl, 0.25, 1.0);
+    fragColor = vec4(clamp(v_col * shade, 0.0, 1.0), 1.0);
+}
+"""
+
+_VIEW_ID_MAP = {"front": 0, "back": 1, "left": 2, "right": 3, "top": 4}
+
+
+def _project_points(pts: np.ndarray, view: str, coord_mode: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    s = 1.0 if coord_mode == "source" else -1.0
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+    if view == "front":
+        return s * x, z, -s * y
+    if view == "back":
+        return -s * x, z, s * y
+    if view == "left":
+        return s * y, z, s * x
+    if view == "right":
+        return -s * y, z, -s * x
+    if view == "top":
+        return s * x, -s * y, z
+    return s * x, z, -s * y
+
+
+def _panel_light_dir(view: str, coord_mode: str) -> tuple[float, float, float]:
+    s = 1.0 if coord_mode == "source" else -1.0
+    if view == "front":
+        l_dir = np.array([0.25 * s, -0.85 * s, 0.45], dtype=np.float64)
+    elif view == "back":
+        l_dir = np.array([-0.25 * s, 0.85 * s, 0.45], dtype=np.float64)
+    elif view == "left":
+        l_dir = np.array([0.85 * s, -0.25 * s, 0.45], dtype=np.float64)
+    elif view == "right":
+        l_dir = np.array([-0.85 * s, -0.25 * s, 0.45], dtype=np.float64)
+    else:
+        l_dir = np.array([0.2 * s, -0.3 * s, 0.93], dtype=np.float64)
+    l_dir = l_dir / np.linalg.norm(l_dir)
+    return float(l_dir[0]), float(l_dir[1]), float(l_dir[2])
+
+
+def _draw_overlay(
+    img: Image.Image,
+    view: str,
+    width: int,
+    height: int,
+    cx: float,
+    cy: float,
+    scale: float,
+    bones: list[SourceBoneSpec] | None,
+    title: str,
+    coord_mode: str,
+) -> Image.Image:
+    if not bones and not title:
+        return img
+    draw = ImageDraw.Draw(img)
+    if bones:
+        b_pts = np.array([b.world_bind[:3, 3] for b in bones], dtype=np.float64)
+        bu, bv, _ = _project_points(b_pts, view, coord_mode)
+        bpx = (bu - cx) * scale + width * 0.5
+        bpy = height * 0.5 + 10 - (bv - cy) * scale
+        for i, b in enumerate(bones):
+            if b.parent_idx >= 0:
+                p = b.parent_idx
+                col = (255, 180, 60) if b.is_jiggle else (80, 235, 255)
+                draw.line([(float(bpx[p]), float(bpy[p])), (float(bpx[i]), float(bpy[i]))], fill=col, width=2)
+        for i, b in enumerate(bones):
+            col = (255, 120, 40) if b.is_jiggle else (255, 255, 80)
+            r = 2 if ("Finger" in b.name or b.is_jiggle) else 3
+            draw.ellipse([float(bpx[i]) - r, float(bpy[i]) - r, float(bpx[i]) + r, float(bpy[i]) + r], fill=col)
+    if title:
+        draw.rectangle([0, 0, width, 24], fill=(16, 18, 24))
+        draw.text((10, 5), title, fill=(235, 240, 245))
+    return img
+
+
+class _ModernglSheetRenderer:
+    """Uploads mesh buffers once to GPU via ModernGL and renders multiple orthographic panels in milliseconds."""
+
+    def __init__(self, verts: np.ndarray, tris: np.ndarray, tri_colors: np.ndarray, width: int, height: int) -> None:
+        if _moderngl is None:
+            raise RuntimeError("moderngl is not installed")
+        self.verts = verts
+        self.width = width
+        self.height = height
+        self.ctx = _moderngl.create_standalone_context()
+        self.fbo = None
+        self.vbo = None
+        self.vao = None
+        self.prog = None
+        try:
+            self.ctx.enable(_moderngl.DEPTH_TEST)
+            self.ctx.disable(_moderngl.CULL_FACE)
+            self.ctx.depth_func = "<"
+            self.prog = self.ctx.program(vertex_shader=_GL_VERT_SRC, fragment_shader=_GL_FRAG_SRC)
+
+            p0 = verts[tris[:, 0]]
+            p1 = verts[tris[:, 1]]
+            p2 = verts[tris[:, 2]]
+            fn = np.cross(p1 - p0, p2 - p0)
+            fl = np.linalg.norm(fn, axis=1, keepdims=True)
+            fn = np.where(fl > 1e-12, fn / np.maximum(fl, 1e-12), np.array([0.0, 0.0, 1.0]))
+
+            pos_exp = verts[tris].reshape(-1, 3).astype(np.float32)
+            norm_exp = np.repeat(fn.astype(np.float32), 3, axis=0)
+            col_exp = np.repeat(np.clip(tri_colors.astype(np.float32) / 255.0, 0.0, 1.0), 3, axis=0)
+            self.n_verts = len(pos_exp)
+            interleaved = np.empty((self.n_verts, 9), dtype=np.float32)
+            interleaved[:, 0:3] = pos_exp
+            interleaved[:, 3:6] = norm_exp
+            interleaved[:, 6:9] = col_exp
+            self.vbo = self.ctx.buffer(interleaved.tobytes())
+            self.vao = self.ctx.vertex_array(self.prog, [(self.vbo, "3f 3f 3f", "in_pos", "in_norm", "in_col")])
+
+            color_rb = self.ctx.renderbuffer((width, height), components=4, dtype="f1")
+            depth_rb = self.ctx.depth_renderbuffer((width, height))
+            self.fbo = self.ctx.framebuffer(color_attachments=[color_rb], depth_attachment=depth_rb)
+        except Exception:
+            self.close()
+            raise
+
+    def render_panel(
+        self,
+        view: str,
+        bounds: tuple[float, float, float, float] | None = None,
+        bones: list[SourceBoneSpec] | None = None,
+        title: str = "",
+        coord_mode: str = "source",
+    ) -> Image.Image:
+        u, v_up, depth = _project_points(self.verts, view, coord_mode)
+        if bounds is None:
+            umin, umax = float(u.min()), float(u.max())
+            vmin, vmax = float(v_up.min()), float(v_up.max())
+            pad_u = max(1e-3, (umax - umin) * 0.08)
+            pad_v = max(1e-3, (vmax - vmin) * 0.06)
+            umin -= pad_u
+            umax += pad_u
+            vmin -= pad_v
+            vmax += pad_v
+        else:
+            umin, umax, vmin, vmax = bounds
+
+        span_u = max(1e-5, umax - umin)
+        span_v = max(1e-5, vmax - vmin)
+        scale = min((self.width - 24) / span_u, (self.height - 40) / span_v)
+        cx = 0.5 * (umin + umax)
+        cy = 0.5 * (vmin + vmax)
+
+        zmin = float(depth.min())
+        zmax = float(depth.max())
+        zspan = max(zmax - zmin, 1e-6)
+
+        self.fbo.use()
+        self.ctx.viewport = (0, 0, self.width, self.height)
+        self.fbo.clear(28.0 / 255.0, 32.0 / 255.0, 40.0 / 255.0, 1.0, depth=1.0)
+        self.prog["u_view"].value = _VIEW_ID_MAP.get(view, 0)
+        self.prog["u_s"].value = 1.0 if coord_mode == "source" else -1.0
+        self.prog["u_cx"].value = cx
+        self.prog["u_cy"].value = cy
+        self.prog["u_scale_x"].value = 2.0 * scale / self.width
+        self.prog["u_scale_y"].value = 2.0 * scale / self.height
+        self.prog["u_y_bias"].value = 20.0 / self.height
+        self.prog["u_zmin"].value = zmin
+        self.prog["u_zspan"].value = zspan
+        self.prog["u_light_dir"].value = _panel_light_dir(view, coord_mode)
+        self.vao.render(_moderngl.TRIANGLES, vertices=self.n_verts)
+
+        raw = self.fbo.read(components=3, alignment=1)
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(self.height, self.width, 3)[::-1].copy()
+        img = Image.fromarray(arr, mode="RGB")
+        return _draw_overlay(img, view, self.width, self.height, cx, cy, scale, bones, title, coord_mode)
+
+    def close(self) -> None:
+        for obj in (self.vao, self.vbo, self.fbo, self.prog, self.ctx):
+            if obj is not None:
+                try:
+                    obj.release()
+                except Exception:
+                    pass
+        self.vao = None
+        self.vbo = None
+        self.fbo = None
+        self.prog = None
+        self.ctx = None
+
+    def __enter__(self) -> "_ModernglSheetRenderer":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def _render_panel_cpu(
     verts: np.ndarray,
     tris: np.ndarray,
     tri_colors: np.ndarray,
@@ -235,6 +482,28 @@ def _render_panel(
     return img
 
 
+def _render_panel(
+    verts: np.ndarray,
+    tris: np.ndarray,
+    tri_colors: np.ndarray,
+    view: str,
+    width: int,
+    height: int,
+    bounds: tuple[float, float, float, float] | None = None,
+    bones: list[SourceBoneSpec] | None = None,
+    title: str = "",
+    coord_mode: str = "source",
+) -> Image.Image:
+    """Render a shaded orthographic view via headless ModernGL GPU (fallback to CPU Z-buffer)."""
+    if _moderngl is not None and len(verts) > 0 and len(tris) > 0:
+        try:
+            with _ModernglSheetRenderer(verts, tris, tri_colors, width, height) as gl_ren:
+                return gl_ren.render_panel(view, bounds=bounds, bones=bones, title=title, coord_mode=coord_mode)
+        except Exception:
+            pass
+    return _render_panel_cpu(verts, tris, tri_colors, view, width, height, bounds=bounds, bones=bones, title=title, coord_mode=coord_mode)
+
+
 def _subdivide_for_uv_preview(
     v: np.ndarray,
     uv: np.ndarray,
@@ -352,11 +621,22 @@ def render_source_preview_sheet(
         ("front", arm_bounds, bones, "Zoom: Left Arm & Hand (Front)"),
         ("top", hand_bounds, bones, "Zoom: Left Hand (Top / Palm-Down Check)"),
     ]
-    with ThreadPoolExecutor(max_workers=min(6, len(panel_specs))) as ex:
-        panels = list(ex.map(
-            lambda sp: _render_panel(verts, tris, tri_cols, sp[0], w, h, bounds=sp[1], bones=sp[2], title=sp[3]),
-            panel_specs,
-        ))
+    panels: list[Image.Image] | None = None
+    if _moderngl is not None and len(verts) > 0 and len(tris) > 0:
+        try:
+            with _ModernglSheetRenderer(verts, tris, tri_cols, w, h) as gl_ren:
+                panels = [
+                    gl_ren.render_panel(sp[0], bounds=sp[1], bones=sp[2], title=sp[3])
+                    for sp in panel_specs
+                ]
+        except Exception:
+            panels = None
+    if panels is None:
+        with ThreadPoolExecutor(max_workers=min(6, len(panel_specs))) as ex:
+            panels = list(ex.map(
+                lambda sp: _render_panel_cpu(verts, tris, tri_cols, sp[0], w, h, bounds=sp[1], bones=sp[2], title=sp[3]),
+                panel_specs,
+            ))
     p_front, p_back, p_left, p_head, p_arm, p_hand_top = panels
 
     sheet = Image.new("RGB", (w * 3, h * 2), (16, 18, 24))
@@ -423,11 +703,22 @@ def render_hd2_units_preview_sheet(
         ("left", None, "HD2 Post-Retarget: Side"),
         ("front", arm_bounds, "HD2 Post-Retarget: Upper Body & Hands"),
     ]
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        panels = list(ex.map(
-            lambda sp: _render_panel(verts, tris, tri_cols, sp[0], w, h, bounds=sp[1], coord_mode="hd2", title=sp[2]),
-            panel_specs,
-        ))
+    panels: list[Image.Image] | None = None
+    if _moderngl is not None and len(verts) > 0 and len(tris) > 0:
+        try:
+            with _ModernglSheetRenderer(verts, tris, tri_cols, w, h) as gl_ren:
+                panels = [
+                    gl_ren.render_panel(sp[0], bounds=sp[1], coord_mode="hd2", title=sp[2])
+                    for sp in panel_specs
+                ]
+        except Exception:
+            panels = None
+    if panels is None:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            panels = list(ex.map(
+                lambda sp: _render_panel_cpu(verts, tris, tri_cols, sp[0], w, h, bounds=sp[1], coord_mode="hd2", title=sp[2]),
+                panel_specs,
+            ))
     p_front, p_back, p_side, p_arms = panels
 
     sheet = Image.new("RGB", (w * 2, h * 2), (16, 18, 24))

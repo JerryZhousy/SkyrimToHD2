@@ -26,8 +26,7 @@ python -m skyrim_to_hd2 build -c configs\my_outfit.json
 | 依赖 | 环境变量 / 配置键 | 用途 |
 | --- | --- | --- |
 | MO2 根目录 | `SKYRIM_TO_HD2_MO2_ROOT` | 读 `ModOrganizer.ini` 选中 profile 的 `modlist.txt` 与 `overwrite` |
-| BSA 解包库 | `<MO2_ROOT>\tools\bsa_extractor.py` | 运行时动态导入，按需解包 `.bsa` 网格与 `.tri` |
-| HD2ModManager | `SKYRIM_TO_HD2_HD2_MANAGER_ROOT` | 调 `bin\hd2mod.exe`、`texconv.exe`、`tools\hd2unit.py` |
+| HD2ModManager | `SKYRIM_TO_HD2_HD2_MANAGER_ROOT` | 调 `bin\hd2mod.exe`、`texconv.exe` |
 | HD2 角色模组库 | `SKYRIM_TO_HD2_HD2_MODS_LIBRARY` | `hd2_mod` 路线只读提取角色 `-本体` 与 `-材质包` / `-material` |
 | Blender 5.3 | `SKYRIM_TO_HD2_BLENDER_EXE` | `hd2_mod` 路线无头执行 `skyrim_to_hd2/blender_worker.py` |
 | 游戏数据目录 | `SKYRIM_TO_HD2_HD2_GAME_DATA` | 查询目标原版护甲归档内的全部 Unit ID 与资产闭包 |

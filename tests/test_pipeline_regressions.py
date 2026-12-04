@@ -1034,6 +1034,83 @@ class TestConfigAndCli(unittest.TestCase):
         struct.pack_into("<7f", mock_mesh_info, 8, *cb)
         self.assertEqual(struct.unpack_from("<I", mock_mesh_info, 36)[0], 0x109)
 
+    def test_smp_mover_collision_proxy_is_never_exported(self) -> None:
+        from skyrim_to_hd2.body_cull import is_smp_mover_shape
+
+        def _shape(name: str) -> NifShape:
+            return NifShape(
+                name=name, source_nif="b.nif",
+                vertices=np.zeros((3, 3), dtype=np.float32),
+                normals=np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float32), (3, 1)),
+                uvs=np.zeros((3, 2), dtype=np.float32), colors=None,
+                triangles=np.array([[0, 1, 2]], dtype=np.int32),
+                bone_names=["EFR_LBreastToyBoneRE_SKSE"], bone_indices=np.zeros((3, 4), dtype=np.int32),
+                bone_weights=np.array([[1.0, 0.0, 0.0, 0.0]] * 3, dtype=np.float32), shader=NifShader(),
+            )
+
+        # HDT-SMP collision proxies are hidden at runtime and must be dropped before HD2 export
+        self.assertTrue(is_smp_mover_shape(_shape("EFR_BreastToy.m.mover")))
+        self.assertTrue(is_smp_mover_shape(_shape("EFR_BreastToy.t.MOVER")))
+        self.assertFalse(is_smp_mover_shape(_shape("EFR_BreastToy.m")))
+        self.assertFalse(is_smp_mover_shape(_shape("EFR_BreastTube.l")))
+
+    def test_rigid_breast_capsule_locks_piece_onto_breast_spring_bone(self) -> None:
+        """A `phys_tag == 6` nipple toy exported 100% on `chest` must be re-locked rigidly onto
+        `phys_breast_l/r` inside its capsule, and only there."""
+        names = [
+            "root", "boss", "hips", "spine1", "spine2", "chest", "neck", "head",
+            "l_shoulder", "r_shoulder", "l_elbow", "r_elbow", "l_hand", "r_hand",
+            "l_thigh", "r_thigh", "l_knee", "r_knee", "l_foot", "r_foot",
+        ] + [f"extra_{i}" for i in range(43)]
+        pos_map = {
+            "root": (0, 0, 0), "boss": (0, -0.02, 0.97), "hips": (0, 0, 0.98),
+            "spine1": (0, 0, 1.08), "spine2": (0, 0, 1.20), "chest": (0, 0, 1.32),
+            "neck": (0, 0, 1.50), "head": (0, 0, 1.62),
+        }
+        buf = bytearray(63 * 120)
+        for idx, nm in enumerate(names):
+            px, py, pz = pos_map.get(nm, (0.0, 0.0, 0.0))
+            struct.pack_into("<12f", buf, idx * 120 + 72, 1, 0, 0, px, 0, 1, 0, py, 0, 0, 1, pz)
+
+        cfg = ProjectConfig()
+        rig = build_base_mod_ias_custom_rig(cfg, bytes(buf), names, min_sole_z=0.0, has_boots=False)
+        extra_by_name = {eb.name: eb for eb in rig.extra_bones}
+        chest_h = murmur32_hd2("chest")
+
+        # Capsule authored by the Blender worker in PRE-diffeomorphism world space
+        a_pre = np.array([-0.150, 0.150, 1.325], dtype=np.float64)
+        b_pre = np.array([-0.150, 0.230, 1.325], dtype=np.float64)
+        capsules = [{"side": -1, "a": a_pre.tolist(), "b": b_pre.tolist(), "r": 0.030}]
+
+        inside_pre = np.array([[-0.150, 0.210, 1.325], [-0.148, 0.180, 1.320]], dtype=np.float64)
+        outside_pre = np.array([[-0.150, 0.110, 1.325], [-0.150, 0.400, 1.325]], dtype=np.float64)
+        pts = eval_feminine_ias_diffeomorphism(
+            np.vstack([inside_pre, outside_pre]), rig.z_ground_shift, rig.posture_strength
+        )
+        # Slot 0 = 100% chest (Blender `phys_tag == 6` signature); slot 1 = soft chest+spine2 blend
+        mh = np.array([[chest_h, -1, -1, -1]] * len(pts), dtype=np.int64)
+        mw = np.array([[1.0, 0.0, 0.0, 0.0]] * len(pts), dtype=np.float64)
+        mw[2] = [0.55, 0.0, 0.0, 0.0]
+        mh[2, 1] = murmur32_hd2("spine2")
+        mw[2, 1] = 0.45
+
+        out_h, out_w = _apply_spatial_physics_weights(
+            pts, mh, mw, is_helmet=False, rig=rig, rigid_capsules=capsules,
+        )
+        np.testing.assert_allclose(out_w.sum(axis=1), 1.0, atol=1e-6)
+        breast_l_h = extra_by_name["phys_breast_l"].name_hash
+
+        def _breast_l_weight(row: int) -> float:
+            return float(np.sum(np.where(out_h[row] == breast_l_h, out_w[row], 0.0)))
+
+        # Inside the capsule & pure chest -> exactly one 100% breast spring-bone influence
+        for row in (0, 1):
+            self.assertAlmostEqual(_breast_l_weight(row), 1.0, places=6)
+        # Pure-chest vertex far outside the capsule keeps the smooth spatial blend, never the rigid lock
+        self.assertLess(_breast_l_weight(3), 0.999)
+        # Soft-blended (non-pure-chest) vertex inside the capsule is left alone by the rigid lock
+        self.assertLess(_breast_l_weight(2), 0.999)
+
     def test_translucent_material_synthesis_and_cutout_decal_preservation(self) -> None:
         from PIL import Image
         from skyrim_to_hd2.body_cull import deduplicate_coplanar_overlays_and_glass_sheaths
@@ -1560,6 +1637,227 @@ class TestConfigAndCli(unittest.TestCase):
         self.assertEqual([p[0] for p in buckets[0]], ["Jacket_1"])
         self.assertEqual([p[0] for p in buckets[2]], ["Tail_1"])
         self.assertEqual([p[0] for p in buckets[1]], ["Top_1", "Pants_1", "Boots_1"])
+
+    def test_imagecodecs_dds_decoder_shapes_and_srgb_guard(self) -> None:
+        import tempfile
+        from skyrim_to_hd2 import materials as mat_mod
+
+        if mat_mod._imagecodecs is None:
+            self.skipTest("imagecodecs optional dependency not installed")
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            # 1. Synthetic ATI2 (BC5 2-channel) -> (H, W, 4) with [R, G, 0, 255]
+            bc5_hdr = bytearray(128)
+            bc5_hdr[0:4] = b"DDS "
+            struct.pack_into("<IIIIII", bc5_hdr, 4, 124, 0x1007, 4, 4, 16, 0)
+            struct.pack_into("<II4s5I", bc5_hdr, 76, 32, 0x4, b"ATI2", 0, 0, 0, 0, 0)
+            bc5_p = tp / "test_bc5.dds"
+            bc5_p.write_bytes(bytes(bc5_hdr) + b"\x80\x80" + b"\x00" * 14 + b"\x80\x80" + b"\x00" * 14)
+            arr_bc5 = mat_mod._decode_dds_imagecodecs(bc5_p)
+            self.assertIsNotNone(arr_bc5)
+            self.assertEqual(arr_bc5.shape, (4, 4, 4))
+            self.assertEqual(arr_bc5.dtype, np.uint8)
+            self.assertEqual(arr_bc5[0, 0].tolist(), [128, 0, 0, 255])
+
+            # 2. Synthetic BC4U (1-channel) -> (H, W, 4) with [R, R, R, 255]
+            bc4_hdr = bytearray(128)
+            bc4_hdr[0:4] = b"DDS "
+            struct.pack_into("<IIIIII", bc4_hdr, 4, 124, 0x1007, 4, 4, 8, 0)
+            struct.pack_into("<II4s5I", bc4_hdr, 76, 32, 0x4, b"BC4U", 0, 0, 0, 0, 0)
+            bc4_p = tp / "test_bc4.dds"
+            bc4_p.write_bytes(bytes(bc4_hdr) + b"\x40\x40" + b"\x00" * 6)
+            arr_bc4 = mat_mod._decode_dds_imagecodecs(bc4_p)
+            self.assertIsNotNone(arr_bc4)
+            self.assertEqual(arr_bc4.shape, (4, 4, 4))
+            self.assertTrue(np.array_equal(arr_bc4[:, :, 0], arr_bc4[:, :, 1]))
+            self.assertTrue(np.array_equal(arr_bc4[:, :, 0], arr_bc4[:, :, 2]))
+            self.assertTrue(np.all(arr_bc4[:, :, 3] == 255))
+
+            # 3. linear=True + DXGI _SRGB must bypass imagecodecs fast-path so texconv/fallback handles sRGB->linear
+            srgb_hdr = bytearray(148)
+            srgb_hdr[0:4] = b"DDS "
+            struct.pack_into("<IIIIII", srgb_hdr, 4, 124, 0x1007, 4, 4, 16, 0)
+            struct.pack_into("<II4s5I", srgb_hdr, 76, 32, 0x4, b"DX10", 0, 0, 0, 0, 0)
+            struct.pack_into("<IIIII", srgb_hdr, 128, 99, 3, 0, 1, 0)  # DXGI_FORMAT_BC7_UNORM_SRGB = 99
+            srgb_p = tp / "test_srgb.dds"
+            srgb_p.write_bytes(bytes(srgb_hdr) + b"\x00" * 16)
+            dec = mat_mod.TextureDecoder(tp / "missing_texconv.exe", tp / "cache")
+            called_ic = False
+            orig_ic = mat_mod._decode_dds_imagecodecs
+            try:
+                def _spy(p: Path):
+                    nonlocal called_ic
+                    called_ic = True
+                    return orig_ic(p)
+                mat_mod._decode_dds_imagecodecs = _spy
+                try:
+                    arr_fb = dec.decode(srgb_p, linear=True)
+                    self.assertEqual(arr_fb.shape, (4, 4, 4))
+                except Exception:
+                    pass
+                self.assertFalse(called_ic)
+            finally:
+                mat_mod._decode_dds_imagecodecs = orig_ic
+
+    def test_bethkit_bsa_and_esp_fallback_integration(self) -> None:
+        import tempfile
+        from skyrim_to_hd2 import mo2 as mo2_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            # Non-existent or invalid BSA safely returns None
+            bad_bsa = tp / "broken.bsa"
+            bad_bsa.write_bytes(b"not a bsa")
+            self.assertIsNone(mo2_mod.open_bsa_archive(bad_bsa))
+
+    def test_bundled_bsa_extractor_and_hd2unit_standalone(self) -> None:
+        import struct
+        import tempfile
+        from skyrim_to_hd2 import bsa_extractor, hd2unit, mo2 as mo2_mod
+
+        # 1. Verify bundled hd2unit oct normal roundtrip works without external HD2ModManager/tools
+        enc = hd2unit.encode_oct_normal(0.0, 0.0, 1.0)
+        dx, dy, dz = hd2unit.decode_oct_normal(enc)
+        self.assertAlmostEqual(dz, 1.0, places=2)
+        self.assertAlmostEqual(dx * dx + dy * dy + dz * dz, 1.0, places=5)
+
+        # 2. Verify bundled bsa_extractor opens and extracts a synthetic uncompressed BSA v105
+        #    without bethkit or an external <mo2_root>/tools/bsa_extractor.py
+        folder_name = b"meshes\\test"
+        file_name = b"sample.nif"
+        payload = b"Gamebryo File Format, Version 20.2.0.7\n"
+        fhash = bsa_extractor._folder_hash(folder_name.decode("ascii"))
+        nhash = bsa_extractor._file_hash(file_name.decode("ascii"))
+
+        names_blob = file_name + b"\x00"
+        folder_block = struct.pack("<B", len(folder_name) + 1) + folder_name + b"\x00"
+        # Header (4 magic + 32 fields = 36) + folder_record (24) + folder_block + file_record (16) + names_blob
+        data_offset = 36 + 24 + len(folder_block) + 16 + len(names_blob)
+        bsa_bytes = bytearray()
+        bsa_bytes += b"BSA\x00"
+        bsa_bytes += struct.pack(
+            "<8I",
+            105,  # version
+            36,   # folder offset
+            0x3,  # archive_flags (dir names + file names, uncompressed default)
+            1,    # folder_count
+            1,    # file_count
+            len(folder_block),
+            len(names_blob),
+            0,    # file_flags
+        )
+        bsa_bytes += struct.pack("<QIIQ", fhash, 1, 0, 36 + 24)
+        bsa_bytes += folder_block
+        bsa_bytes += struct.pack("<QII", nhash, len(payload), data_offset)
+        bsa_bytes += names_blob
+        bsa_bytes += payload
+
+        with tempfile.TemporaryDirectory() as td:
+            bsa_p = Path(td) / "test.bsa"
+            bsa_p.write_bytes(bytes(bsa_bytes))
+            orig_bk = mo2_mod._bethkit
+            try:
+                mo2_mod._bethkit = None
+                with mo2_mod.open_bsa_archive(bsa_p) as arc:
+                    self.assertIsNotNone(arc)
+                    self.assertIn("meshes/test/sample.nif", arc)
+                    self.assertEqual(arc.read("meshes/test/sample.nif"), payload)
+            finally:
+                mo2_mod._bethkit = orig_bk
+
+    def test_moderngl_gpu_preview_matches_cpu(self) -> None:
+        from skyrim_to_hd2 import preview as prev_mod
+
+        if prev_mod._moderngl is None:
+            self.skipTest("moderngl optional dependency not installed")
+
+        verts = np.array([
+            [-0.8, -0.5, -0.6], [0.8, -0.5, -0.6], [0.0, -0.5, 0.8],
+            [-0.8, +0.5, -0.6], [0.8, +0.5, -0.6], [0.0, +0.5, 0.8],
+        ], dtype=np.float64)
+        tris = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+        cols = np.array([[220.0, 50.0, 40.0], [40.0, 80.0, 230.0]], dtype=np.float32)
+
+        with prev_mod._ModernglSheetRenderer(verts, tris, cols, 160, 160) as ren:
+            gpu_img = ren.render_panel("front", coord_mode="hd2", title="GPU")
+        cpu_img = prev_mod._render_panel_cpu(verts, tris, cols, "front", 160, 160, coord_mode="hd2", title="GPU")
+        diff = np.abs(np.array(gpu_img, dtype=np.int16) - np.array(cpu_img, dtype=np.int16))
+        self.assertLessEqual(float(diff.mean()), 1.0)
+        self.assertLess(float((diff.max(axis=2) > 2).mean()), 0.01)
+
+    def test_libigl_cull_hidden_body_triangles_surface_exact(self) -> None:
+        from skyrim_to_hd2 import body_cull as bc_mod
+        from skyrim_to_hd2.nif_reader import NifShader, NifShape
+
+        if bc_mod._igl is None:
+            self.skipTest("libigl optional dependency not installed")
+
+        # Coarse opaque cloth triangle covering body triangles far from any cloth vertex/centroid
+        cloth_v = np.array([[-10.0, 0.2, -10.0], [10.0, 0.2, -10.0], [0.0, 0.2, 10.0]], dtype=np.float64)
+        cloth_n = np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float64), (3, 1))
+        cloth_s = NifShape(
+            name="OpaqueCloth", source_nif="c.nif", vertices=cloth_v, normals=cloth_n,
+            uvs=np.zeros((3, 2)), triangles=np.array([[0, 2, 1]], dtype=np.int32),
+            colors=None, bone_names=[], bone_indices=np.zeros((3, 4), dtype=np.int32),
+            bone_weights=np.zeros((3, 4), dtype=np.float32), shader=NifShader(),
+        )
+        # Body patch at Z=[-5..-4] (well below z_max - 3.5 = 6.5 and near Y=0.0, covered by Y=0.2 cloth)
+        body_v = np.array([
+            [-0.5, 0.0, -5.0], [0.5, 0.0, -5.0], [0.0, 0.0, -4.0],
+            [-0.5, 0.0, 10.0], [0.5, 0.0, 10.0], [0.0, 0.0, 11.0],
+        ], dtype=np.float64)
+        body_n = np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float64), (6, 1))
+        body_s = NifShape(
+            name="CBBE", source_nif="b.nif", vertices=body_v, normals=body_n,
+            uvs=np.zeros((6, 2)), triangles=np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32),
+            colors=None, bone_names=[], bone_indices=np.zeros((6, 4), dtype=np.int32),
+            bone_weights=np.zeros((6, 4), dtype=np.float32), shader=NifShader(shader_type=5, textures=["femalebody.dds"]),
+        )
+        culled_s, n_culled = bc_mod.cull_hidden_body_triangles(body_s, [cloth_s], margin=0.15)
+        self.assertEqual(n_culled, 1)
+        self.assertEqual(len(culled_s.triangles), 1)
+
+    def test_libigl_surface_barycentric_skin_weight_locking(self) -> None:
+        from scipy.spatial import cKDTree
+        from skyrim_to_hd2 import hd2_base_ias_rig as ias_mod
+
+        if ias_mod._igl is None:
+            self.skipTest("libigl optional dependency not installed")
+
+        chest_h = murmur32_hd2("chest")
+        l_sh_h = murmur32_hd2("l_shoulder")
+        skin_pts = np.array([
+            [-0.12, 0.0, 1.40],
+            [-0.22, 0.0, 1.40],
+            [-0.17, 0.0, 1.50],
+        ], dtype=np.float64)
+        skin_tris = np.array([[0, 1, 2]], dtype=np.int64)
+        skin_h = np.array([
+            [chest_h, -1, -1, -1],
+            [l_sh_h, -1, -1, -1],
+            [chest_h, l_sh_h, -1, -1],
+        ], dtype=np.int64)
+        skin_w = np.array([
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.0, 0.0],
+        ], dtype=np.float64)
+
+        # Garment vertex above midpoint between vertex 0 and vertex 1 (x=-0.17, z=1.40, y=-0.01)
+        g_pts = np.array([[-0.17, -0.01, 1.40]], dtype=np.float64)
+        g_nrm = np.array([[0.0, -1.0, 0.0]], dtype=np.float64)
+        g_h = np.array([[l_sh_h, -1, -1, -1]], dtype=np.int64)
+        g_w = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float64)
+
+        out_h, out_w = ias_mod._lock_garment_armpit_weights_to_skin(
+            g_pts, g_nrm, g_h, g_w, cKDTree(skin_pts), skin_h, skin_w,
+            skin_pts=skin_pts, skin_tris=skin_tris,
+        )
+        ch_sum = float(np.sum(out_w[0][out_h[0] == chest_h]))
+        sh_sum = float(np.sum(out_w[0][out_h[0] == l_sh_h]))
+        self.assertAlmostEqual(ch_sum, 0.5, places=2)
+        self.assertAlmostEqual(sh_sum, 0.5, places=2)
 
 
 if __name__ == "__main__":

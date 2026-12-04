@@ -11,6 +11,11 @@ import zlib
 
 from .config import ProjectConfig
 
+try:
+    import bethkit as _bethkit  # type: ignore
+except ImportError:
+    _bethkit = None
+
 
 def _norm_rel(path: str) -> str:
     s = path.strip().replace("/", "\\").lstrip("\\")
@@ -47,8 +52,8 @@ class EspOutfitVariant:
         return ""
 
 
-def _iter_esp_records(esp_path: Path):
-    """Yield (sig, flags, form_id, subrecords) from a Skyrim ESP/ESL/ESM file."""
+def _iter_esp_records_fallback(esp_path: Path):
+    """Pure-Python fallback yielding (sig, flags, form_id, subrecords) from ESP/ESL/ESM or headerless blobs."""
     data = esp_path.read_bytes()
     n = len(data)
 
@@ -97,6 +102,38 @@ def _iter_esp_records(esp_path: Path):
             p = rec_end
 
     yield from walk(0, n)
+
+
+def _iter_esp_records(esp_path: Path):
+    """Yield (sig, flags, form_id, subrecords) from a Skyrim ESP/ESL/ESM file via bethkit or fallback."""
+    if _bethkit is not None:
+        try:
+            with open(esp_path, "rb") as fp:
+                magic = fp.read(4)
+        except OSError:
+            magic = b""
+        if magic == b"TES4":
+            for game in (_bethkit.Game.SKYRIM_SE, _bethkit.Game.SKYRIM_LE):
+                try:
+                    with _bethkit.Plugin.open(esp_path, game) as plugin:
+                        def walk_groups(groups):
+                            for g in groups:
+                                for i in range(g.child_count):
+                                    if g.child_is_record(i):
+                                        r = g.child_as_record(i)
+                                        subs = [
+                                            (r.subrecord_at(j).signature, r.subrecord_at(j).raw_bytes)
+                                            for j in range(r.subrecord_count())
+                                        ]
+                                        yield r.signature, r.flags, r.form_id, subs
+                                    else:
+                                        yield from walk_groups([g.child_as_group(i)])
+
+                        yield from walk_groups(plugin.groups)
+                    return
+                except Exception:
+                    continue
+    yield from _iter_esp_records_fallback(esp_path)
 
 
 def _decode_cstr(raw: bytes) -> str:
@@ -329,6 +366,80 @@ class DiscoveredOutfitPart:
     source: str  # "esp" | "osp" | "scan" | "explicit"
 
 
+class BsaArchiveReader:
+    """Unified BSA archive reader backed by bethkit (primary) or bundled bsa_extractor.py (fallback)."""
+
+    def __init__(self, bsa_path: Path, mo2_root: Path | None = None) -> None:
+        self.bsa_path = bsa_path
+        self._beth_arc: Any = None
+        self._legacy_arc: Any = None
+        self._entry_map: dict[str, Any] = {}
+
+        if _bethkit is not None:
+            try:
+                arc = _bethkit.Archive.open(bsa_path)
+                self._beth_arc = arc
+                self._entry_map = {
+                    e.path.replace("\\", "/").lower(): e.path for e in arc.entries()
+                }
+                return
+            except Exception:
+                self._beth_arc = None
+                self._entry_map = {}
+
+        from . import bsa_extractor as be
+
+        arc = be.open_archive(str(bsa_path))
+        self._legacy_arc = arc
+        self._entry_map = {
+            e["path"].replace("\\", "/").lower(): e for e in arc.entries
+        }
+
+    @property
+    def is_open(self) -> bool:
+        return self._beth_arc is not None or self._legacy_arc is not None
+
+    def keys(self):
+        return self._entry_map.keys()
+
+    def __contains__(self, norm_rel_lower: str) -> bool:
+        return norm_rel_lower in self._entry_map
+
+    def read(self, norm_rel_lower: str) -> bytes:
+        entry = self._entry_map[norm_rel_lower]
+        if self._beth_arc is not None:
+            return self._beth_arc.extract(entry)
+        with open(self.bsa_path, "rb") as bfp:
+            return self._legacy_arc.read_data(bfp, entry)
+
+    def close(self) -> None:
+        if self._beth_arc is not None:
+            try:
+                self._beth_arc.close()
+            except Exception:
+                pass
+            self._beth_arc = None
+        self._legacy_arc = None
+
+    def __enter__(self) -> "BsaArchiveReader":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def open_bsa_archive(bsa_path: Path, mo2_root: Path | None = None) -> BsaArchiveReader | None:
+    """Open a `.bsa` archive via bethkit or bundled `bsa_extractor.py` fallback."""
+    try:
+        reader = BsaArchiveReader(bsa_path, mo2_root=mo2_root)
+        if reader.is_open:
+            return reader
+        reader.close()
+    except Exception:
+        pass
+    return None
+
+
 class Mo2Vfs:
     """Case-insensitive MO2 VFS resolver honoring overwrite + outfit mod + active modlist.txt."""
 
@@ -488,7 +599,7 @@ class Mo2Vfs:
         extra_bsa_dirs: list[Path] | None = None,
         cache_dir: Path | None = None,
     ) -> Path | None:
-        """Extract a Skyrim asset from `.bsa` archives in MO2 (using `<mo2_root>/tools/bsa_extractor.py`)."""
+        """Extract a Skyrim asset from `.bsa` archives in MO2 via bethkit (or `bsa_extractor.py` fallback)."""
         if not rel_path:
             return None
         rel = _norm_rel(rel_path).replace("\\", "/").lower()
@@ -503,16 +614,8 @@ class Mo2Vfs:
             if cached.is_file():
                 return cached
 
-        tools_dir = self.mo2_root / "tools"
-        if not (tools_dir / "bsa_extractor.py").is_file():
-            return None
-        import sys
-        if str(tools_dir) not in sys.path:
-            sys.path.insert(0, str(tools_dir))
-        import bsa_extractor as be  # type: ignore
-
         if not hasattr(self, "_bsa_index_cache"):
-            self._bsa_index_cache: dict[str, tuple[Any, dict[str, Any]]] = {}
+            self._bsa_index_cache: dict[str, BsaArchiveReader | None] = {}
 
         dirs_to_check = list(extra_bsa_dirs or []) + self.search_roots
         seen_bsas: set[str] = set()
@@ -525,16 +628,10 @@ class Mo2Vfs:
                     continue
                 seen_bsas.add(k)
                 if k not in self._bsa_index_cache:
-                    try:
-                        arc = be.open_archive(str(bsa))
-                        emap = {e["path"].replace("\\", "/").lower(): e for e in arc.entries}
-                        self._bsa_index_cache[k] = (arc, emap)
-                    except Exception:
-                        self._bsa_index_cache[k] = (None, {})
-                arc, emap = self._bsa_index_cache[k]
-                if arc is not None and rel in emap:
-                    with open(bsa, "rb") as bfp:
-                        raw = arc.read_data(bfp, emap[rel])
+                    self._bsa_index_cache[k] = open_bsa_archive(bsa, mo2_root=self.mo2_root)
+                arc = self._bsa_index_cache[k]
+                if arc is not None and rel in arc:
+                    raw = arc.read(rel)
                     out_dir = cache_dir or (Path.cwd() / "_bsa_cache")
                     out_p = out_dir / Path(rel)
                     out_p.parent.mkdir(parents=True, exist_ok=True)

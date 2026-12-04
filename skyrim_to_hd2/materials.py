@@ -23,6 +23,11 @@ import threading
 import numpy as np
 from PIL import Image, ImageFilter
 
+try:
+    import imagecodecs as _imagecodecs  # type: ignore
+except ImportError:
+    _imagecodecs = None
+
 from .config import ProjectConfig
 from .mo2 import Mo2Vfs
 from .nif_reader import NifShape, NifShader, _compute_vertex_normals
@@ -192,8 +197,39 @@ def _read_uncompressed_dds_rgba(path: Path) -> np.ndarray | None:
     return np.frombuffer(raw, dtype=np.uint8, count=need, offset=off).reshape(h, w, 4).copy()
 
 
+def _decode_dds_imagecodecs(path: Path) -> np.ndarray | None:
+    """In-memory DDS decoder via imagecodecs (bcdec), returning uint8 (H, W, 4) RGBA or None on fallback."""
+    if _imagecodecs is None or not hasattr(_imagecodecs, "dds_decode"):
+        return None
+    try:
+        arr = _imagecodecs.dds_decode(path.read_bytes())
+    except Exception:
+        return None
+    if arr is None or arr.dtype != np.uint8:
+        return None
+    if arr.ndim == 4 and arr.shape[0] >= 1:
+        arr = arr[0]
+    if arr.ndim == 2:
+        # 1-channel formats such as BC4U -> expand grayscale to (R, R, R, 255) matching texconv
+        alpha = np.full(arr.shape, 255, dtype=np.uint8)
+        return np.stack([arr, arr, arr, alpha], axis=2)
+    if arr.ndim == 3:
+        ch = arr.shape[2]
+        if ch == 4:
+            return np.array(arr, dtype=np.uint8, copy=True)
+        if ch == 3:
+            alpha = np.full(arr.shape[:2] + (1,), 255, dtype=np.uint8)
+            return np.concatenate([arr, alpha], axis=2)
+        if ch == 2:
+            # 2-channel BC5/ATI2 -> (R, G, 0, 255); downstream _prepare_tangent_normal reconstructs Z
+            zeros = np.zeros(arr.shape[:2] + (1,), dtype=np.uint8)
+            alpha = np.full(arr.shape[:2] + (1,), 255, dtype=np.uint8)
+            return np.concatenate([arr, zeros, alpha], axis=2)
+    return None
+
+
 class TextureDecoder:
-    """Decodes Skyrim DDS textures (including BC7/BC5/DX10) to RGBA8 numpy arrays via texconv.exe."""
+    """Decodes Skyrim DDS textures (including BC7/BC5/DX10) to RGBA8 numpy arrays via imagecodecs / texconv.exe."""
 
     def __init__(self, texconv_exe: str | Path, cache_dir: Path) -> None:
         self.texconv = Path(texconv_exe)
@@ -232,13 +268,19 @@ class TextureDecoder:
                     self._mem_cache[key] = arr
                 return arr.copy()
 
-            # Fast-path uncompressed RGBA8 DDS without spawning texconv
+            # Fast-path uncompressed RGBA8 DDS and in-memory BC1-BC7 decoding without spawning texconv
             if ext == ".dds":
                 arr_raw = _read_uncompressed_dds_rgba(path)
                 if arr_raw is not None:
                     with self._mem_lock:
                         self._mem_cache[key] = arr_raw
                     return arr_raw.copy()
+                if not (linear and _is_dds_srgb_dxgi(path)):
+                    arr_ic = _decode_dds_imagecodecs(path)
+                    if arr_ic is not None:
+                        with self._mem_lock:
+                            self._mem_cache[key] = arr_ic
+                        return arr_ic.copy()
 
             # DDS: use texconv.exe for bulletproof BC7/BC5/DX10/sRGB support!
             # Output uncompressed DX10 RGBA8 DDS (zero zlib compression & zero PIL decode overhead!)

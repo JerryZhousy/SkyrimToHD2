@@ -134,6 +134,34 @@ class TestSourceBinaryCompiler(unittest.TestCase):
             self.assertEqual((sig, ver), (0x55AA1234, 1))
             self.assertEqual(len(raw_vpk), 12 + tree_sz + len(mdl) + len(vvd))
 
+    def test_meshopt_reorder_preserves_geometry_and_prunes_dead_verts(self) -> None:
+        from skyrim_to_hd2 import source_writer as sw_mod
+
+        if sw_mod._meshopt is None:
+            self.skipTest("meshopt optional dependency not installed")
+
+        # 5 vertices where vertex 2 is unused/dead, and triangles reference out-of-order vertices
+        verts = np.array([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [99.0, 99.0, 99.0],  # dead vertex
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ], dtype=np.float64)
+        norms = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float64), (5, 1))
+        uvs = np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 0.5], [0.0, 1.0], [1.0, 1.0]], dtype=np.float64)
+        tris = np.array([[3, 4, 1], [0, 1, 3]], dtype=np.int32)
+        bi = np.zeros((5, 3), dtype=np.uint8)
+        bw = np.array([[1.0, 0.0, 0.0]] * 5, dtype=np.float32)
+        part = RetargetedPart("p", "m", verts, norms, uvs, tris, bi, bw)
+
+        opt = sw_mod._optimize_part_mesh_cache(part)
+        self.assertEqual(len(opt.vertices), 4)  # dead vertex removed
+        self.assertEqual(len(opt.triangles), 2)
+        orig_tri_verts = {tuple(map(tuple, verts[t])) for t in tris}
+        opt_tri_verts = {tuple(map(tuple, opt.vertices[t])) for t in opt.triangles}
+        self.assertEqual(orig_tri_verts, opt_tri_verts)
+
 
 class TestIasBinaryContracts(unittest.TestCase):
     def test_isolation_id_uses_blake2s_12_bytes(self) -> None:

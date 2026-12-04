@@ -16,7 +16,6 @@ import math
 from pathlib import Path
 import struct
 import subprocess
-import sys
 import zipfile
 from typing import Any
 
@@ -26,6 +25,7 @@ from .body_cull import (
     deduplicate_coplanar_overlays_and_glass_sheaths,
     extract_translucent_patterned_net_shells,
     is_body_skin_shape,
+    is_smp_mover_shape,
     split_sheer_uniform_islands,
 )
 from .bodyslide import (
@@ -323,10 +323,7 @@ def discover_hd2_base_mods(mods_root: Path, filter_str: str = "") -> list[dict[s
 
 def _measure_unit_world_z_bounds(cfg: ProjectConfig, unit_toc: bytes, unit_gpu: bytes) -> tuple[float, float]:
     """Compute world-space Z [min, max] of a Unit's LOD0 mesh using TransformInfo."""
-    tools_dir = Path(cfg.paths.hd2_manager_root) / "tools"
-    if str(tools_dir) not in sys.path:
-        sys.path.insert(0, str(tools_dir))
-    import hd2unit  # type: ignore
+    from . import hd2unit
 
     nodes = read_unit_transform_info(unit_toc)
     if not nodes or len(unit_gpu) < 2000:
@@ -1329,6 +1326,7 @@ def _export_ias_for_merged_base_mod(
     min_sole_z: float = 0.0,
     has_boots: bool = False,
     depth_adjusted_knees: set[str] | None = None,
+    rigid_attach_capsules: dict[str, list[dict[str, Any]]] | None = None,
 ) -> tuple[IasExportResult, bool, int]:
     """Export IAS dual-package (`*_patch.zip` + `*.hd2irpack.zip`) for an HD2-base-mod + Skyrim-outfit build."""
     res = IasExportResult(ok=False, armor_code=armor_code)
@@ -1368,6 +1366,7 @@ def _export_ias_for_merged_base_mod(
             shoulder_weight_fix=cfg.rig.shoulder_weight_fix,
             knee_joint_refit=cfg.rig.knee_joint_refit,
             shoulder_twist_reweight=cfg.rig.shoulder_twist_reweight,
+            rigid_attach_capsules=rigid_attach_capsules,
         )
         res.logs.extend(upg_logs)
         jiggle_bone_names = list(custom_rig.jiggle_bone_names)
@@ -1943,6 +1942,10 @@ def _filter_outfit_shapes(
                 continue
             if any(ex in s.name.lower() for ex in excl_shapes):
                 continue
+            if is_smp_mover_shape(s):
+                # HDT-SMP collision proxy: invisible in Skyrim, must never reach HD2 (see body_cull).
+                hd2_logs.append(f"[{label}] skipped HDT-SMP collision proxy {s.name}")
+                continue
             if is_body_skin_shape(s):
                 # If boots embed a high-heel arched foot (`feetShape`, slot 37), capture it as the
                 # exact 3D shoe-last reference so Blender poses the HD2 base mod's own native bare
@@ -2438,6 +2441,13 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
     helmet_hex_set = {u.unit_hex.lower() for u in base_mod.helmet_units}
     base_skin_hex_set = {u.unit_hex.lower() for u in base_mod.visual_body_units}
     unit_roles_map = {k.lower().removeprefix("0x"): str(v.get("role", "")) for k, v in mod_units_map.items()}
+    # World-space capsules of mechanically rigid breast attachments (nipple toys/covers) so the IAS
+    # stage can bind them rigidly onto `phys_breast_l/r` instead of the static `chest` bone.
+    rigid_attach_capsules_map: dict[str, list[dict[str, Any]]] = {
+        k.lower().removeprefix("0x"): v["rigid_breast_capsules"]
+        for k, v in mod_units_map.items()
+        if v.get("rigid_breast_capsules")
+    }
 
     if retarget_plan is not None:
         src_to_dst: dict[str, list[str]] = retarget_plan["src_to_dst"]
@@ -2445,6 +2455,7 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
         new_helmet: set[str] = set()
         new_skin: set[str] = set()
         new_roles: dict[str, str] = {}
+        new_rigid_caps: dict[str, list[dict[str, Any]]] = {}
         for src_h, dst_list in src_to_dst.items():
             ent_src = unit_entries_by_hex.get(src_h.lower())
             if ent_src is None:
@@ -2468,6 +2479,8 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
                     new_skin.add(dl)
                 if src_h.lower() in unit_roles_map:
                     new_roles[dl] = unit_roles_map[src_h.lower()]
+                if src_h.lower() in rigid_attach_capsules_map:
+                    new_rigid_caps[dl] = rigid_attach_capsules_map[src_h.lower()]
         # Fill remaining target armor closure units with clean hidden dummy units
         if retarget_plan["extra_dummy_hexes"]:
             vis_seed = next(e for e in new_units.values() if len(e.gpu_data) > 5000)
@@ -2487,6 +2500,7 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
         helmet_hex_set = new_helmet
         base_skin_hex_set = new_skin
         unit_roles_map = new_roles
+        rigid_attach_capsules_map = new_rigid_caps
 
     # Stabilize LODGroup & MeshInfo culling bounds on all visible Units before writing Native & IAS patches!
     for u_k, u_ent in list(unit_entries_by_hex.items()):
@@ -2610,6 +2624,7 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
             min_sole_z=base_sole_z,
             has_boots=has_boots,
             depth_adjusted_knees=adjusted_knee_sides,
+            rigid_attach_capsules=rigid_attach_capsules_map,
         )
         t_logs.extend(t_res.logs)
         t_prev: str | None = None

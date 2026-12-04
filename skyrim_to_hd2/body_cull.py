@@ -11,6 +11,11 @@ from scipy.spatial import cKDTree
 
 from .nif_reader import NifShape
 
+try:
+    import igl as _igl  # type: ignore
+except ImportError:
+    _igl = None
+
 
 def is_body_skin_shape(shape: NifShape) -> bool:
     """Heuristically identify embedded 3BA/CBBE/Erin skin body shapes inside an outfit NIF."""
@@ -23,6 +28,18 @@ def is_body_skin_shape(shape: NifShape) -> bool:
     ):
         return True
     return False
+
+
+def is_smp_mover_shape(shape: NifShape) -> bool:
+    """Identify HDT-SMP collision proxies (`.mover` shapes).
+
+    Skyrim SMP outfits ship a duplicate of every physics-driven accessory (`*_rt`/`*_tp` chains,
+    `*BreastToy*`, plugs, straps) as a `<name>.mover` shape bound to plugin-only custom bones.
+    HDT-SMP hides them at runtime and only uses them as collision bodies, so they must never be
+    exported: their bone palette is unresolvable for the HD2 rig, which re-poses them rigidly onto
+    `chest`/`hips` and leaves a second, wrongly angled copy z-fighting inside the real mesh.
+    """
+    return shape.name.strip().lower().endswith(".mover")
 
 
 def is_eye_overlay_or_helper_head_shape(shape: NifShape) -> bool:
@@ -187,6 +204,10 @@ def cull_hidden_body_triangles(
     """
     cloth_pts_list = []
     cloth_norms_list = []
+    cloth_v_list = []
+    cloth_f_list = []
+    cloth_tri_n_list = []
+    v_off = 0
     for s in outfit_shapes:
         if is_body_skin_shape(s):
             continue
@@ -201,6 +222,10 @@ def cull_hidden_body_triangles(
         tri_n = np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]])
         nl = np.linalg.norm(tri_n, axis=1, keepdims=True)
         tri_n = np.where(nl > 1e-9, tri_n / np.maximum(nl, 1e-9), 0.0)
+        cloth_v_list.append(v)
+        cloth_f_list.append(t.astype(np.int64) + v_off)
+        cloth_tri_n_list.append(tri_n)
+        v_off += len(v)
         cloth_pts_list.append(tri_c)
         cloth_norms_list.append(tri_n)
         cloth_pts_list.append(v)
@@ -209,26 +234,46 @@ def cull_hidden_body_triangles(
     if not cloth_pts_list or len(body_shape.triangles) == 0:
         return body_shape, 0
 
-    cloth_pts = np.vstack(cloth_pts_list)
-    cloth_norms = np.vstack(cloth_norms_list)
-    tree = cKDTree(cloth_pts)
-
     bv = body_shape.vertices
     bt = body_shape.triangles
-    dists, idxs = tree.query(bv, k=1, distance_upper_bound=0.75)
-    valid = np.isfinite(dists) & (idxs < len(cloth_pts))
     covered = np.zeros(len(bv), dtype=bool)
-    if np.any(valid):
-        vi = np.flatnonzero(valid)
-        ci = idxs[vi]
-        vec = cloth_pts[ci] - bv[vi]
-        bn = body_shape.normals[vi]
-        cn = cloth_norms[ci]
-        outward = np.sum(vec * bn, axis=1)
-        same_side = np.sum(bn * cn, axis=1)
-        z_max = float(bv[:, 2].max())
-        not_neck = bv[vi, 2] < (z_max - 3.5)
-        covered[vi] = (outward > -margin) & (same_side > 0.35) & not_neck
+    z_max = float(bv[:, 2].max())
+    not_neck = bv[:, 2] < (z_max - 3.5)
+
+    if _igl is not None and cloth_v_list:
+        cloth_v = np.ascontiguousarray(np.vstack(cloth_v_list), dtype=np.float64)
+        cloth_f = np.ascontiguousarray(np.vstack(cloth_f_list), dtype=np.int64)
+        cloth_tri_n = np.vstack(cloth_tri_n_list)
+        sqr_d, hit_f, hit_c = _igl.point_mesh_squared_distance(
+            np.ascontiguousarray(bv, dtype=np.float64),
+            cloth_v,
+            cloth_f,
+        )
+        valid = (sqr_d <= (0.75 * 0.75)) & (hit_f >= 0) & (hit_f < len(cloth_tri_n)) & not_neck
+        if np.any(valid):
+            vi = np.flatnonzero(valid)
+            vec = hit_c[vi] - bv[vi]
+            bn = body_shape.normals[vi]
+            cn = cloth_tri_n[hit_f[vi]]
+            outward = np.sum(vec * bn, axis=1)
+            same_side = np.sum(bn * cn, axis=1)
+            covered[vi] = (outward > -margin) & (same_side > 0.35)
+    else:
+        cloth_pts = np.vstack(cloth_pts_list)
+        cloth_norms = np.vstack(cloth_norms_list)
+        tree = cKDTree(cloth_pts)
+
+        dists, idxs = tree.query(bv, k=1, distance_upper_bound=0.75)
+        valid = np.isfinite(dists) & (idxs < len(cloth_pts)) & not_neck
+        if np.any(valid):
+            vi = np.flatnonzero(valid)
+            ci = idxs[vi]
+            vec = cloth_pts[ci] - bv[vi]
+            bn = body_shape.normals[vi]
+            cn = cloth_norms[ci]
+            outward = np.sum(vec * bn, axis=1)
+            same_side = np.sum(bn * cn, axis=1)
+            covered[vi] = (outward > -margin) & (same_side > 0.35)
 
     tri_covered = covered[bt[:, 0]] & covered[bt[:, 1]] & covered[bt[:, 2]]
     removed = int(tri_covered.sum())
@@ -500,59 +545,81 @@ def _compute_lscm_conformal_uvs(vertices: np.ndarray, triangles: np.ndarray) -> 
         if left_v == right_v:
             return None
 
-        rows: list[int] = []
-        cols: list[int] = []
-        vals: list[float] = []
-        for ti, (i0, i1, i2) in enumerate(F):
-            p0, p1, p2 = V[i0], V[i1], V[i2]
-            e1 = p1 - p0
-            e2 = p2 - p0
-            l1 = float(np.linalg.norm(e1))
-            if l1 < 1e-12:
-                continue
-            t1 = e1 / l1
-            n = np.cross(e1, e2)
-            area2 = float(np.linalg.norm(n))
-            if area2 < 1e-12:
-                continue
-            n /= area2
-            t2 = np.cross(n, t1)
-            x1 = l1
-            x2 = float(np.dot(e2, t1))
-            y2 = float(np.dot(e2, t2))
-            sc = 1.0 / math.sqrt(area2)
-            a0, b0 = (x2 - x1) * sc, y2 * sc
-            a1, b1 = (-x2) * sc, (-y2) * sc
-            a2, b2 = x1 * sc, 0.0
-            r_re = 2 * ti
-            r_im = 2 * ti + 1
-            for idx, a_c, b_c in ((int(i0), a0, b0), (int(i1), a1, b1), (int(i2), a2, b2)):
-                rows.extend((r_re, r_re, r_im, r_im))
-                cols.extend((idx, n_v + idx, idx, n_v + idx))
-                vals.extend((a_c, -b_c, b_c, a_c))
+        uv: np.ndarray | None = None
+        if _igl is not None:
+            try:
+                b_pin = np.array([left_v, right_v], dtype=np.int64)
+                bc_pin = np.array([[0.0, 0.5], [1.0, 0.5]], dtype=np.float64)
+                uv_igl, _ = _igl.lscm(
+                    np.ascontiguousarray(V, dtype=np.float64),
+                    np.ascontiguousarray(F, dtype=np.int64),
+                    b_pin,
+                    bc_pin,
+                )
+                if uv_igl.shape == (n_v, 2) and np.all(np.isfinite(uv_igl)):
+                    ua0, ub0, uc0 = uv_igl[F[:, 0]], uv_igl[F[:, 1]], uv_igl[F[:, 2]]
+                    du10, du20 = ub0 - ua0, uc0 - ua0
+                    sa0 = 0.5 * (du10[:, 0] * du20[:, 1] - du10[:, 1] * du20[:, 0])
+                    p0_n, n0_n = int((sa0 > 1e-12).sum()), int((sa0 < -1e-12).sum())
+                    if p0_n + n0_n > 0 and min(p0_n, n0_n) <= 0.05 * (p0_n + n0_n):
+                        uv = np.array(uv_igl, dtype=np.float64, copy=True)
+            except Exception:
+                uv = None
 
-        if not rows:
-            return None
-        M = sp.csc_matrix((vals, (rows, cols)), shape=(2 * n_f, 2 * n_v))
-        pinned = {left_v: 0.0, n_v + left_v: 0.5, right_v: 1.0, n_v + right_v: 0.5}
-        free = np.array([i for i in range(2 * n_v) if i not in pinned], dtype=np.int32)
-        pin_idx = np.array(list(pinned.keys()), dtype=np.int32)
-        pin_val = np.array([pinned[i] for i in pin_idx], dtype=np.float64)
-        M_f = M[:, free]
-        M_p = M[:, pin_idx]
-        A = (M_f.T @ M_f).tocsc()
-        rhs = M_f.T @ (-(M_p @ pin_val))
-        try:
-            sol_f = spla.spsolve(A, rhs)
-        except Exception:
-            return None
-        if not np.all(np.isfinite(sol_f)):
-            return None
+        if uv is None:
+            rows: list[int] = []
+            cols: list[int] = []
+            vals: list[float] = []
+            for ti, (i0, i1, i2) in enumerate(F):
+                p0, p1, p2 = V[i0], V[i1], V[i2]
+                e1 = p1 - p0
+                e2 = p2 - p0
+                l1 = float(np.linalg.norm(e1))
+                if l1 < 1e-12:
+                    continue
+                t1 = e1 / l1
+                n = np.cross(e1, e2)
+                area2 = float(np.linalg.norm(n))
+                if area2 < 1e-12:
+                    continue
+                n /= area2
+                t2 = np.cross(n, t1)
+                x1 = l1
+                x2 = float(np.dot(e2, t1))
+                y2 = float(np.dot(e2, t2))
+                sc = 1.0 / math.sqrt(area2)
+                a0, b0 = (x2 - x1) * sc, y2 * sc
+                a1, b1 = (-x2) * sc, (-y2) * sc
+                a2, b2 = x1 * sc, 0.0
+                r_re = 2 * ti
+                r_im = 2 * ti + 1
+                for idx, a_c, b_c in ((int(i0), a0, b0), (int(i1), a1, b1), (int(i2), a2, b2)):
+                    rows.extend((r_re, r_re, r_im, r_im))
+                    cols.extend((idx, n_v + idx, idx, n_v + idx))
+                    vals.extend((a_c, -b_c, b_c, a_c))
 
-        sol = np.zeros(2 * n_v, dtype=np.float64)
-        sol[free] = sol_f
-        sol[pin_idx] = pin_val
-        uv = np.stack([sol[:n_v], sol[n_v:]], axis=1)
+            if not rows:
+                return None
+            M = sp.csc_matrix((vals, (rows, cols)), shape=(2 * n_f, 2 * n_v))
+            pinned = {left_v: 0.0, n_v + left_v: 0.5, right_v: 1.0, n_v + right_v: 0.5}
+            free = np.array([i for i in range(2 * n_v) if i not in pinned], dtype=np.int32)
+            pin_idx = np.array(list(pinned.keys()), dtype=np.int32)
+            pin_val = np.array([pinned[i] for i in pin_idx], dtype=np.float64)
+            M_f = M[:, free]
+            M_p = M[:, pin_idx]
+            A = (M_f.T @ M_f).tocsc()
+            rhs = M_f.T @ (-(M_p @ pin_val))
+            try:
+                sol_f = spla.spsolve(A, rhs)
+            except Exception:
+                return None
+            if not np.all(np.isfinite(sol_f)):
+                return None
+
+            sol = np.zeros(2 * n_v, dtype=np.float64)
+            sol[free] = sol_f
+            sol[pin_idx] = pin_val
+            uv = np.stack([sol[:n_v], sol[n_v:]], axis=1)
 
         # Orient so +u aligns with +X and -v aligns with +Z (upright hexagons)
         if float(np.std(V[:, 0])) > 1e-6 and float(np.std(uv[:, 0])) > 1e-6:

@@ -28,6 +28,22 @@ dependencies = [
     "Pillow>=10.0",
 ]
 
+[project.optional-dependencies]
+fast = [
+    "imagecodecs>=2024.1",
+    "bethkit>=2.6",
+    "moderngl>=5.10",
+    "meshopt>=0.1",
+    "libigl>=2.6",
+]
+gpu = [
+    "moderngl>=5.10",
+]
+geo = [
+    "libigl>=2.6",
+    "robust-laplacian>=1.1",
+]
+
 [project.scripts]
 skyrim-to-hd2 = "skyrim_to_hd2.cli:main"
 

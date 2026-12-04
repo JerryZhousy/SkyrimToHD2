@@ -17,9 +17,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import struct
+from typing import Any
 
 import numpy as np
 from scipy.spatial import cKDTree
+
+try:
+    import igl as _igl  # type: ignore
+except ImportError:
+    _igl = None
 
 from .config import ProjectConfig
 from .ias_exporter import PatchEntryPayload, TYPE_UNIT
@@ -438,10 +444,15 @@ def _lock_garment_armpit_weights_to_skin(
     skin_tree: cKDTree,
     skin_h: np.ndarray,
     skin_w: np.ndarray,
+    skin_pts: np.ndarray | None = None,
+    skin_tris: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Lock upper-torso / shoulder / armpit garment bone weights (`Z in [1.18..1.60 m], |X| < 0.36 m`)
-    onto the Gaussian-smoothed weights of the underlying base skin surface (queried 1.2 cm inward
-    along the garment normal so puffy shoulder pads match the skin directly beneath them).
+    onto the underlying base skin surface (queried 1.2 cm inward along the garment normal so puffy
+    shoulder pads match the skin directly beneath them).
+
+    Uses exact triangle-surface closest point + barycentric interpolation via libigl when skin
+    surface triangles are supplied, falling back to 8-NN Gaussian cKDTree vertex smoothing.
     """
     n_v, base_k = mapped_h.shape
     head_h = _murmur32_hd2("head")
@@ -460,27 +471,63 @@ def _lock_garment_armpit_weights_to_skin(
 
     cand_idx = np.flatnonzero(cand_mask)
     query_pts = (pts_w[cand_idx] - 0.012 * nrms_w[cand_idx]) if nrms_w is not None else pts_w[cand_idx]
-    k_nn = min(8, len(skin_h))
-    dists, nn = skin_tree.query(query_pts, k=k_nn, workers=-1)
-    if k_nn == 1:
-        dists = dists[:, None]
-        nn = nn[:, None]
 
-    d_min = dists[:, 0]
-    prox_gate = 1.0 - _smoothstep(0.048, 0.072, d_min)
-    alpha = spatial_gate[cand_idx] * prox_gate
-    use_m = alpha > 0.01
-    if not np.any(use_m):
-        return mapped_h, mapped_w
+    use_igl_surface = (
+        _igl is not None
+        and skin_pts is not None
+        and skin_tris is not None
+        and len(skin_tris) > 0
+        and len(skin_pts) == len(skin_h)
+    )
+    if use_igl_surface:
+        sqr_d, f_idx, closest_c = _igl.point_mesh_squared_distance(
+            np.ascontiguousarray(query_pts, dtype=np.float64),
+            skin_pts,
+            skin_tris,
+        )
+        d_min = np.sqrt(np.maximum(sqr_d, 0.0))
+        prox_gate = 1.0 - _smoothstep(0.048, 0.072, d_min)
+        alpha = spatial_gate[cand_idx] * prox_gate
+        use_m = alpha > 0.01
+        if not np.any(use_m):
+            return mapped_h, mapped_w
 
-    use_rows = cand_idx[use_m]
-    d_sub = dists[use_m]
-    nn_sub = nn[use_m]
-    a_sub = alpha[use_m]
+        use_rows = cand_idx[use_m]
+        a_sub = alpha[use_m]
+        tri_v = skin_tris[f_idx[use_m]]
+        bary = _igl.barycentric_coordinates(
+            closest_c[use_m],
+            skin_pts[tri_v[:, 0]],
+            skin_pts[tri_v[:, 1]],
+            skin_pts[tri_v[:, 2]],
+        )
+        bary = np.where(np.isfinite(bary), np.clip(bary, 0.0, 1.0), 0.0)
+        bsum = bary.sum(axis=1, keepdims=True)
+        bary = np.where(bsum > 1e-12, bary / np.maximum(bsum, 1e-12), 1.0 / 3.0)
+        nn_sub = tri_v
+        gw = bary
+    else:
+        k_nn = min(8, len(skin_h))
+        dists, nn = skin_tree.query(query_pts, k=k_nn, workers=-1)
+        if k_nn == 1:
+            dists = dists[:, None]
+            nn = nn[:, None]
 
-    sigma = np.maximum(0.015, d_sub[:, 0:1] * 0.65)
-    gw = np.exp(-0.5 * ((d_sub / sigma) ** 2))
-    gw /= np.maximum(gw.sum(axis=1, keepdims=True), 1e-12)
+        d_min = dists[:, 0]
+        prox_gate = 1.0 - _smoothstep(0.048, 0.072, d_min)
+        alpha = spatial_gate[cand_idx] * prox_gate
+        use_m = alpha > 0.01
+        if not np.any(use_m):
+            return mapped_h, mapped_w
+
+        use_rows = cand_idx[use_m]
+        d_sub = dists[use_m]
+        nn_sub = nn[use_m]
+        a_sub = alpha[use_m]
+
+        sigma = np.maximum(0.015, d_sub[:, 0:1] * 0.65)
+        gw = np.exp(-0.5 * ((d_sub / sigma) ** 2))
+        gw /= np.maximum(gw.sum(axis=1, keepdims=True), 1e-12)
 
     # Expand columns by 6 to hold top-6 interpolated skin bone weights before downstream top-4 reduction
     out_h = np.hstack([mapped_h.copy(), np.full((n_v, 6), -1, dtype=np.int64)])
@@ -511,34 +558,91 @@ def _lock_garment_armpit_weights_to_skin(
     return out_h, out_w
 
 
+def _capsule_mask(pts_w: np.ndarray, capsules: list[dict[str, Any]], rig: BaseModIasCustomRig) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Return a `(len(pts_w),)` mask of vertices inside any rigid-attachment capsule.
+
+    The capsules are authored by the Blender worker in pre-diffeomorphism HD2 world space, so both
+    endpoints are pushed through the same shared $C^\\infty$ posture diffeomorphism before testing.
+    """
+    mask = np.zeros(len(pts_w), dtype=bool)
+    per_side: list[np.ndarray] = []
+    for cap in capsules:
+        try:
+            a = np.asarray(cap["a"], dtype=np.float64).reshape(1, 3)
+            b = np.asarray(cap["b"], dtype=np.float64).reshape(1, 3)
+            r = float(cap["r"])
+        except (KeyError, TypeError, ValueError):
+            per_side.append(np.zeros(len(pts_w), dtype=bool))
+            continue
+        warped = eval_feminine_ias_diffeomorphism(np.vstack([a, b]), rig.z_ground_shift, rig.posture_strength)
+        a_w, b_w = warped[0], warped[1]
+        ab = b_w - a_w
+        ab_len2 = float(ab @ ab)
+        if ab_len2 < 1e-12:
+            dist = np.linalg.norm(pts_w - a_w, axis=1)
+        else:
+            t = np.clip(((pts_w - a_w) @ ab) / ab_len2, 0.0, 1.0)
+            dist = np.linalg.norm(pts_w - (a_w + np.outer(t, ab)), axis=1)
+        side_m = dist <= (r + 0.004)
+        per_side.append(side_m)
+        mask |= side_m
+    return mask, per_side
+
+
 def _apply_spatial_physics_weights(
     pts_w: np.ndarray,
     mapped_h: np.ndarray,   # (N, K) int64
     mapped_w: np.ndarray,   # (N, K) float64
     is_helmet: bool,
     rig: BaseModIasCustomRig,
-    skin_ref: tuple[cKDTree, np.ndarray, np.ndarray] | None = None,
+    skin_ref: tuple[Any, ...] | None = None,
     nrms_w: np.ndarray | None = None,
     unit_role: str = "",
     shoulder_fix: bool = True,
     knee_blend: bool = True,
     shoulder_twist: bool = False,
     depth_adjusted_knees: set[str] | None = None,
+    rigid_capsules: list[dict[str, Any]] | None = None,
+    diag: list[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Blend smooth 3D spatial spring-bone weights onto breast/butt/hair/skirt/jacket/tail regions
     identically across body skin and Skyrim outfit layers, then snap top-4 influences to `k / 2048`!
+
+    `rigid_capsules` marks mechanically rigid breast attachments (nipple covers / toys). Those pieces
+    are exported 100% on `chest` by the Blender worker; every spatial pass below would either smear
+    them into a soft skin blend or leave them lagging behind the bust, so they are re-locked rigidly
+    onto the matching `phys_breast_l/r` spring bone at the very end (after all stealing).
     """
     low_role = (unit_role or "").lower()
     is_head_accessory = any(k in low_role for k in ("mask", "ear", "hat", "hair", "glasses", "visor", "horn"))
     is_tail_unit = "tail" in low_role
     is_jacket_unit = any(k in low_role for k in ("jacket", "coat", "cloak", "cape", "mantle"))
 
+    chest_h0 = _murmur32_hd2("chest")
+    rigid_mask = np.zeros(len(pts_w), dtype=bool)
+    rigid_side_masks: list[tuple[np.ndarray, str]] = []
+    if rigid_capsules and len(pts_w) > 0:
+        # Only pieces the Blender worker exported as pure `chest` (i.e. `phys_tag == 6` attachments)
+        chest_sum = np.sum(np.where(mapped_h == chest_h0, mapped_w, 0.0), axis=1)
+        pure_chest = chest_sum >= 0.985
+        if np.any(pure_chest):
+            cap_mask, per_side = _capsule_mask(pts_w, rigid_capsules, rig)
+            cap_mask &= pure_chest
+            if np.any(cap_mask):
+                for cap, side_m in zip(rigid_capsules, per_side):
+                    bone_nm = "phys_breast_l" if int(cap.get("side", -1)) < 0 else "phys_breast_r"
+                    rigid_side_masks.append((side_m & pure_chest, bone_nm))
+                rigid_mask = cap_mask
+
     if not is_helmet and len(pts_w) > 0:
         mapped_h, mapped_w = _synchronize_girdle_and_strip_sockets(pts_w, mapped_h, mapped_w)
         # Never weight-glue loose off-shoulder jackets/coats/sleeves onto tight skin underneath!
         if skin_ref is not None and not is_head_accessory and not is_tail_unit and not is_jacket_unit:
+            s_pts = skin_ref[3] if len(skin_ref) > 3 else None
+            s_tris = skin_ref[4] if len(skin_ref) > 4 else None
             mapped_h, mapped_w = _lock_garment_armpit_weights_to_skin(
                 pts_w, nrms_w, mapped_h, mapped_w, skin_ref[0], skin_ref[1], skin_ref[2],
+                skin_pts=s_pts, skin_tris=s_tris,
             )
 
     n_v = len(pts_w)
@@ -767,6 +871,25 @@ def _apply_spatial_physics_weights(
                 allow_inboard_arm_gain=False,
             )
 
+    # Rigid breast attachments: overwrite everything with a single 100% spring-bone influence so the
+    # piece follows the bust 1:1 (no soft skin smear, no `chest` lag, no per-side shear).
+    if np.any(rigid_mask):
+        for side_m, bone_nm in rigid_side_masks:
+            if bone_nm not in extra_by_name:
+                continue
+            b_h = extra_by_name[bone_nm].name_hash
+            m = side_m & rigid_mask
+            if not np.any(m):
+                continue
+            ext_h[m, :] = -1
+            ext_w[m, :] = 0.0
+            ext_h[m, 0] = b_h
+            ext_w[m, 0] = 1.0
+            if diag is not None:
+                diag.append(
+                    f"Rigid breast attachment: {int(np.count_nonzero(m))} vertices locked 100% to `{bone_nm}`"
+                )
+
     # Merge duplicate hashes across columns
     n_cols = ext_h.shape[1]
     for c1 in range(n_cols):
@@ -836,6 +959,7 @@ def upgrade_merged_units_to_ias_custom_rig(
     shoulder_weight_fix: bool = True,
     knee_joint_refit: bool = True,
     shoulder_twist_reweight: bool = False,
+    rigid_attach_capsules: dict[str, list[dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, PatchEntryPayload], list[str]]:
     """Upgrade all visual Units in `unit_entries_by_hex` in-memory to `rig` (custom feminine 63-bone
     proportions, shared C^inf posture diffeomorphism, synchronized shoulder/armpit skin-to-garment
@@ -849,6 +973,9 @@ def upgrade_merged_units_to_ias_custom_rig(
 
     skin_hex_low = {h.lower().removeprefix("0x") for h in (base_skin_hexes or set())}
     roles_low = {k.lower().removeprefix("0x"): v for k, v in (unit_roles or {}).items()}
+    rigid_caps_by_hex = {
+        k.lower().removeprefix("0x"): v for k, v in (rigid_attach_capsules or {}).items() if v
+    }
     # Process base skin Units FIRST so their synchronized canonical weights can anchor puffy garments!
     ordered_items = sorted(
         unit_entries_by_hex.items(),
@@ -857,17 +984,20 @@ def upgrade_merged_units_to_ias_custom_rig(
     skin_pts_chunks: list[np.ndarray] = []
     skin_h_chunks: list[np.ndarray] = []
     skin_w_chunks: list[np.ndarray] = []
-    skin_ref: tuple[cKDTree, np.ndarray, np.ndarray] | None = None
+    skin_tris_chunks: list[np.ndarray] = []
+    skin_vert_cursor = 0
+    skin_ref: tuple[Any, ...] | None = None
 
     upgraded: dict[str, PatchEntryPayload] = {}
 
     for uhex, orig_ent in ordered_items:
         is_base_skin = uhex.lower().removeprefix("0x") in skin_hex_low
         if (not is_base_skin) and skin_ref is None and skin_pts_chunks:
-            sp_all = np.vstack(skin_pts_chunks)
+            sp_all = np.ascontiguousarray(np.vstack(skin_pts_chunks), dtype=np.float64)
             sh_all = np.vstack(skin_h_chunks)
             sw_all = np.vstack(skin_w_chunks)
-            skin_ref = (cKDTree(sp_all), sh_all, sw_all)
+            sf_all = np.ascontiguousarray(np.vstack(skin_tris_chunks), dtype=np.int64) if skin_tris_chunks else None
+            skin_ref = (cKDTree(sp_all), sh_all, sw_all, sp_all, sf_all)
         if orig_ent.type_id != TYPE_UNIT or len(orig_ent.gpu_data) <= 2000:
             upgraded[uhex] = orig_ent
             continue
@@ -1006,11 +1136,18 @@ def upgrade_merged_units_to_ias_custom_rig(
 
             # Resolve per-vertex group_index from section triangles to decode BoneInfo remaps accurately
             vert_grp = np.zeros(vc, dtype=np.int32)
+            unit_tris_local: list[np.ndarray] = []
             for _m_idx_s, sv_off, _sv_cnt, si_off, si_cnt, s_grp in secs:
                 if si_cnt >= 3:
                     s_tris = ibuf_all[si_off : si_off + si_cnt] + int(sv_off - v_start)
                     valid_v = s_tris[(s_tris >= 0) & (s_tris < vc)]
                     vert_grp[valid_v] = int(s_grp)
+                    if is_base_skin and (not is_helmet) and lod_i == 0:
+                        t_cnt = si_cnt // 3
+                        t3 = s_tris[: t_cnt * 3].reshape(t_cnt, 3)
+                        ok_t = np.all((t3 >= 0) & (t3 < vc), axis=1)
+                        if np.any(ok_t):
+                            unit_tris_local.append(t3[ok_t])
 
             bi_rec_idx = min(max(lod_i, 0), len(old_bone_infos) - 1)
             r_indices, remaps = old_bone_infos[bi_rec_idx]
@@ -1070,9 +1207,18 @@ def upgrade_merged_units_to_ias_custom_rig(
                     r_idx_s = np.arange(len(pts_w_new))[:, None]
                     sh_pad = sh_sync[r_idx_s, top5_ord]
                     sw_pad = sw_sync[r_idx_s, top5_ord]
+                n_kept = int(keep_outer.sum())
                 skin_pts_chunks.append(pts_w_new[keep_outer])
                 skin_h_chunks.append(sh_pad[keep_outer])
                 skin_w_chunks.append(sw_pad[keep_outer])
+                if unit_tris_local and n_kept > 0:
+                    u_tris = np.vstack(unit_tris_local)
+                    tri_keep = keep_outer[u_tris[:, 0]] & keep_outer[u_tris[:, 1]] & keep_outer[u_tris[:, 2]]
+                    if np.any(tri_keep):
+                        local_remap = np.full(vc, -1, dtype=np.int64)
+                        local_remap[keep_outer] = np.arange(n_kept, dtype=np.int64) + skin_vert_cursor
+                        skin_tris_chunks.append(local_remap[u_tris[tri_keep]])
+                skin_vert_cursor += n_kept
 
             out_h, out_w = _apply_spatial_physics_weights(
                 pts_w_new,
@@ -1087,6 +1233,8 @@ def upgrade_merged_units_to_ias_custom_rig(
                 knee_blend=knee_joint_refit,
                 shoulder_twist=shoulder_twist_reweight,
                 depth_adjusted_knees=depth_adjusted_knees,
+                rigid_capsules=rigid_caps_by_hex.get(uhex.lower().removeprefix("0x")),
+                diag=logs,
             )
 
             all_new_pos[v_start:v_end] = pts_w_new
