@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ from skyrim_to_hd2.native_shader_mat import (
     dxbc_checksum,
     encode_render_config_sjson,
     load_carrier_material,
+    murmur64a,
     parse_dxbc_chunks,
     pass_hash32,
     patch_carrier_toc_and_gpu,
@@ -121,12 +123,20 @@ class TestNativeShaderMaterial(unittest.TestCase):
             4,
         )
         tree = decode_render_config_sjson(patched)
-        names_def = [p.get("name") for p in tree["layer_configs"]["default"] if isinstance(p, dict)]
-        self.assertEqual(names_def, ["hdr_transparent", "hdr_screen_effects", QUEUE_WORLD_PREREQ, None])
-        q_w = tree["layer_configs"]["default"][2]
-        self.assertEqual(q_w["render_targets"], ["hdr0_fullres"])
-        self.assertEqual(q_w["depth_stencil_target"], "stable_depth_buffer_fullres")
-        self.assertNotIn("input_resources", q_w)
+        def_entries = tree["layer_configs"]["default"]
+        self.assertEqual([p.get("name") for p in def_entries], ["hdr_transparent", "hdr_screen_effects", None, None])
+        q_branch = def_entries[2]
+        self.assertEqual(q_branch["type"], "static_branch")
+        self.assertEqual([x["upscaling_method"].value for x in q_branch["render_settings_any"]], [1, 2, 3, 4])
+        q_cb = q_branch["pass"][0]
+        self.assertEqual(q_cb["render_settings"], {"checkerboarding_enabled": True})
+        q_w_raw = q_cb["fail"][0]
+        q_w_stable = q_branch["fail"][0]
+        self.assertEqual(q_w_raw["name"], QUEUE_WORLD_PREREQ)
+        self.assertEqual(q_w_raw["render_targets"], ["hdr0_fullres"])
+        self.assertEqual(q_w_raw["depth_stencil_target"], "depth_stencil_buffer")
+        self.assertEqual(q_w_stable["depth_stencil_target"], "stable_depth_buffer_fullres")
+        self.assertNotIn("input_resources", q_w_raw)
 
         names_ui = [p.get("name") for p in tree["layer_configs"]["ui_3d"]]
         self.assertEqual(names_ui, ["ui_3d_pre", "ui_3d", QUEUE_UI_PREREQ])
@@ -225,17 +235,38 @@ class TestNativeShaderMaterial(unittest.TestCase):
         gd = Path(gd_str)
         c_toc, c_gpu = load_carrier_material(gd)
         params_prereq = LatexShaderParams(base_alpha_scale=0.38, edge_alpha=0.88, use_prereq_queues=True)
+        test_mat_id = 0xA89B093FA17CE3D8
         n_toc, n_gpu = patch_carrier_toc_and_gpu(
             c_toc,
             c_gpu,
             {0: 0xAA, 1: 0xBB, 2: 0xCC, 3: 0xDD, 5: 0xEE},
             params_prereq,
+            material_id=test_mat_id,
         )
         self.assertEqual(len(n_toc), len(c_toc))
         self.assertEqual(struct.unpack_from("<I", n_toc, 16)[0], len(n_gpu))
         self.assertEqual(struct.unpack_from("<I", n_gpu, 8)[0], len(n_gpu) - 8)
         prog_off = struct.unpack_from("<I", n_gpu, 20)[0]
+        base_off = struct.unpack_from("<I", n_gpu, 28)[0]
         self.assertEqual(struct.unpack_from("<I", n_gpu, 24)[0], len(n_gpu) - prog_off - 8)
+        # Verify `_material_name` (`mat_id >> 32`) in both header and condition table base
+        self.assertEqual(struct.unpack_from("<I", n_gpu, 4)[0], test_mat_id >> 32)
+        self.assertEqual(struct.unpack_from("<I", n_gpu, base_off + 4)[0], test_mat_id >> 32)
+        # Verify technique ID isolation & multiset parity between descriptors and condition routing table
+        n_tech = struct.unpack_from("<I", n_gpu, 44)[0]
+        c_desc_tids = [struct.unpack_from("<I", c_gpu, 48 + i * 88)[0] for i in range(n_tech)]
+        n_desc_tids = [struct.unpack_from("<I", n_gpu, 48 + i * 88)[0] for i in range(n_tech)]
+        self.assertTrue(set(c_desc_tids).isdisjoint(set(n_desc_tids)))
+        cond_cnt = struct.unpack_from("<I", n_gpu, base_off + 20)[0]
+        c_at = (base_off + 28 + 7) & ~7
+        c_pos = (c_at + cond_cnt * 24 + 7) & ~7
+        cond_tids: list[int] = []
+        for ci in range(cond_cnt):
+            nf = struct.unpack_from("<I", n_gpu, c_at + ci * 24 + 16)[0]
+            foffs = [c_pos + j * 24 for j in range(nf)]
+            c_pos += nf * 24 + sum(struct.unpack_from("<I", n_gpu, p + 16)[0] for p in foffs)
+            cond_tids.extend(struct.unpack_from("<I", n_gpu, p)[0] for p in foffs)
+        self.assertEqual(Counter(n_desc_tids), Counter(cond_tids))
         n_blk, n_prog = verify_gpu_program_layout(n_gpu)
         self.assertEqual(n_blk, 39)
         self.assertEqual(n_prog, 119)
@@ -260,8 +291,13 @@ class TestNativeShaderMaterial(unittest.TestCase):
         self.assertEqual(texs_patched[6:], texs_carrier[6:])
 
         # Verify single-RT states across LOD/World/Thumb/UI (Cull=state 1, Stencil OFF=state 13, RT1/2=0)
+        _, _, carrier_blocks, _ = _parse_and_verify_gpu_blocks(c_gpu)
         _, _, parsed_blocks, _ = _parse_and_verify_gpu_blocks(n_gpu)
         for bi, pi in [(0, 0), (5, 0), (26, 4), (31, 4)]:
+            orig_ps = carrier_blocks[bi][pi].stages[4]
+            new_ps = parsed_blocks[bi][pi].stages[4]
+            self.assertNotEqual(new_ps.name, orig_ps.name)
+            self.assertEqual(new_ps.name, ((murmur64a(bytes(new_ps.blob), 0) >> 32) & 0xFFFFFFFF) or 1)
             st_buf = parsed_blocks[bi][pi].states
             n_st = struct.unpack_from("<I", parsed_blocks[bi][pi].header, 8)[0]
             st_map = {

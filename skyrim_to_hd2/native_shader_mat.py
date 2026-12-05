@@ -1066,9 +1066,22 @@ def encode_render_config_sjson(tree: dict[str, Any]) -> bytes:
     return bytes(out)
 
 
+def _render_config_has_queue(node: Any, queue_name: str) -> bool:
+    if isinstance(node, dict):
+        if node.get("name") == queue_name:
+            return True
+        for key in ("pass", "fail"):
+            branch = node.get(key)
+            if isinstance(branch, list) and any(_render_config_has_queue(item, queue_name) for item in branch):
+                return True
+    return False
+
+
 def patch_render_config_toc(raw_toc: bytes) -> bytes:
     """Insert single-RT back-to-front translucent queues into `render_config`:
       - `s2h_translucent_world` right after `hdr_screen_effects` in `default`
+        (binding raw `depth_stencil_buffer` when TAA/FSR/DLSS/XeSS upscaling is active
+        and checkerboarding is disabled so world depth testing matches opaque character passes)
       - `s2h_translucent_ui`    right after `ui_3d`              in `ui_3d`
       - `s2h_translucent_thumb` right after `thumbnail_ui_3d`    in `thumbnail_ui_3d`
     """
@@ -1076,7 +1089,7 @@ def patch_render_config_toc(raw_toc: bytes) -> bytes:
     lc = tree["layer_configs"]
 
     default_passes: list[Any] = lc["default"]
-    if not any(isinstance(p, dict) and p.get("name") == QUEUE_WORLD_PREREQ for p in default_passes):
+    if not any(_render_config_has_queue(p, QUEUE_WORLD_PREREQ) for p in default_passes):
         idx_hse = next(
             (i for i, p in enumerate(default_passes) if isinstance(p, dict) and p.get("name") == "hdr_screen_effects"),
             None,
@@ -1084,14 +1097,39 @@ def patch_render_config_toc(raw_toc: bytes) -> bytes:
         if idx_hse is None:
             raise ValueError("Vanilla render_config missing default.hdr_screen_effects")
         # Clone `hdr_screen_effects` cleanly: it executes post-`checkerboard_resolve`
-        # on `hdr0_fullres` + `stable_depth_buffer_fullres` and MUST NOT inherit
-        # pre-resolve `hdr_transparent` `input_resources` (`linear_depth`, `dynamic_dof_lookup`, etc.),
-        # which cause DXGI_ERROR_DEVICE_REMOVED at boot/shader initialization.
-        world_pass = dict(default_passes[idx_hse])
-        world_pass["name"] = QUEUE_WORLD_PREREQ
-        world_pass["profiling_scope"] = QUEUE_WORLD_PREREQ
-        world_pass["sort"] = "BACK_FRONT"
-        default_passes.insert(idx_hse + 1, world_pass)
+        # on `hdr0_fullres` and MUST NOT inherit pre-resolve `hdr_transparent`
+        # `input_resources` (`linear_depth`, `dynamic_dof_lookup`, etc.), which cause
+        # DXGI_ERROR_DEVICE_REMOVED at boot/shader initialization.
+        world_pass_stable = dict(default_passes[idx_hse])
+        world_pass_stable["name"] = QUEUE_WORLD_PREREQ
+        world_pass_stable["profiling_scope"] = QUEUE_WORLD_PREREQ
+        world_pass_stable["sort"] = "BACK_FRONT"
+
+        # Under upscaling_method in (1..4) with checkerboarding disabled (standard PC DLSS/FSR/XeSS/TAA),
+        # `stable_depth_buffer_fullres` is a separate SHADOW_MAP TAA-depth target rather than an alias
+        # of `depth_stencil_buffer`; switch cleanly to `depth_stencil_buffer` so world geometry passes Z-test.
+        world_pass_raw_depth = dict(world_pass_stable)
+        world_pass_raw_depth["depth_stencil_target"] = "depth_stencil_buffer"
+
+        world_branch = {
+            "type": "static_branch",
+            "render_settings_any": [
+                {"upscaling_method": _SJsonInt(1)},
+                {"upscaling_method": _SJsonInt(2)},
+                {"upscaling_method": _SJsonInt(3)},
+                {"upscaling_method": _SJsonInt(4)},
+            ],
+            "pass": [
+                {
+                    "type": "static_branch",
+                    "render_settings": {"checkerboarding_enabled": True},
+                    "pass": [world_pass_stable],
+                    "fail": [world_pass_raw_depth],
+                }
+            ],
+            "fail": [world_pass_stable],
+        }
+        default_passes.insert(idx_hse + 1, world_branch)
 
     for layer_key, base_name, custom_name in (
         ("ui_3d", "ui_3d", QUEUE_UI_PREREQ),
@@ -1401,11 +1439,64 @@ def _variant_kind_for_block(block_idx: int, pass_idx: int) -> str | None:
     return None
 
 
+def _isolate_carrier_gpu_identity(out: bytearray, prog_off: int, material_id: int) -> None:
+    """Bind `_material_name` (`file_id >> 32`) and isolate technique IDs per material.
+
+    Stingray requires `gpu+4 == gpu[base+4] == material_id >> 32`, and caches compiled
+    techniques/pipelines by 32-bit technique ID across descriptors (`48 + 88*i`) and the
+    condition routing table (`[base..prog_off]`). Leaving vanilla `0x26f45179` IDs causes
+    custom materials to resolve to or be rejected against the vanilla carrier cache.
+    """
+    mat_name32 = (material_id >> 32) & 0xFFFFFFFF
+    base = struct.unpack_from("<I", out, 28)[0]
+    if base + 28 > prog_off:
+        raise ValueError(f"Carrier GPU condition table header out of bounds: {base:#x} vs {prog_off:#x}")
+    struct.pack_into("<I", out, 4, mat_name32)
+    struct.pack_into("<I", out, base + 4, mat_name32)
+
+    n_tech = struct.unpack_from("<I", out, 44)[0]
+    if 48 + n_tech * 88 > prog_off:
+        raise ValueError(f"Carrier GPU technique table out of bounds: n_tech={n_tech}, prog_off={prog_off:#x}")
+
+    tech_remap: dict[int, int] = {}
+    used_tids: set[int] = set()
+    for i in range(n_tech):
+        desc_off = 48 + i * 88
+        old_tid = struct.unpack_from("<I", out, desc_off)[0]
+        if old_tid not in tech_remap:
+            cand = ((murmur64a(struct.pack("<QI", material_id, old_tid), 0) >> 32) & 0xFFFFFFFF) or 1
+            while cand == old_tid or cand in used_tids:
+                cand = ((cand + 1) & 0xFFFFFFFF) or 1
+            used_tids.add(cand)
+            tech_remap[old_tid] = cand
+        struct.pack_into("<I", out, desc_off, tech_remap[old_tid])
+
+    cond_count = struct.unpack_from("<I", out, base + 20)[0]
+    at = (base + 28 + 7) & ~7
+    pos = (at + cond_count * 24 + 7) & ~7
+    if pos > prog_off:
+        raise ValueError(f"Carrier GPU condition array out of bounds: {pos:#x} > {prog_off:#x}")
+    for ci in range(cond_count):
+        n_fields = struct.unpack_from("<I", out, at + ci * 24 + 16)[0]
+        field_offs = [pos + j * 24 for j in range(n_fields)]
+        pos += n_fields * 24
+        if pos > prog_off:
+            raise ValueError(f"Carrier GPU condition fields out of bounds at entry {ci}")
+        pos += sum(struct.unpack_from("<I", out, p + 16)[0] for p in field_offs)
+        if pos > prog_off:
+            raise ValueError(f"Carrier GPU condition payload out of bounds at entry {ci}: {pos:#x} > {prog_off:#x}")
+        for p in field_offs:
+            old_tid = struct.unpack_from("<I", out, p)[0]
+            if old_tid in tech_remap:
+                struct.pack_into("<I", out, p, tech_remap[old_tid])
+
+
 def patch_carrier_toc_and_gpu(
     carrier_toc: bytes,
     carrier_gpu: bytes,
     tex_ids: dict[int, int],
     params: LatexShaderParams,
+    material_id: int | None = None,
 ) -> tuple[bytes, bytes]:
     """Patch `0x26f45179d9fce2b7` TOC texture slots + GPU pass queues, blend/depth states, and PS shaders.
 
@@ -1472,6 +1563,9 @@ def patch_carrier_toc_and_gpu(
         94: 15,  # WriteMask = RGBA
     }
 
+    if material_id is not None:
+        _isolate_carrier_gpu_identity(out, prog_off, material_id)
+
     for bi, block in enumerate(blocks):
         _pad_to(out, 8)
         hdrs_at = len(out)
@@ -1500,12 +1594,14 @@ def patch_carrier_toc_and_gpu(
 
             for st_idx, st in enumerate(prog.stages):
                 blob = st.blob
+                st_name = st.name
                 if st_idx == 4 and target_kind is not None and blob:
                     blob = splice_latex_ps(blob, target_kind, params)
-                    struct.pack_into("<I", out, hdr_at + 32 + st_idx * 80 + 8, len(blob))
+                    st_name = ((murmur64a(blob, 0) >> 32) & 0xFFFFFFFF) or 1
+                    struct.pack_into("<2I", out, hdr_at + 32 + st_idx * 80 + 8, len(blob), st_name)
                 out.extend(blob)
                 _pad_to(out, 4)
-                out.extend(struct.pack("<I", st.name))
+                out.extend(struct.pack("<I", st_name))
                 _pad_to(out, 8)
                 for meta_bytes in st.meta:
                     out.extend(meta_bytes)

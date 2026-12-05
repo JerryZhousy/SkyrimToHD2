@@ -2204,6 +2204,7 @@ def build_hd2_native_latex_material_and_textures(
             5: alp_id,
         },
         params=params,
+        material_id=mat_id,
     )
     return mat_toc, mat_gpu, [
         (alb_id, alb_toc, alb_gpu),
