@@ -70,6 +70,15 @@ python -m skyrim_to_hd2 build -c configs\my_outfit.json
 4. 涉及外观、脸型、高跟裸脚、肩臂体态或贴图改动时，检查 `_work\_jslot_baked_face_512.png`（路线 A）、`*_preview_source.png`、`*_preview_hd2.png` 与 `*_preview_ias.png`，不凭日志盲判视觉效果。
 5. 按上方同步规则更新 `docs/agent/status-and-handover.md`（及涉及协议变更时的 `docs/agent/constraints-and-protocols.md`），若改动了 CLI 子命令或配置字段同步更新 `README.md`。
 
+## 提交纪律（功能做完即提交）
+
+一个功能**完整完成**后必须当场执行 `git commit`，不要等用户提醒。判定「完整完成」= 代码改动已落地 + 上文「改动后的交付门」五项全部通过 + 活文档（`docs/agent/status-and-handover.md`，涉及协议变更时含 `docs/agent/constraints-and-protocols.md`）已在同一轮同步。提交时遵守：
+
+- 提交前用 `git status` / `git diff` 复核，只暂存本轮相关文件；`out\` 产物、`_work\` 临时文件、生成的 `*.zip`、预览图与本地环境文件（`.env`）不要进提交。
+- 一个功能一个 commit，不要把多个不相关功能混进同一次提交；工作区里遗留的他人/上一轮 WIP 改动（例如备份到 `refs/backups/*` 的那类）不要顺手带上，确认归属不明时先问用户。
+- 提交信息用「`type(scope): 一句话摘要`」+ 正文写根因、改动范围与实测结果；字节偏移、哈希种子、实测数字放正文，不要堆进标题。
+- 仍然禁止 `git push`，以及 `git reset --hard`、`git checkout --`、`git clean`、`git commit --amend`、`--force` 等会丢弃工作区改动或改写历史的操作，除非用户明确指示。
+
 ## 禁止触碰边界
 
-不要修改 `MO2` 目录下的任何游戏 Mod、`overwrite` 或 `modlist.txt`。不要修改 `HD2ModManager`、`HD2 角色模组库` 或 `IAS 安装目录` 内的现有文件（除非用户明确指示执行写库导入）。不要移动或清理 `docs/` 下用户放置的未登记文件。`out\` 下的旧目录与临时文件在清理前先确认没有对应的有效基线。未收到用户明确指令前不要执行 `git commit`、`git push` 或任何会丢弃工作区改动/改写提交历史的 Git 操作（如 `git reset --hard`、`git checkout --`、`git clean`）。
+不要修改 `MO2` 目录下的任何游戏 Mod、`overwrite` 或 `modlist.txt`。不要修改 `HD2ModManager`、`HD2 角色模组库` 或 `IAS 安装目录` 内的现有文件（除非用户明确指示执行写库导入）。不要移动或清理 `docs/` 下用户放置的未登记文件。`out\` 下的旧目录与临时文件在清理前先确认没有对应的有效基线。Git 操作边界见上方「提交纪律」：功能完整完成后允许并应当直接 `git commit`；`git push` 与任何会丢弃工作区改动/改写提交历史的操作仍需用户明确指令。
