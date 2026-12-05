@@ -40,6 +40,33 @@ from .nif_reader import NifShape, NifShader, _compute_vertex_normals
 # DXGI formats carrying explicit sRGB transfer function (preserve stored sRGB bytes when linear=False)
 _SRGB_DXGI_FORMATS: frozenset[int] = frozenset({29, 72, 75, 78, 91, 93, 99})
 
+# In-game verified (Helldivers 2 Ship + Armory, EvilFall Re EFR_MainSuit.t__sheer 2026-12-05)
+# black obsidian semi-transparent latex reference sample.
+BLACK_TRANSLUCENT_LATEX_SAMPLE: dict[str, object] = {
+    "name": "black_translucent_latex",
+    "albedo_rgba": (6, 7, 9, 255),
+    "rmo_rgba": (28, 0, 255, 0),
+    "normal_rgba": (128, 128, 255, 255),
+    "emissive_rgba": (0, 0, 0, 255),
+    "alpha_scale": 1.25,
+    "alpha_min_u8": 112,
+    "alpha_max_u8": 218,
+    "alpha_default_u8": 191,
+    "shader_params": LatexShaderParams(
+        base_alpha_scale=1.0,
+        edge_alpha=0.90,
+        fresnel_power=2.6,
+        fresnel_strength=1.0,
+        specular_boost=0.90,
+        specular_preserve=0.92,
+        clearcoat_roughness=0.10,
+        rim_boost=0.05,
+        rim_power=3.2,
+        double_sided=True,
+        use_prereq_queues=True,
+    ),
+}
+
 
 def _pow2_fit(w: int, h: int, max_size: int) -> tuple[int, int]:
     """Fit (w, h) to power-of-two dimensions <= max_size (required by VTF)."""
@@ -1420,12 +1447,22 @@ class MaterialCompiler:
 
         if can_native_latex and is_sheer_weave_cup:
             # Split smooth dark sheer panels (`__sheer`, e.g. EFR_MainSuit.t__sheer):
-            # Render as deep smoked obsidian continuous semi-transparent latex over skin!
-            sh_a_u8 = int(np.clip(round(samp_p50_a * 1.25), 112, 218)) if samp_p50_a < 245 else 184
-            albedo_64 = np.full((64, 64, 4), [6, 7, 9, 255], dtype=np.uint8)
-            rmo_64 = np.full((64, 64, 4), [28, 0, 255, 0], dtype=np.uint8)
-            norm_64 = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
-            em_64 = np.full((64, 64, 4), [0, 0, 0, 255], dtype=np.uint8)
+            # Apply the verified `BLACK_TRANSLUCENT_LATEX_SAMPLE` preset over skin.
+            bsamp = BLACK_TRANSLUCENT_LATEX_SAMPLE
+            if samp_p50_a < 245:
+                sh_a_u8 = int(
+                    np.clip(
+                        round(samp_p50_a * float(bsamp["alpha_scale"])),  # type: ignore[arg-type]
+                        int(bsamp["alpha_min_u8"]),  # type: ignore[arg-type]
+                        int(bsamp["alpha_max_u8"]),  # type: ignore[arg-type]
+                    )
+                )
+            else:
+                sh_a_u8 = int(bsamp["alpha_default_u8"])  # type: ignore[arg-type]
+            albedo_64 = np.full((64, 64, 4), list(bsamp["albedo_rgba"]), dtype=np.uint8)  # type: ignore[arg-type]
+            rmo_64 = np.full((64, 64, 4), list(bsamp["rmo_rgba"]), dtype=np.uint8)  # type: ignore[arg-type]
+            norm_64 = np.full((64, 64, 4), list(bsamp["normal_rgba"]), dtype=np.uint8)  # type: ignore[arg-type]
+            em_64 = np.full((64, 64, 4), list(bsamp["emissive_rgba"]), dtype=np.uint8)  # type: ignore[arg-type]
             alpha_64 = np.full((64, 64, 4), [sh_a_u8, sh_a_u8, sh_a_u8, sh_a_u8], dtype=np.uint8)
             translucent_spec = {
                 "kind": "native_latex",

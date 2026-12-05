@@ -16,6 +16,7 @@ from PIL import Image
 
 from skyrim_to_hd2.config import ProjectConfig
 from skyrim_to_hd2.materials import (
+    BLACK_TRANSLUCENT_LATEX_SAMPLE,
     MaterialCompiler,
     build_hd2_custom_materials_batch_with_gpu,
 )
@@ -226,6 +227,15 @@ class TestNativeShaderMaterial(unittest.TestCase):
             self.assertIsNotNone(cm_exp.translucent_spec)
             assert cm_exp.translucent_spec is not None
             self.assertEqual(cm_exp.translucent_spec["kind"], "native_latex")
+
+            # Verified black translucent latex reference sample invariant
+            self.assertEqual(BLACK_TRANSLUCENT_LATEX_SAMPLE["albedo_rgba"], (6, 7, 9, 255))
+            self.assertEqual(BLACK_TRANSLUCENT_LATEX_SAMPLE["rmo_rgba"], (28, 0, 255, 0))
+            self.assertEqual(BLACK_TRANSLUCENT_LATEX_SAMPLE["alpha_default_u8"], 191)
+            sp = BLACK_TRANSLUCENT_LATEX_SAMPLE["shader_params"]
+            assert isinstance(sp, LatexShaderParams)
+            self.assertAlmostEqual(sp.edge_alpha, 0.90, places=3)
+            self.assertAlmostEqual(sp.rim_boost, 0.05, places=3)
 
     def test_real_carrier_0x26f45179d9fce2b7_splice_if_game_data_present(self) -> None:
         cfg = ProjectConfig()
