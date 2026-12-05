@@ -731,3 +731,291 @@ def render_hd2_units_preview_sheet(
     out.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out)
     return out
+
+
+# ──────────────────────────────────────────────────────────────────────────────────────────────
+# Diagnostic previews: fit-distance heat map, normal-orientation colours, weight-cliff highlight.
+# These render the same 4-panel HD2 sheet but replace the flat part palette with a per-triangle
+# diagnostic colour, so clipping / flipped normals / shoulder-armpit weight cliffs become visible
+# without booting the game.
+# ──────────────────────────────────────────────────────────────────────────────────────────────
+
+DIAGNOSTIC_MODES = ("fit", "normals", "weights")
+
+# Diagnostic palettes (theme independent: the sheet is a rendered artefact, not UI chrome)
+_COL_CLEAR = np.array([64, 74, 86], dtype=np.float32)       # no issue
+_COL_WARN = np.array([228, 190, 60], dtype=np.float32)      # marginal
+_COL_BAD = np.array([222, 48, 48], dtype=np.float32)        # penetrating / folded
+_COL_FLIP = np.array([220, 60, 220], dtype=np.float32)      # flipped normal
+
+
+def _closest_point_on_triangles_batch(
+    p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Closest point on a batch of triangles for a batch of points (Ericson's method).
+
+    `p` is `(n, 1, 3)`, `a`/`b`/`c` are `(n, m, 3)`; returns `(dist2, closest)` shaped `(n, m)`
+    and `(n, m, 3)`. Padding slots are expected to be degenerate and are masked by the caller.
+    """
+    ab = b - a
+    ac = c - a
+    ap = p - a
+    d1 = np.einsum("nmj,nmj->nm", ab, ap)
+    d2 = np.einsum("nmj,nmj->nm", ac, ap)
+    bp = p - b
+    d3 = np.einsum("nmj,nmj->nm", ab, bp)
+    d4 = np.einsum("nmj,nmj->nm", ac, bp)
+    cp = p - c
+    d5 = np.einsum("nmj,nmj->nm", ab, cp)
+    d6 = np.einsum("nmj,nmj->nm", ac, cp)
+
+    va = d3 * d6 - d5 * d4
+    vb = d5 * d2 - d1 * d6
+    vc = d1 * d4 - d3 * d2
+    denom = va + vb + vc
+    safe = np.abs(denom) > 1e-20
+    v = np.where(safe, vb / np.where(safe, denom, 1.0), 0.0)
+    w = np.where(safe, vc / np.where(safe, denom, 1.0), 0.0)
+    u = 1.0 - v - w
+
+    closest = a + ab * v[..., None] + ac * w[..., None]
+
+    # Edge / vertex region fallbacks (applied only where the barycentric solution escaped)
+    inside = (u >= 0.0) & (v >= 0.0) & (w >= 0.0)
+    t_ab = np.clip(np.where(np.abs(d1 - d3) > 1e-20, d1 / np.where(np.abs(d1 - d3) > 1e-20, d1 - d3, 1.0), 0.0), 0.0, 1.0)
+    t_ac = np.clip(np.where(np.abs(d2 - d6) > 1e-20, d2 / np.where(np.abs(d2 - d6) > 1e-20, d2 - d6, 1.0), 0.0), 0.0, 1.0)
+    t_bc = np.clip(np.where(np.abs(d3 - d5) > 1e-20, d3 / np.where(np.abs(d3 - d5) > 1e-20, d3 - d5, 1.0), 0.0), 0.0, 1.0)
+    on_ab = a + ab * t_ab[..., None]
+    on_ac = a + ac * t_ac[..., None]
+    on_bc = b + (c - b) * t_bc[..., None]
+
+    region_a = (d1 <= 0.0) & (d2 <= 0.0)
+    region_b = (d3 >= 0.0) & (d5 >= d3)
+    region_c = (d6 >= 0.0) & (d4 >= d6)
+    edge_ab = (~inside) & (~region_a) & (~region_b) & (~region_c) & (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+    edge_ac = (~inside) & (~region_a) & (~region_b) & (~region_c) & (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+
+    closest = np.where(edge_ab[..., None], on_ab, closest)
+    closest = np.where(edge_ac[..., None], on_ac, closest)
+    closest = np.where((~inside & ~region_a & ~region_b & region_c)[..., None], on_bc, closest)
+    closest = np.where((region_c & ~region_b & ~region_a)[..., None], c, closest)
+    closest = np.where((region_b & ~region_a)[..., None], b, closest)
+    closest = np.where(region_a[..., None], a, closest)
+
+    diff = p - closest
+    return np.einsum("nmj,nmj->nm", diff, diff), closest
+
+
+def signed_distance_to_surface(
+    points: np.ndarray,
+    skin_verts: np.ndarray,
+    skin_tris: np.ndarray,
+    cell: float = 0.02,  # kept for call-site compatibility; the KD-tree replaces the voxel grid
+    ring: int = 2,       # kept for call-site compatibility; unused
+    neighbours: int = 8,
+    chunk: int = 200_000,
+) -> np.ndarray:
+    """Signed distance (metres) from `points` to the `skin` surface; negative means penetrating.
+
+    Candidates come from a `cKDTree` over triangle centroids (`neighbours` per point), then the
+    exact closest point is solved on those triangles. The sign comes from the winning triangle's
+    geometric normal, auto-oriented by majority vote so the result is independent of the file's
+    winding convention. Processing is chunked to keep peak memory bounded on full characters.
+    """
+    from scipy.spatial import cKDTree
+
+    sv = np.asarray(skin_verts, dtype=np.float64)
+    st = np.asarray(skin_tris, dtype=np.int64)
+    pts = np.asarray(points, dtype=np.float64)
+    if len(pts) == 0 or len(st) == 0:
+        return np.zeros((len(pts),), dtype=np.float64)
+
+    a_all, b_all, c_all = sv[st[:, 0]], sv[st[:, 1]], sv[st[:, 2]]
+    tri_normal = np.cross(b_all - a_all, c_all - a_all)
+    nlen = np.linalg.norm(tri_normal, axis=1)
+    tri_normal = tri_normal / np.maximum(nlen, 1e-12)[:, None]
+
+    # HD2 unit triangles may be stored clockwise, so orient the surface by majority vote against
+    # the mesh centroid instead of trusting the winding (a garment vertex outside the body must
+    # come out positive regardless of the file's winding convention).
+    tri_center = (a_all + b_all + c_all) / 3.0
+    outward = np.einsum("ij,ij->i", tri_normal, tri_center - sv.mean(axis=0))
+    if float(np.sum(outward)) < 0.0:
+        tri_normal = -tri_normal
+
+    tree = cKDTree(tri_center)
+    k = int(max(1, min(neighbours, len(st))))
+    out = np.empty((len(pts),), dtype=np.float64)
+    for lo in range(0, len(pts), chunk):
+        block = pts[lo : lo + chunk]
+        _d, near_t = tree.query(block, k=k)
+        near_t = np.asarray(near_t, dtype=np.int64)
+        if k == 1:
+            near_t = near_t[:, None]
+        p3 = block[:, None, :]
+        dist2, closest = _closest_point_on_triangles_batch(
+            p3, a_all[near_t], b_all[near_t], c_all[near_t]
+        )
+        best = np.argmin(dist2, axis=1)
+        rows = np.arange(len(block))
+        best_tri = near_t[rows, best]
+        diff = block - closest[rows, best]
+        sign = np.where(np.einsum("ij,ij->i", diff, tri_normal[best_tri]) >= 0.0, 1.0, -1.0)
+        out[lo : lo + chunk] = sign * np.sqrt(np.maximum(dist2[rows, best], 0.0))
+    return out
+
+
+def diag_fit_distance_colors(
+    garment_verts: np.ndarray,
+    garment_tris: np.ndarray,
+    skin_verts: np.ndarray,
+    skin_tris: np.ndarray,
+    tolerance_m: float = 0.0015,
+    cell: float = 0.02,
+) -> np.ndarray:
+    """Per-triangle RGB colours: red = penetrating, yellow = within tolerance, grey = clear."""
+    v = np.asarray(garment_verts, dtype=np.float64)
+    t = np.asarray(garment_tris, dtype=np.int64)
+    sd = signed_distance_to_surface(v, skin_verts, skin_tris, cell=cell)
+    tri_d = sd[t].mean(axis=1)
+    cols = np.tile(_COL_CLEAR, (len(t), 1))
+    warn = (tri_d >= -tolerance_m) & (tri_d < tolerance_m)
+    bad = tri_d < -tolerance_m
+    cols[warn] = _COL_WARN
+    cols[bad] = _COL_BAD
+    return cols.astype(np.float32)
+
+
+def diag_normal_orientation_colors(
+    verts: np.ndarray,
+    tris: np.ndarray,
+    vert_normals: np.ndarray | None = None,
+) -> np.ndarray:
+    """Per-triangle RGB colours: the dominant normal axis as a bright/dark signed channel.
+
+    `+X/+Y/+Z` render as bright red/green/blue, `-X/-Y/-Z` as the same channel darkened, so an
+    inward-facing patch shows up as the dark twin of its bright neighbours. When explicit vertex
+    normals are supplied, triangles whose winding contradicts them are painted magenta (exact
+    flip test); without them the sheet stays a pure signed-axis map, because a centroid heuristic
+    is unreliable on limbs.
+    """
+    v = np.asarray(verts, dtype=np.float64)
+    t = np.asarray(tris, dtype=np.int64)
+    if len(t) == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+
+    a, b, c = v[t[:, 0]], v[t[:, 1]], v[t[:, 2]]
+    geo = np.cross(b - a, c - a)
+    glen = np.linalg.norm(geo, axis=1)
+    geo_n = geo / np.maximum(glen, 1e-12)[:, None]
+
+    axis = np.abs(geo_n)
+    dominant = np.argmax(axis, axis=1)
+    rows = np.arange(len(t))
+    positive = geo_n[rows, dominant] >= 0.0
+    cols = np.full((len(t), 3), 25.0, dtype=np.float32)
+    cols[rows, dominant] = np.where(positive, 235.0, 80.0)
+
+    if vert_normals is not None:
+        vn = np.asarray(vert_normals, dtype=np.float64)
+        ref = vn[t[:, 0]] + vn[t[:, 1]] + vn[t[:, 2]]
+        rlen = np.linalg.norm(ref, axis=1)
+        ref_n = ref / np.maximum(rlen, 1e-12)[:, None]
+        flipped = np.einsum("ij,ij->i", geo_n, ref_n) < 0.0
+        cols[flipped] = _COL_FLIP
+
+    return cols.astype(np.float32)
+
+
+def diag_weight_cliff_colors(
+    verts: np.ndarray,
+    tris: np.ndarray,
+    bone_indices: np.ndarray,
+    bone_weights: np.ndarray,
+    focus_hashes: set[int] | None = None,
+    threshold: float = 0.35,
+) -> np.ndarray:
+    """Per-triangle RGB colours: yellow->red where neighbouring vertices' weights jump.
+
+    A cliff is `max(|w_i - w_j|)` over the three edges of the triangle, measured on the summed
+    weight of `focus_hashes` (e.g. the armpit `chest` / `l_upperarm` set). Values at or above
+    `threshold` are exactly the discontinuity that tears the shoulder/armpit region when posing.
+    """
+    v = np.asarray(verts, dtype=np.float64)
+    t = np.asarray(tris, dtype=np.int64)
+    bi = np.asarray(bone_indices, dtype=np.int64)
+    bw = np.asarray(bone_weights, dtype=np.float64)
+    if len(t) == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+
+    if focus_hashes:
+        mask = np.isin(bi, np.asarray(sorted(focus_hashes), dtype=np.int64))
+        w = (bw * mask).sum(axis=1)
+    else:
+        w = bw.max(axis=1)
+
+    e01 = np.abs(w[t[:, 0]] - w[t[:, 1]])
+    e12 = np.abs(w[t[:, 1]] - w[t[:, 2]])
+    e20 = np.abs(w[t[:, 2]] - w[t[:, 0]])
+    cliff = np.maximum(np.maximum(e01, e12), e20)
+
+    ratio = np.clip((cliff - threshold) / max(1e-6, 1.0 - threshold), 0.0, 1.0)
+    cols = _COL_CLEAR[None, :] * (1.0 - ratio[:, None]) + _COL_BAD[None, :] * ratio[:, None]
+    return cols.astype(np.float32)
+
+
+def render_diagnostics_sheet(
+    verts: np.ndarray,
+    tris: np.ndarray,
+    tri_colors: np.ndarray,
+    output_path: str | Path,
+    panel_size: int = 520,
+    coord_mode: str = "hd2",
+    title: str = "Diagnostics",
+) -> Path:
+    """Render the standard 4-panel diagnostic sheet (Front / Back / Side / Upper body)."""
+    v = np.asarray(verts, dtype=np.float64)
+    t = np.asarray(tris, dtype=np.int32)
+    cols = np.asarray(tri_colors, dtype=np.float32)
+    if len(v) == 0 or len(t) == 0:
+        raise ValueError("No geometry to render for diagnostics.")
+
+    w = h = panel_size
+    zmax, zmin = float(v[:, 2].max()), float(v[:, 2].min())
+    zh = max(1e-6, zmax - zmin)
+    arm_bounds = (-0.65, 0.65, zmin + zh * 0.42, zmax + 0.05)
+
+    panel_specs = [
+        ("front", None, f"{title}: Front"),
+        ("back", None, f"{title}: Back"),
+        ("left", None, f"{title}: Side"),
+        ("front", arm_bounds, f"{title}: Upper Body"),
+    ]
+
+    panels: list[Image.Image] | None = None
+    if _moderngl is not None:
+        try:
+            with _ModernglSheetRenderer(v, t, cols, w, h) as gl_ren:
+                panels = [
+                    gl_ren.render_panel(sp[0], bounds=sp[1], coord_mode=coord_mode, title=sp[2])
+                    for sp in panel_specs
+                ]
+        except Exception:
+            panels = None
+    if panels is None:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            panels = list(ex.map(
+                lambda sp: _render_panel_cpu(
+                    v, t, cols, sp[0], w, h, bounds=sp[1], coord_mode=coord_mode, title=sp[2]
+                ),
+                panel_specs,
+            ))
+
+    sheet = Image.new("RGB", (w * 2, h * 2), (16, 18, 24))
+    for idx, img in enumerate(panels):
+        sheet.paste(img, ((idx % 2) * w, (idx // 2) * h))
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out)
+    return out

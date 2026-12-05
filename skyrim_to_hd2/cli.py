@@ -125,6 +125,13 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
     p.add_argument("--no-lift-sole", dest="lift_sole_to_ground", action="store_const", const=False, default=None, help="Disable boot sole ground-lift post-retarget")
     p.add_argument("--no-preview", dest="preview_enabled", action="store_const", const=False, default=None, help="Skip preview image rendering")
     p.add_argument("--preview-size", type=int, default=None, help="Square preview render resolution (width=height)")
+    p.add_argument(
+        "--preview-diagnostics",
+        nargs="*",
+        default=None,
+        choices=["fit", "normals"],
+        help="Extra diagnostic sheets: fit = garment/skin distance heat map, normals = winding check",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -352,6 +359,8 @@ def _load_or_make_config(args: argparse.Namespace) -> ProjectConfig:
         sz = int(args.preview_size)
         cfg.preview.width = sz
         cfg.preview.height = sz
+    if getattr(args, "preview_diagnostics", None) is not None:
+        cfg.preview.diagnostics = list(args.preview_diagnostics)
     if getattr(args, "out_dir", ""):
         cfg.output_dir = args.out_dir
     elif not getattr(args, "config", None):

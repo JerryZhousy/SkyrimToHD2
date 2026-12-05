@@ -380,7 +380,48 @@ def _render_hd2_post_retarget_preview(
         output_path=hd2_prev,
         panel_size=max(360, min(cfg.preview.width, 720)),
     )
+
+    if "normals" in (cfg.preview.diagnostics or []):
+        _render_normal_winding_diagnostic(cfg, unit_meshes, out_dir, model_folder)
+
     return str(hd2_prev)
+
+
+def _render_normal_winding_diagnostic(
+    cfg: ProjectConfig,
+    unit_meshes: list[tuple[str, np.ndarray, np.ndarray]],
+    out_dir: Path,
+    model_folder: str,
+) -> str | None:
+    """Render the winding/flipped-normal diagnostic sheet (route A has no skin reference for fit)."""
+    from .preview import diag_normal_orientation_colors, render_diagnostics_sheet
+
+    vs: list[np.ndarray] = []
+    ts: list[np.ndarray] = []
+    offset = 0
+    for _name, v, t in unit_meshes:
+        if len(v) == 0 or len(t) == 0:
+            continue
+        vs.append(np.asarray(v, dtype=np.float64))
+        ts.append(np.asarray(t, dtype=np.int32) + offset)
+        offset += len(v)
+    if not vs:
+        return None
+
+    verts = np.vstack(vs)
+    tris = np.vstack(ts)
+    cols = diag_normal_orientation_colors(verts, tris)
+    out = out_dir / f"{model_folder}_diag_normals.png"
+    render_diagnostics_sheet(
+        verts,
+        tris,
+        cols,
+        out,
+        panel_size=max(360, min(cfg.preview.width, 720)),
+        coord_mode="hd2",
+        title="Normal Winding (magenta = flipped)",
+    )
+    return str(out)
 
 
 def _export_native_track(

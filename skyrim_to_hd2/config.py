@@ -231,6 +231,8 @@ class PreviewConfig:
     height: int = 720
     render_source_pose: bool = True
     render_hd2_post_retarget: bool = True
+    # Extra diagnostic sheets: "fit" (garment/skin distance heat map) and "normals" (winding check).
+    diagnostics: list[str] = field(default_factory=list)
 
 
 @dataclass
