@@ -138,8 +138,15 @@ python -m unittest discover -s tests -v
 | `rig.ias_posture_strength` | `1.0` | 女性静息体态修正强度（`0.0` ~ `1.5`） |
 | `rig.ias_breast_butt_physics` | `true` | 导出胸臀区域 `.hd2phys` 软体弹簧链 |
 | `rig.ias_body_colliders` | `true` | 写入头、胸、大腿球形防穿模碰撞体 |
+| `materials.native_translucent_latex` | `true` | 自动将连续 `alpha_blend` 半透服装/乳胶编译为原生 DXBC 预乘 Alpha 着色器（含 Fresnel 轮廓实化与清漆高光）；加 `--no-native-latex` 可退回旧 WBOIT |
+| `materials.latex_shapes` | `[]` | 显式强制走 `native_latex` 的部件/材质名子串（可用 `--latex-shapes Suit Stockings`）；配合 `latex_base_alpha_scale` / `latex_edge_alpha` 调透光度 |
 | `hd2.output_mode` | `"both"` | `"both"` / `"ias"` / `"native"` |
 | `hd2.ias_armor` | `"DP-8"` | 目标替换原版护甲代号（`hd2_mod` 路线会自动对齐基底原护甲） |
+| `outfit.toggleable_parts` | `[]` | 局内可脱穿部件名子串（如 `["jacket","dress"]`）：IAS 伴随包会额外生成 `hd2free_*.difference.ini`，在 IAS 面板出现「开启/关闭」开关 |
+| `preview.diagnostics` | `[]` | 额外诊断预览图：`"fit"`（服装/皮肤贴合距离热力图，红=穿模）、`"normals"`（法线绕序检查，品红=翻面） |
+
+> [!NOTE]
+> IAS 的 `free_part` 以槽位（`Torso`/`Hips`/`LeftArm`…）为键，且同一部件的每个选项必须为全部 Unit 提供互不相同的目标 profile，因此**同一槽位只能有一个双态开关**：落在同一槽位的多个 `toggleable_parts` 令牌会被合并（如 `jacket` + `dress` 都属 `Torso` 时合成一个开关）。
 
 ---
 
@@ -152,7 +159,9 @@ python -m unittest discover -s tests -v
 | `<name>_<护甲>_patch.zip` | IAS 模型与材质补丁包 → 导入 `HD2ModManager` 并启用 |
 | `<name>_<护甲>.hd2irpack.zip` | IAS 独立女性骨骼与物理伴随包 → 导入 `HD2IntegratedArmorSystem` 并生成运行时资源 |
 | `<name>_<护甲>_native.zip` | 原生骨架直装包 → 未装 IAS 时单独导入 `HD2ModManager` 使用 |
+| `<name>_prereq_ee6b1ba7e22d71ed.zip` | 半透明渲染前提包（仅当含 `native_latex` 半透乳胶材质时生成）→ 随 Mod 一并导入 `HD2ModManager` 并启用（多个含半透服装只需启用一份） |
 | `<name>_preview_*.png` | 源模型、重定向后及 IAS `.patch_0` 回读的多视角预览图 |
+| `<name>_diag_fit.png` / `<name>_diag_normals.png` | 可选诊断图（`--preview-diagnostics fit normals`）：贴合距离热力图与法线绕序检查 |
 | `build_report.json` | 完整构建报告（滑条、骨骼跨度、IAS C++ DLL 实时帧与装配校验结果） |
 
 > [!TIP]
