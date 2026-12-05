@@ -27,7 +27,6 @@ from skyrim_to_hd2.native_shader_mat import (
     QUEUE_WORLD_FALLBACK,
     QUEUE_WORLD_PREREQ,
     _SJsonInt,
-    _scan_sub_groups,
     build_translucent_prerequisite_zip,
     compile_hlsl,
     decode_render_config_sjson,
@@ -41,6 +40,7 @@ from skyrim_to_hd2.native_shader_mat import (
     patch_render_config_toc,
     rebuild_dxbc_chunks,
     validate_pixel_shader_dxbc,
+    verify_gpu_program_layout,
 )
 from skyrim_to_hd2.nif_reader import NifShader, NifShape
 
@@ -235,7 +235,9 @@ class TestNativeShaderMaterial(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<I", n_gpu, 8)[0], len(n_gpu) - 8)
         prog_off = struct.unpack_from("<I", n_gpu, 20)[0]
         self.assertEqual(struct.unpack_from("<I", n_gpu, 24)[0], len(n_gpu) - prog_off - 8)
-        self.assertEqual(len(_scan_sub_groups(n_gpu[prog_off:])), 39)
+        n_blk, n_prog = verify_gpu_program_layout(n_gpu)
+        self.assertEqual(n_blk, 39)
+        self.assertEqual(n_prog, 119)
         # Queue hashes routed cleanly to prereq queues
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_WORLD_PREREQ)), n_gpu[:prog_off])
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_UI_PREREQ)), n_gpu[:prog_off])

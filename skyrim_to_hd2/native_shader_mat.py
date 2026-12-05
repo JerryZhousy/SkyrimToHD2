@@ -1238,52 +1238,133 @@ def load_carrier_material(
     )
 
 
+def _align_up(val: int, align: int) -> int:
+    return (val + align - 1) // align * align
+
+
+def _pad_to(buf: bytearray, align: int) -> None:
+    rem = len(buf) % align
+    if rem:
+        buf.extend(b"\x00" * (align - rem))
+
+
 @dataclass
-class _SubPassHdr:
-    off: int
-    n_states: int
-    n_binds: int
-    stages: list[tuple[int, int, int, int, int, int]]  # (stage_idx, sz, hash, cb_c, rs_c, sp_c)
+class _ParsedStage:
+    size: int
+    name: int
+    blob: bytes
+    meta: list[bytes]
 
 
-def _scan_sub_groups(sub: bytes) -> list[list[_SubPassHdr]]:
-    """Scan all 39 block groups of `0x26f45179d9fce2b7` GPU shader container cleanly."""
-    hdrs: list[_SubPassHdr] = []
-    pos = 728
-    n = len(sub)
-    while pos < n - 544:
-        a, b, c, d, e, f, g, h = struct.unpack_from("<8I", sub, pos)
-        if 20 <= a <= 80 and b == 0 and c == 0 and d == 0 and 5 <= e <= 80 and f == 0 and g == 0 and h == 0:
-            if struct.unpack_from("<4I", sub, pos + 512) == (1, 0, 0, 0):
-                st_info: list[tuple[int, int, int, int, int, int]] = []
-                valid = True
-                vs_sz = 0
-                for s in range(6):
-                    so = pos + 32 + s * 80
-                    sz, sh = struct.unpack_from("<2I", sub, so)
-                    if sz >= 1_000_000:
-                        valid = False
-                        break
-                    cb_c = struct.unpack_from("<I", sub, so + 16)[0]
-                    rs_c = struct.unpack_from("<I", sub, so + 32)[0]
-                    sp_c = struct.unpack_from("<I", sub, so + 64)[0]
-                    if s == 0:
-                        vs_sz = sz
-                    if sz:
-                        st_info.append((s, sz, sh, cb_c, rs_c, sp_c))
-                if valid and vs_sz >= 1000:
-                    hdrs.append(_SubPassHdr(pos, a, e, st_info))
-                    pos += 544
-                    continue
-        pos += 4
+@dataclass
+class _ParsedProgram:
+    header: bytearray
+    states: bytearray
+    attrs: bytes
+    samplers: list[bytes]
+    stages: list[_ParsedStage]
+    vertex: bytes
 
-    groups: list[list[_SubPassHdr]] = []
-    for h_obj in hdrs:
-        if groups and h_obj.off - groups[-1][-1].off == 544:
-            groups[-1].append(h_obj)
-        else:
-            groups.append([h_obj])
-    return groups
+
+def _parse_and_verify_gpu_blocks(gpu: bytes) -> tuple[int, int, list[list[_ParsedProgram]], int]:
+    """Parse Stingray `.gpu_resources` (`version == 179`) strictly by cursor & alignment.
+
+    Returns `(prog_off, table_off, blocks, tail_end)`.
+    Raises `ValueError` if any count, stage marker, DXBC length, or cursor alignment mismatches.
+    """
+    if len(gpu) < 48 or struct.unpack_from("<I", gpu, 0)[0] != 179:
+        raise ValueError("Unsupported Stingray GPU material version (expected 179)")
+    start = struct.unpack_from("<I", gpu, 20)[0]
+    num_blocks = struct.unpack_from("<I", gpu, start + 8)[0]
+    if not (0 < num_blocks <= 256):
+        raise ValueError(f"Invalid GPU block count: {num_blocks}")
+
+    table_off = _align_up(start + 96, 8)
+    counts = [struct.unpack_from("<I", gpu, table_off + i * 16 + 8)[0] for i in range(num_blocks)]
+    if any(n > 256 for n in counts):
+        raise ValueError(f"Invalid GPU program count in block table: {counts}")
+
+    pos = table_off + num_blocks * 16
+    blocks: list[list[_ParsedProgram]] = []
+    for bi, n_prog in enumerate(counts):
+        pos = _align_up(pos, 8)
+        hdrs_at = pos
+        pos += n_prog * 544
+        if pos > len(gpu):
+            raise ValueError(f"GPU block {bi} headers out of bounds: {pos:#x} > {len(gpu):#x}")
+        progs: list[_ParsedProgram] = []
+        for pi in range(n_prog):
+            hdr = bytearray(gpu[hdrs_at + pi * 544 : hdrs_at + (pi + 1) * 544])
+            pos = _align_up(pos, 8)
+            n_states = struct.unpack_from("<I", hdr, 8)[0]
+            if n_states > 4096 or pos + n_states * 16 > len(gpu):
+                raise ValueError(f"Invalid state table in block {bi} prog {pi}")
+            states = bytearray(gpu[pos : pos + n_states * 16])
+            pos += n_states * 16
+
+            pos = _align_up(pos, 8)
+            n_attrs = struct.unpack_from("<I", hdr, 24)[0]
+            if n_attrs > 1024 or pos + n_attrs * 24 > len(gpu):
+                raise ValueError(f"Invalid attr table in block {bi} prog {pi}")
+            attrs = gpu[pos : pos + n_attrs * 24]
+            pos += n_attrs * 24
+
+            samplers: list[bytes] = []
+            for ai in range(n_attrs):
+                pos = _align_up(pos, 8)
+                n_samp = struct.unpack_from("<I", attrs, ai * 24 + 8)[0]
+                if n_samp > 1024 or pos + n_samp * 16 > len(gpu):
+                    raise ValueError(f"Invalid sampler table in block {bi} prog {pi} attr {ai}")
+                samplers.append(gpu[pos : pos + n_samp * 16])
+                pos += n_samp * 16
+
+            pos = _align_up(pos, 8)
+            stages: list[_ParsedStage] = []
+            for s in range(6):
+                desc = 32 + s * 80
+                st_sz, st_name = struct.unpack_from("<2I", hdr, desc + 8)
+                if pos + st_sz > len(gpu):
+                    raise ValueError(f"Stage {s} blob out of bounds in block {bi} prog {pi}: {pos + st_sz:#x}")
+                blob = gpu[pos : pos + st_sz]
+                pos = _align_up(pos + st_sz, 4)
+                if pos + 4 > len(gpu) or struct.unpack_from("<I", gpu, pos)[0] != st_name:
+                    raise ValueError(
+                        f"GPU stage {s} trailer marker mismatch in block {bi} prog {pi} at {pos:#x}"
+                    )
+                pos = _align_up(pos + 4, 8)
+
+                meta: list[bytes] = []
+                counts4 = [struct.unpack_from("<I", hdr, desc + field)[0] for field in (24, 40, 56, 72)]
+                for cnt, stride in zip(counts4, (16, 16, 16, 12)):
+                    if cnt > 1024 or pos + cnt * stride > len(gpu):
+                        raise ValueError(f"Stage {s} metadata out of bounds in block {bi} prog {pi}")
+                    meta.append(gpu[pos : pos + cnt * stride])
+                    pos = _align_up(pos + cnt * stride, 8)
+                if st_sz:
+                    if blob[:4] != b"DXBC" or struct.unpack_from("<I", blob, 24)[0] != st_sz:
+                        raise ValueError(f"Invalid DXBC header/size in block {bi} prog {pi} stage {s}")
+                stages.append(_ParsedStage(size=st_sz, name=st_name, blob=blob, meta=meta))
+
+            n_vtx = struct.unpack_from("<I", hdr, 536)[0]
+            if n_vtx > 1024 or pos + n_vtx * 20 > len(gpu):
+                raise ValueError(f"Vertex input table out of bounds in block {bi} prog {pi}")
+            vertex = gpu[pos : pos + n_vtx * 20]
+            pos += n_vtx * 20
+            progs.append(_ParsedProgram(header=hdr, states=states, attrs=attrs, samplers=samplers, stages=stages, vertex=vertex))
+        blocks.append(progs)
+
+    if len(gpu) - pos > 16 or any(gpu[pos:]):
+        raise ValueError(f"Unparsed trailing non-zero GPU bytes at {pos:#x}..{len(gpu):#x}")
+    return start, table_off, blocks, pos
+
+
+def verify_gpu_program_layout(gpu: bytes) -> tuple[int, int]:
+    """Verify full Stingray `.gpu_resources` cursor, stage markers, and DXBC lengths.
+
+    Returns `(num_blocks, total_programs)`.
+    """
+    _start, _table_off, blocks, _tail = _parse_and_verify_gpu_blocks(gpu)
+    return len(blocks), sum(len(b) for b in blocks)
 
 
 def _variant_kind_for_block(block_idx: int, pass_idx: int) -> str | None:
@@ -1306,6 +1387,9 @@ def patch_carrier_toc_and_gpu(
 ) -> tuple[bytes, bytes]:
     """Patch `0x26f45179d9fce2b7` TOC texture slots + GPU pass queues, blend/depth states, and PS shaders.
 
+    Rebuilds all GPU program blocks using Stingray's exact `align4`/`align8` cursor layout
+    so modified DXBC payloads never misalign stage markers or subsequent block headers.
+
     `tex_ids` maps slot index (`0..5`) -> 64-bit HD2 texture `FileID`:
       - 0: Albedo (`0xe67ac0c7`)
       - 1: RMO (`0xfe1b13e1`)
@@ -1314,9 +1398,9 @@ def patch_carrier_toc_and_gpu(
       - 4: Aux/Detail (`0x89bbcec2`, optional)
       - 5: Alpha (`0x2738ffea`)
     """
-    prog_off = struct.unpack_from("<I", carrier_gpu, 20)[0]
-    gpu_prefix = bytearray(carrier_gpu[:prog_off])
-    sub = carrier_gpu[prog_off:]
+    prog_off, table_off, blocks, _tail = _parse_and_verify_gpu_blocks(carrier_gpu)
+    if len(blocks) < 36:
+        raise ValueError(f"Expected >=36 shader block groups in carrier GPU, got {len(blocks)}")
 
     # 1. Re-route pass queue hashes in `gpu_prefix` (`m64hi`)
     w_q = QUEUE_WORLD_PREREQ if params.use_prereq_queues else QUEUE_WORLD_FALLBACK
@@ -1328,97 +1412,81 @@ def patch_carrier_toc_and_gpu(
         (pass_hash32("ui_3d_pre"), pass_hash32(u_q)),
         (pass_hash32("thumbnail_ui_3d_pre"), pass_hash32(t_q)),
     ]
+
+    out = bytearray(carrier_gpu[: table_off + len(blocks) * 16])
     for old_h, new_h in route_map:
         old_b = struct.pack("<I", old_h)
         new_b = struct.pack("<I", new_h)
         idx = 48
-        while True:
-            hit = gpu_prefix.find(old_b, idx)
+        while idx <= prog_off - 4:
+            hit = out.find(old_b, idx, prog_off)
             if hit < 0:
                 break
             if (hit & 3) == 0:
-                gpu_prefix[hit : hit + 4] = new_b
+                out[hit : hit + 4] = new_b
             idx = hit + 4
 
-    # 2. Walk the 39 groups inside `sub` and splice PS DXBC + update states cleanly
-    groups = _scan_sub_groups(sub)
-    if len(groups) < 36:
-        raise ValueError(f"Expected >=36 shader block groups in carrier GPU, got {len(groups)}")
+    # 2. Patch states + PS DXBCs per target program and re-emit with exact alignment
+    desired_states = {
+        10: 1 if params.double_sided else 3,  # CULL_NONE vs CULL_BACK
+        11: 0,  # DepthWriteMask = ZERO
+        30: 1,  # RT0.BlendEnable = TRUE
+        38: 2,  # RT0.SrcBlend = ONE (premultiplied!)
+        46: 6,  # RT0.DestBlend = INV_SRC_ALPHA
+        54: 1,  # RT0.BlendOp = ADD
+        70: 2,  # RT0.SrcBlendAlpha = ONE
+        78: 6,  # RT0.DestBlendAlpha = INV_SRC_ALPHA
+        86: 1,  # RT0.BlendOpAlpha = ADD
+        94: 15,  # WriteMask = RGBA
+    }
 
-    out_sub = bytearray()
-    out_sub.extend(sub[: groups[0][0].off])
+    for bi, block in enumerate(blocks):
+        _pad_to(out, 8)
+        hdrs_at = len(out)
+        for prog in block:
+            out.extend(prog.header)
 
-    for bi, grp in enumerate(groups):
-        g_start = grp[0].off
-        g_end = groups[bi + 1][0].off if bi + 1 < len(groups) else len(sub)
-        chunk = bytearray(sub[g_start:g_end])
-        # Track pass DXBC replacements as `(chunk_dxbc_off, old_sz, new_dxbc, hdr_ps_slot_rel_off)`
-        # Notice we walk chunk sequential layout: state tables + DXBCs appear in order of `grp` passes!
-        state_cursor = grp[-1].off - g_start + 536
-        dx_search_cursor = grp[-1].off - g_start + 536
-
-        # Prepare per-pass state edits + PS replacements in order
-        pass_replacements: list[tuple[int, int, bytes, int]] = []
-        for pi, phdr in enumerate(grp):
-            # Locate pass `pi` state table `(key=1, val=...)`
-            while state_cursor < len(chunk) - 16:
-                k0, z0, _v0, z1 = struct.unpack_from("<4I", chunk, state_cursor)
-                k1, z2 = struct.unpack_from("<2I", chunk, state_cursor + 16)
-                if k0 == 1 and z0 == 0 and z1 == 0 and k1 == 3 and z2 == 0:
-                    break
-                state_cursor += 4
-
+        for pi, prog in enumerate(block):
+            hdr_at = hdrs_at + pi * 544
             target_kind = _variant_kind_for_block(bi, pi)
             if target_kind is not None:
-                # Update render states in place for Premultiplied RT0 + ZWrite OFF + CullMode
-                desired_states = {
-                    10: 1 if params.double_sided else 3,  # CULL_NONE vs CULL_BACK
-                    11: 0,  # DepthWriteMask = ZERO
-                    30: 1,  # RT0.BlendEnable = TRUE
-                    38: 2,  # RT0.SrcBlend = ONE (premultiplied!)
-                    46: 6,  # RT0.DestBlend = INV_SRC_ALPHA
-                    54: 1,  # RT0.BlendOp = ADD
-                    70: 2,  # RT0.SrcBlendAlpha = ONE (if present)
-                    78: 6,  # RT0.DestBlendAlpha = INV_SRC_ALPHA (if present)
-                    86: 1,  # RT0.BlendOpAlpha = ADD (if present)
-                    94: 15,  # WriteMask = RGBA
-                }
-                for si in range(phdr.n_states):
-                    so = state_cursor + si * 16
-                    sk, _sv = struct.unpack_from("<2q", chunk, so)
+                n_states = struct.unpack_from("<I", prog.header, 8)[0]
+                for si in range(n_states):
+                    so = si * 16
+                    sk, _sv = struct.unpack_from("<2q", prog.states, so)
                     if sk in desired_states:
-                        struct.pack_into("<q", chunk, so + 8, desired_states[sk])
-            state_cursor += phdr.n_states * 16
+                        struct.pack_into("<q", prog.states, so + 8, desired_states[sk])
 
-            # Advance dx_search_cursor through each active stage of this pass
-            for st_idx, st_sz, _sh, cb_c, rs_c, sp_c in phdr.stages:
-                dx_off = chunk.find(b"DXBC", dx_search_cursor)
-                if dx_off < 0:
-                    raise ValueError(f"Missing DXBC for group {bi} pass {pi} stage {st_idx}")
-                if st_idx == 4 and target_kind is not None:
-                    orig_dxbc = bytes(chunk[dx_off : dx_off + st_sz])
-                    new_dxbc = splice_latex_ps(orig_dxbc, target_kind, params)
-                    hdr_rel = (phdr.off - g_start) + 32 + 4 * 80
-                    pass_replacements.append((dx_off, st_sz, new_dxbc, hdr_rel))
-                dx_search_cursor = dx_off + st_sz
+            _pad_to(out, 8)
+            out.extend(prog.states)
+            _pad_to(out, 8)
+            out.extend(prog.attrs)
+            for samp in prog.samplers:
+                _pad_to(out, 8)
+                out.extend(samp)
+            _pad_to(out, 8)
 
-        # Rebuild chunk applying size deltas in reverse-offset order so earlier offsets stay exact
-        if not pass_replacements:
-            out_sub.extend(chunk)
-        else:
-            # First update header sizes inside chunk (headers precede all DXBCs in chunk)
-            for _dx_off, _old_sz, new_dxbc, hdr_rel in pass_replacements:
-                struct.pack_into("<I", chunk, hdr_rel, len(new_dxbc))
-            # Apply DXBC byte splices from back to front
-            rebuilt = bytearray(chunk)
-            for dx_off, old_sz, new_dxbc, _hdr_rel in reversed(pass_replacements):
-                rebuilt[dx_off : dx_off + old_sz] = new_dxbc
-            out_sub.extend(rebuilt)
+            for st_idx, st in enumerate(prog.stages):
+                blob = st.blob
+                if st_idx == 4 and target_kind is not None and blob:
+                    blob = splice_latex_ps(blob, target_kind, params)
+                    struct.pack_into("<I", out, hdr_at + 32 + st_idx * 80 + 8, len(blob))
+                out.extend(blob)
+                _pad_to(out, 4)
+                out.extend(struct.pack("<I", st.name))
+                _pad_to(out, 8)
+                for meta_bytes in st.meta:
+                    out.extend(meta_bytes)
+                    _pad_to(out, 8)
 
-    new_gpu = bytearray(gpu_prefix) + out_sub
-    # Update top-level GPU header length fields (`gpu+8 = len(gpu)-8`, `gpu+24 = len(out_sub)-8`)
-    struct.pack_into("<I", new_gpu, 8, len(new_gpu) - 8)
-    struct.pack_into("<I", new_gpu, 24, len(out_sub) - 8)
+            out.extend(prog.vertex)
+
+    _pad_to(out, 8)
+    # Keep 8-byte trailing alignment matching vanilla Stingray buffer sizing rules
+    struct.pack_into("<I", out, 8, len(out) - 8)
+    struct.pack_into("<I", out, 24, len(out) - prog_off - 8)
+    new_gpu = bytes(out)
+    verify_gpu_program_layout(new_gpu)
 
     # 3. Patch carrier Material TOC (`toc+232 + slot*8`, and `toc+16 = len(new_gpu)`)
     new_toc = bytearray(carrier_toc)
@@ -1428,4 +1496,4 @@ def patch_carrier_toc_and_gpu(
         struct.pack_into("<Q", new_toc, 232 + slot_idx * 8, tex_fid)
     struct.pack_into("<I", new_toc, 16, len(new_gpu))
 
-    return bytes(new_toc), bytes(new_gpu)
+    return bytes(new_toc), new_gpu
