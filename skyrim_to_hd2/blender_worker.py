@@ -381,6 +381,8 @@ def _fit_outfit_mesh_to_hd2_body(
     hd2_face_nose_y: float | None = None,
     hd2_face_eye_bot_z: float | None = None,
     is_boot_v: np.ndarray | None = None,
+    breast_attach_out_deg: float = 0.0,
+    breast_attach_down_deg: float = 0.0,
 ) -> tuple[np.ndarray, int, list[dict[str, Any]]]:
     """Deform a posed Skyrim outfit mesh onto the HD2 base body while preserving multi-layer garment
     spacing, loose jacket/sleeve drape volume, and rigid head-accessory geometry.
@@ -740,6 +742,17 @@ def _fit_outfit_mesh_to_hd2_body(
                     avg_n = h_nrm[near_cap].mean(axis=0) if np.any(near_cap) else apex_n
                     ln = float(np.linalg.norm(avg_n))
                     tgt_nrm = (avg_n / ln) if ln > 1e-6 else None
+            # Optional resting tilt away from that normal: `out` swings the piece toward its own side
+            # (away from the sternum), `down` droops it. Both are applied to the target direction, so a
+            # configured (60, 30) yields an axis that is 60 deg outward and 30 deg below the horizon.
+            if tgt_nrm is not None and (abs(breast_attach_out_deg) > 1e-3 or abs(breast_attach_down_deg) > 1e-3):
+                yaw = math.radians(breast_attach_out_deg) * (1.0 if sign_x < 0.0 else -1.0)
+                pit = math.radians(breast_attach_down_deg)
+                tgt_nrm = np.array([
+                    -math.sin(yaw) * math.cos(pit),
+                    math.cos(yaw) * math.cos(pit),
+                    -math.sin(pit),
+                ], dtype=np.float64)
             tgt_x = float(h_nip[0])
             tgt_z = float(h_nip[2])
             tgt_surf_y = float(h_nip[1])
@@ -758,62 +771,56 @@ def _fit_outfit_mesh_to_hd2_body(
                     tgt_surf_y = max(tgt_surf_y, float(np.percentile(sv_nr[near_nip, 1], 95)))
                     cap_protrusion = 0.0065
 
-            # Rigid re-orientation: swing the piece's own protrusion axis onto the target breast normal.
-            # Pivot on the front cap (the part touching the breast) so the long rear piston swings *inward*
-            # inside the ribcage instead of sideways through the chest wall. The axis estimate depends on
-            # which vertices fall in the front/rear bands, so re-estimate after each swing and iterate to a
-            # fixed point instead of trusting one pass.
+            # Rigid re-orientation: swing the piece's own protrusion axis onto the target direction
+            # (breast normal, optionally tilted outward/down by config). Pivot on the front cap (the part
+            # touching the breast) so the long rear piston swings *inward* inside the ribcage instead of
+            # sideways through the chest wall. A single rigid rotation is exact, so it is applied once:
+            # iterating on the re-measured axis diverges for large tilts because the front/rear sampling
+            # bands start slicing the piece obliquely and report a biased axis.
             side_pts = out_v[side_m]
             if tgt_nrm is not None:
                 front_y = float(side_pts[:, 1].max())
                 cap_pre = side_pts[side_pts[:, 1] >= front_y - 0.018]
                 pivot = (cap_pre if len(cap_pre) >= 4 else side_pts).mean(axis=0).astype(np.float64)
-                total_deg = 0.0
-                for _iter in range(4):
-                    axis_now = _rigid_attachment_axis(side_pts)
-                    if axis_now is None:
-                        break
-                    ang = math.degrees(math.acos(float(np.clip(axis_now @ tgt_nrm, -1.0, 1.0))))
-                    if ang < 1.0 or total_deg >= 45.0:
-                        break
-                    R = _swing_rot_clamped(axis_now, tgt_nrm, max_deg=45.0 - total_deg)
-                    if np.allclose(R, np.eye(3)):
-                        break
-                    side_pts = ((side_pts.astype(np.float64) - pivot) @ R.T + pivot).astype(np.float32)
-                    out_v[side_m] = side_pts
-                    total_deg += ang
+                axis_now = _rigid_attachment_axis(side_pts)
+                if axis_now is not None:
+                    R = _swing_rot_clamped(axis_now, tgt_nrm, max_deg=180.0)
+                    if not np.allclose(R, np.eye(3)):
+                        side_pts = ((side_pts.astype(np.float64) - pivot) @ R.T + pivot).astype(np.float32)
+                        out_v[side_m] = side_pts
 
-            side_max_y = float(side_pts[:, 1].max())
-            cap_pts = side_pts[side_pts[:, 1] >= side_max_y - 0.018]
+            # Seat the attachment face on the nipple: align the cap centre laterally (perpendicular to
+            # the piece's own axis) and its front face at `surface + protrusion` along that axis. Using the
+            # axis instead of world +Y keeps the contact point correct once the piece is tilted outward.
+            seat_ax = tgt_nrm if tgt_nrm is not None else np.array([0.0, 1.0, 0.0])
+            side_pts64 = side_pts.astype(np.float64)
+            proj_ax = (side_pts64 - side_pts64.mean(axis=0)) @ seat_ax
+            cap_pts = side_pts64[proj_ax >= float(proj_ax.max()) - 0.018]
             if len(cap_pts) < 4:
-                cap_pts = side_pts
-            cap_cx = float(cap_pts[:, 0].mean())
-            cap_cz = float(cap_pts[:, 2].mean())
-            cap_front_y = float(np.percentile(cap_pts[:, 1], 98))
-
-            rigid_d = np.array([
-                tgt_x - cap_cx,
-                (tgt_surf_y + cap_protrusion) - cap_front_y,
-                tgt_z - cap_cz,
-            ], dtype=np.float32) * float(fit_strength)
-            out_v[side_m] += rigid_d
+                cap_pts = side_pts64
+            cap_c = cap_pts.mean(axis=0)
+            cap_front = cap_c + seat_ax * (float(np.percentile((cap_pts - cap_c) @ seat_ax, 98)))
+            tgt_center = np.array([tgt_x, tgt_surf_y + cap_protrusion, tgt_z], dtype=np.float64)
+            to_target = tgt_center - cap_c
+            rigid_d = (to_target - (float(to_target @ seat_ax)) * seat_ax
+                       + seat_ax * (float(tgt_center @ seat_ax) - float(cap_front @ seat_ax)))
+            out_v[side_m] += (rigid_d * float(fit_strength)).astype(np.float32)
 
             # Export the seated piece as a world-space capsule so the IAS rig can bind it rigidly to
             # the matching breast spring bone (`phys_breast_l/r`) instead of the static `chest` bone.
-            seated = out_v[side_m]
-            axis = _rigid_attachment_axis(seated)
-            if axis is not None and len(seated) >= 24:
-                c = seated.mean(axis=0).astype(np.float64)
-                proj = (seated - c) @ axis
+            seated = out_v[side_m].astype(np.float64)
+            if len(seated) >= 24:
+                c = seated.mean(axis=0)
+                proj = (seated - c) @ seat_ax
                 half_len = float(np.max(np.abs(proj)))
-                perp = (seated - c) - np.outer(proj, axis)
+                perp = (seated - c) - np.outer(proj, seat_ax)
                 # Tight bound around the real piece (the widest part is usually the rear ring) so the
                 # capsule never swallows neighbouring pure-`chest` geometry such as hanging front tapes.
                 radius = min(float(np.max(np.linalg.norm(perp, axis=1))) + 0.002, 0.075)
                 rigid_attach_capsules.append({
                     "side": int(sign_x),
-                    "a": (c - axis * half_len).tolist(),
-                    "b": (c + axis * half_len).tolist(),
+                    "a": (c - seat_ax * half_len).tolist(),
+                    "b": (c + seat_ax * half_len).tolist(),
                     "r": round(radius, 5),
                     "verts": int(len(seated)),
                 })
@@ -1723,6 +1730,8 @@ def main() -> None:
     # 4. Fit, weight-transfer, and serialize each Skyrim outfit group into spare HD2 Unit slots!
     fit_strength = float(job.get("surface_fit_strength", 1.0))
     clearance_m = float(job.get("clearance_mm", 3.2)) * 0.001
+    breast_attach_out_deg = float(job.get("breast_attach_out_deg", 0.0))
+    breast_attach_down_deg = float(job.get("breast_attach_down_deg", 0.0))
 
     fitted_preview_parts: list[tuple[str, np.ndarray, np.ndarray]] = []
     group_reports: list[dict] = []
@@ -1773,6 +1782,8 @@ def main() -> None:
             hd2_face_nose_y=hd2_face_nose_y,
             hd2_face_eye_bot_z=hd2_face_eye_bot_z,
             is_boot_v=is_boot_v,
+            breast_attach_out_deg=breast_attach_out_deg,
+            breast_attach_down_deg=breast_attach_down_deg,
         )
         if is_boot:
             if is_boot_v is not None:

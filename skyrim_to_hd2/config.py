@@ -178,6 +178,11 @@ class RigConfig:
     jiggle_yaw_limit: float = 35.0
     uniform_scale: float = 0.0  # 0 = standard Skyrim-to-Source inches (0.5625); HD2 vpk2patch auto-scales height
     hand_palm_down: bool = True  # Align palms facing -Z and thumbs +Y in T-pose for HD2 Retargeter
+    # Rigid breast attachment (nipple toy/cover, `phys_tag == 6`) resting orientation. 0/0 keeps the
+    # piece aligned with the target breast surface normal; non-zero tilts it away from that normal,
+    # which is what Skyrim 3BA-authored cups usually need on a rounder, forward-facing HD2 bust.
+    breast_attach_out_deg: float = 0.0  # Swing each side outward (away from the sternum) in degrees
+    breast_attach_down_deg: float = 0.0  # Pitch each side downward in degrees
 
 
 @dataclass
