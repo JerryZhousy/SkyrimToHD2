@@ -246,6 +246,11 @@ class Hd2Config:
     # copies. When true, any existing Mod whose display name equals the incoming manifest
     # `Name` is deleted (plan-gated) right before the new package is imported.
     import_replace: bool = True
+    # `hd2mod import apply` refuses to write while HD2ModManager is running. When true the
+    # importer closes every manager instance, imports, then starts it again (only if it was
+    # open in the first place). The game is never touched — a running helldivers2.exe still
+    # aborts the import instead of being killed.
+    import_restart_manager: bool = True
     vpk2patch_extra_args: list[str] = field(default_factory=list)
 
 

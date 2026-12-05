@@ -198,6 +198,78 @@ def run_vpk2patch(cfg: ProjectConfig, vpk_path: Path, out_dir: Path) -> Hd2RunRe
     return res
 
 
+def _manager_process_ids() -> list[int]:
+    """PIDs of every running `HD2ModManager.exe` (the CLI refuses writes while any is alive)."""
+    import csv
+    import io
+
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq HD2ModManager.exe", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, errors="replace",
+        )
+    except Exception:
+        return []
+    ids: list[int] = []
+    for row in csv.reader(io.StringIO(proc.stdout)):
+        if len(row) >= 2 and row[0].strip().lower() == "hd2modmanager.exe":
+            try:
+                ids.append(int(row[1]))
+            except ValueError:
+                continue
+    return ids
+
+
+def close_manager_for_import(cfg: ProjectConfig) -> dict[str, Any]:
+    """Close every HD2ModManager instance so `import apply` / `mod delete` may write the library.
+
+    Tries a graceful window close first (so the manager can flush its own state) and only then a
+    forced terminate. Returns the state needed to put the manager back afterwards.
+    """
+    import time
+
+    exe = Path(cfg.paths.hd2_manager_root) / "HD2ModManager.exe"
+    ids = _manager_process_ids()
+    info: dict[str, Any] = {"was_running": ids, "closed": not ids, "exe": str(exe), "forced": False}
+    if not ids:
+        return info
+    for pid in ids:
+        subprocess.run(["taskkill", "/PID", str(pid)], capture_output=True, text=True, errors="replace")
+    # A WPF shutdown can take several seconds; poll before escalating to a forced terminate.
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        if not _manager_process_ids():
+            info["closed"] = True
+            return info
+        time.sleep(0.3)
+    for pid in _manager_process_ids():
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, text=True, errors="replace")
+        info["forced"] = True
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        if not _manager_process_ids():
+            info["closed"] = True
+            return info
+        time.sleep(0.3)
+    info["closed"] = False
+    return info
+
+
+def relaunch_manager(cfg: ProjectConfig) -> dict[str, Any]:
+    """Start HD2ModManager again after an import, detached from this build process."""
+    exe = Path(cfg.paths.hd2_manager_root) / "HD2ModManager.exe"
+    if not exe.is_file():
+        return {"launched": False, "reason": f"missing {exe}"}
+    flags = 0
+    if os.name == "nt":
+        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen([str(exe)], cwd=str(exe.parent), creationflags=flags, close_fds=True)
+    except Exception as exc:
+        return {"launched": False, "reason": str(exc)}
+    return {"launched": True, "exe": str(exe)}
+
+
 def _manifest_display_name(zip_path: Path) -> str | None:
     """Read `Name` from a built package's `manifest.json` (the identity the manager shows)."""
     try:
@@ -272,16 +344,50 @@ def import_sources_to_library(
 
     Used by route B (the route-A block above is left untouched because it cannot be rebuilt in
     every environment). Every package keeps its own plan file so a failed one never blocks the
-    rest. Re-importing an unchanged config resolves to the same `manifest.json` Guid, which is
-    how the manager replaces an older copy instead of adding a second one.
+    rest. `import apply` only ever ADDS a node, so `hd2.import_replace` deletes the previous
+    build's node first; `hd2.import_restart_manager` closes the manager, imports, then reopens it.
     """
+    summary: dict[str, Any] = {"sources": [], "applied": False, "skipped": None}
+
+    # The game must never be touched; the manager is closed, used, and put back.
+    game_running = [n for n in _is_manager_or_game_running() if n != "hd2modmanager.exe"]
+    if game_running:
+        summary["skipped"] = f"running processes: {', '.join(game_running)}"
+        return summary
+    manager_state: dict[str, Any] | None = None
+    if cfg.hd2.import_restart_manager:
+        manager_state = close_manager_for_import(cfg)
+        summary["manager"] = manager_state
+        if manager_state["was_running"] and not manager_state["closed"]:
+            # It may still have been shutting down when we last polled; one final look.
+            if _manager_process_ids():
+                summary["skipped"] = "HD2ModManager could not be closed"
+                return summary
+            manager_state["closed"] = True
+    elif _manager_process_ids():
+        summary["skipped"] = "running processes: hd2modmanager.exe"
+        return summary
+
+    try:
+        _import_into_library(cfg, sources, out_dir, add_to_profile, summary)
+    finally:
+        # Put the manager back whenever it was open before and is gone now (even on a skip),
+        # so an aborted import never leaves the user without their manager window.
+        if manager_state and manager_state["was_running"] and not _manager_process_ids():
+            summary["relaunch"] = relaunch_manager(cfg)
+    return summary
+
+
+def _import_into_library(
+    cfg: ProjectConfig,
+    sources: list[Path],
+    out_dir: Path,
+    add_to_profile: str,
+    summary: dict[str, Any],
+) -> None:
+    """Inner loop of `import_sources_to_library`; mutates `summary` in place."""
     hd2mod_exe = Path(cfg.paths.hd2mod_exe)
     manager_root = Path(cfg.paths.hd2_manager_root)
-    summary: dict[str, Any] = {"sources": [], "applied": False, "skipped": None}
-    running = _is_manager_or_game_running()
-    if running:
-        summary["skipped"] = f"running processes: {', '.join(running)}"
-        return summary
 
     for src in sources:
         src_p = Path(src)
@@ -351,7 +457,6 @@ def import_sources_to_library(
             entry["applied"] = p_app.returncode == 0
             summary["applied"] = summary["applied"] or entry["applied"]
         summary["sources"].append(entry)
-    return summary
 
 
 def extract_hd2_patch_unit_meshes(

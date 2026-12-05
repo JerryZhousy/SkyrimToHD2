@@ -214,7 +214,16 @@ python -m unittest discover -s tests -v
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --import-apply --add-to-profile active
 ```
 
-等价于在配置里写 `"hd2": { "auto_import": true, "confirm_import": true }`。执行前必须关闭 `HD2ModManager.exe` 与 `helldivers2.exe`，否则会跳过入库并在日志里说明原因。
+等价于在配置里写 `"hd2": { "auto_import": true, "confirm_import": true }`。
+
+`hd2mod import apply` 在管理器运行时拒绝写库，所以工具会**自己走一遍「关管理器 → 导入 → 再打开」**：
+
+1. 检测到 `HD2ModManager.exe` 在跑就先优雅关闭（`taskkill`，6 秒内没退再强制结束），没在跑就不动它；
+2. 执行删除旧节点 + 导入；
+3. 只有在第 1 步确实关掉了它的情况下，才把管理器重新拉起来（导入失败也会拉起来，不会把你晾在没有管理器的状态）。
+
+`hd2.import_restart_manager = false` 可以关掉这个行为，退回「检测到管理器在跑就直接跳过」。
+`helldivers2.exe` 永远不会被结束——游戏在跑就直接跳过入库并在日志里说明。
 
 `hd2.import_target` 决定往库里放哪一份（默认 `auto`）：
 
@@ -229,7 +238,7 @@ python -m skyrim_to_hd2 build -c configs\my_outfit.json --import-apply --add-to-
 
 #### 手动入库（任何情况）
 
-自动入库本质就是下面四步，`plan` 只读、`apply` 才写库；路线 A 也可用同一套命令补导：
+自动入库本质就是下面四步，`plan` 只读、`apply` 才写库；路线 A 也可用同一套命令补导。手动跑之前同样要先关掉 `HD2ModManager.exe`（否则 `validate` 会报 `ManagerProcessRunning`），跑完再打开：
 
 ```powershell
 hd2mod import inspect  "out\<name>\<name>_<护甲>_patch.zip" --manager-root "<HD2_MANAGER_ROOT>" --json
