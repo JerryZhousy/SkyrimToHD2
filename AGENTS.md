@@ -59,7 +59,7 @@ python -m skyrim_to_hd2 build -c configs\my_outfit.json
 3. **结构化提问拍板**：通过单轮交互提问向用户确认四个核心决策（推荐项置顶）：素体路线与基底（默认 `hd2_mod` + `milltina lune eclipse 替换dp-8 换弹中_AR693388` + `Milltina Lune Eclipse` 预设 + 体重 `100`）、配色版本、要穿戴的部件分组（提示头饰/面罩与 `hd2_mod` 自带头发的重叠风险，以及重复变体/配件开关）、导出模式（`both`/`ias`/`native`）与目标护甲（默认 `DP-8`）。
 4. **精准生成配置防误配**：将选择保存为 `configs\<name>.json`。若服装包存在易产生子串碰撞的相似部件名（如 `Ear B` 与 `Ear BH`），`outfit.include_nifs` 必须写入经 `Mo2Vfs` 解析后的精确路径列表（而非裸子串），配合 `exclude_shapes` 过滤未选子网格。
 5. **构建与交付门验收**：执行 `python -m skyrim_to_hd2 build -c configs\<name>.json`，随后按下方交付门检查 `build_report.json`、IAS 校验、`hd2mod.exe import inspect` 严格模式及多视角预览图，再交付完整产物路径。
-6. **入库与同名更新**：交付门通过后把产物放进两个库，默认按「已存在同 Mod 则覆盖升级」处理，不要求用户先删旧版——`*_patch.zip` / `*_native.zip` / `*_prereq_*.zip` 走 HD2ModManager（路线 A 可用 `--import-apply --add-to-profile active`，路线 B 按 README 的 `import inspect/plan/validate/apply` 四步手动执行，执行前确认管理器与游戏已关闭），`*.hd2irpack.zip` 拖进「HD2综合护甲系统」的 Mod 库（无命令行入口）。身份稳定性依据 `manifest.json` 的 `Guid = uuid5("skyrim2hd2." + "<name>.<护甲>.<角色>")` 与 IAS 库条目 `sdkgroup.<md5("group|project_id")>`，因此**只有改名、换护甲、改 `output_dir` 才会变成新 Mod**；这三种情况要先停用/删除旧版再导入。
+6. **入库与同名更新**：交付门通过后把产物放进两个库，默认按「已存在同 Mod 则覆盖升级」处理，不要求用户先删旧版——`*_patch.zip` / `*_native.zip` / `*_prereq_*.zip` 走 HD2ModManager（路线 A 可用 `--import-apply --add-to-profile active`，路线 B 同样支持 `--import-apply`，由 `hd2.import_target`（`auto`/`ias_patch`/`native`/`all`/`none`，默认 `auto` 取 IAS 补丁包）决定入库哪一份，`*_prereq_*.zip` 自动追加；执行前确认管理器与游戏已关闭），`*.hd2irpack.zip` 拖进「HD2综合护甲系统」的 Mod 库（无命令行入口）。身份稳定性依据 `manifest.json` 的 `Guid = uuid5("skyrim2hd2." + "<name>.<护甲>.<角色>")` 与 IAS 库条目 `sdkgroup.<md5("group|project_id")>`，因此**只有改名、换护甲、改 `output_dir` 才会变成新 Mod**；这三种情况要先停用/删除旧版再导入。
 
 ## 改动后的交付门
 

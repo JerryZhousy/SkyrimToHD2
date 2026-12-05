@@ -37,7 +37,7 @@ from .bodyslide import (
     resolve_preset,
 )
 from .config import ProjectConfig
-from .hd2_bridge import _run_hd2mod, _try_parse_json, run_vpk2patch
+from .hd2_bridge import _run_hd2mod, _try_parse_json, import_sources_to_library, run_vpk2patch
 from .ias_exporter import (
     IasExportResult,
     PatchEntryPayload,
@@ -2282,6 +2282,8 @@ class _RouteBBuild:
     safe_name: str = ""
     safe_armor: str = ""
     mode: str = "both"
+    prereq_zip_path: Path | None = None
+    import_result: dict[str, Any] | None = None
 
 
 def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
@@ -2305,6 +2307,8 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
     _render_route_b_previews(build)
     _render_route_b_diagnostics(build)
     _export_route_b_tracks(build)
+    _build_route_b_prereq_stage(build)
+    _import_route_b_stage(build)
     return _write_route_b_report(build)
 
 
@@ -2995,6 +2999,64 @@ def _build_translucent_prereq_zip(build: _RouteBBuild) -> Path | None:
         return None
 
 
+def _build_route_b_prereq_stage(build: _RouteBBuild) -> None:
+    """Build the shared translucent-renderer prerequisite zip before the import stage needs its path."""
+    build.prereq_zip_path = _build_translucent_prereq_zip(build)
+
+
+def _import_route_b_stage(build: _RouteBBuild) -> None:
+    """Import the built packages into the HD2ModManager library (plan-gated, same-Guid updates).
+
+    `hd2.import_target` picks which armor package goes in: `auto` takes the IAS patch whenever an
+    IAS track was produced (the native package is the no-IAS fallback and must not be enabled
+    alongside it), `native` / `ias_patch` force one, `all` imports both, `none` skips. The
+    translucent prerequisite zip is always appended when present because it never collides with an
+    armor slot. The IAS `.hd2irpack.zip` is deliberately NOT imported here: the IAS library has no
+    command-line entry point and must be deployed through the IAS manager UI.
+    """
+    cfg = build.cfg
+    if not cfg.hd2.auto_import:
+        return
+    target = (cfg.hd2.import_target or "auto").strip().lower()
+    if target == "none":
+        build.hd2_logs.append("Auto-import skipped: hd2.import_target = none")
+        return
+
+    ias_zip = getattr(build.ias_res, "ias_patch_zip_path", None) if build.ias_res else None
+    native_zip = build.native_zip_path
+    sources: list[Path] = []
+    if target == "all":
+        sources = [Path(p) for p in (native_zip, ias_zip) if p]
+    elif target == "native":
+        sources = [Path(native_zip)] if native_zip else []
+    elif target == "ias_patch":
+        sources = [Path(ias_zip)] if ias_zip else []
+    else:  # auto
+        pick = ias_zip if (ias_zip and build.mode in ("both", "ias")) else native_zip
+        sources = [Path(pick)] if pick else []
+    if build.prereq_zip_path:
+        sources.append(Path(build.prereq_zip_path))
+    if not sources:
+        build.hd2_logs.append("Auto-import skipped: no importable package was produced")
+        return
+
+    summary = import_sources_to_library(cfg, sources, build.out_dir, cfg.hd2.add_to_profile)
+    build.import_result = summary
+    if summary.get("skipped"):
+        build.hd2_logs.append(f"Auto-import skipped: {summary['skipped']}")
+        return
+    for entry in summary.get("sources", []):
+        name = Path(entry.get("source", "?")).name
+        if entry.get("error"):
+            build.hd2_logs.append(f"Auto-import failed for {name}: {entry['error']}")
+        elif entry.get("applied"):
+            build.hd2_logs.append(f"Imported into HD2ModManager library: {name}")
+        else:
+            build.hd2_logs.append(
+                f"Import plan validated for {name} (pass --import-apply or set hd2.confirm_import=true to apply)"
+            )
+
+
 def _write_route_b_report(build: _RouteBBuild):
     """Write `build_report.json` for the route-B build."""
     from .pipeline import BuildReport
@@ -3005,7 +3067,7 @@ def _write_route_b_report(build: _RouteBBuild):
 
     total_outfit_v = sum(g["vertices"] for g in bl_res["outfit_groups"])
     total_outfit_t = sum(g["triangles"] for g in bl_res["outfit_groups"])
-    translucent_prereq_zip_path = _build_translucent_prereq_zip(build)
+    translucent_prereq_zip_path = build.prereq_zip_path
 
     report = BuildReport(
         name=cfg.name,
@@ -3036,6 +3098,7 @@ def _write_route_b_report(build: _RouteBBuild):
         parts=build.payload_stage.parts_report,
         materials=[{"name": k, "material_id_hex": f"0x{v:016x}"} for k, v in sorted(build.mat_name_to_id.items())],
         hd2_logs=build.hd2_logs,
+        import_result=build.import_result,
         warnings=build.warnings,
     )
     (build.out_dir / "build_report.json").write_text(

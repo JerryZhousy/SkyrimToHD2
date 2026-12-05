@@ -199,7 +199,7 @@ python -m unittest discover -s tests -v
 2. 换了目标护甲（`hd2.ias_armor`）；
 3. 改了 `hd2.output_dir`（IAS 库条目记录的是绝对路径，旧条目会指向已不存在的文件）。
 
-#### 自动入库（路线 A）
+#### 自动入库（两条路线都支持）
 
 ```powershell
 # 校验后写入 Mod 库；--add-to-profile active 顺手加进当前配置
@@ -208,9 +208,20 @@ python -m skyrim_to_hd2 build -c configs\my_outfit.json --import-apply --add-to-
 
 等价于在配置里写 `"hd2": { "auto_import": true, "confirm_import": true }`。执行前必须关闭 `HD2ModManager.exe` 与 `helldivers2.exe`，否则会跳过入库并在日志里说明原因。
 
-#### 手动入库（路线 B / 任何情况）
+`hd2.import_target` 决定往库里放哪一份（默认 `auto`）：
 
-路线 B 目前没有自动入库，按下面四步走（`plan` 只读，`apply` 才写库）：
+| 取值 | 行为 |
+| --- | --- |
+| `auto` | 有 IAS 轨道就导 `*_patch.zip`，否则导 `*_native.zip` |
+| `ias_patch` / `native` | 强制只导指定那一份 |
+| `all` | 两份都导（同一护甲槽位互斥，一般不要用） |
+| `none` | 只构建不入库 |
+
+含半透乳胶时 `*_prereq_*.zip` 会**自动追加**导入（它不占护甲槽位，重复导入是同一个 Mod）。`.hd2irpack.zip` 不参与自动入库——IAS 库只能手动部署。
+
+#### 手动入库（任何情况）
+
+自动入库本质就是下面四步，`plan` 只读、`apply` 才写库；路线 A 也可用同一套命令补导：
 
 ```powershell
 hd2mod import inspect  "out\<name>\<name>_<护甲>_patch.zip" --manager-root "<HD2_MANAGER_ROOT>" --json

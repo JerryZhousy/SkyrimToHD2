@@ -197,6 +197,74 @@ def run_vpk2patch(cfg: ProjectConfig, vpk_path: Path, out_dir: Path) -> Hd2RunRe
     return res
 
 
+def import_sources_to_library(
+    cfg: ProjectConfig,
+    sources: list[Path],
+    out_dir: Path,
+    add_to_profile: str = "",
+) -> dict[str, Any]:
+    """Plan-gated `hd2mod import inspect/plan/validate/apply` for one or more built packages.
+
+    Used by route B (the route-A block above is left untouched because it cannot be rebuilt in
+    every environment). Every package keeps its own plan file so a failed one never blocks the
+    rest. Re-importing an unchanged config resolves to the same `manifest.json` Guid, which is
+    how the manager replaces an older copy instead of adding a second one.
+    """
+    hd2mod_exe = Path(cfg.paths.hd2mod_exe)
+    manager_root = Path(cfg.paths.hd2_manager_root)
+    summary: dict[str, Any] = {"sources": [], "applied": False, "skipped": None}
+    running = _is_manager_or_game_running()
+    if running:
+        summary["skipped"] = f"running processes: {', '.join(running)}"
+        return summary
+
+    for src in sources:
+        src_p = Path(src)
+        if not src_p.is_file():
+            summary["sources"].append({"source": str(src_p), "applied": False, "error": "missing file"})
+            continue
+        entry: dict[str, Any] = {"source": str(src_p), "applied": False}
+        p_insp = _run_hd2mod(
+            hd2mod_exe, ["import", "inspect", str(src_p), "--manager-root", str(manager_root), "--json"],
+            cwd=manager_root,
+        )
+        entry["inspect_rc"] = p_insp.returncode
+        entry["inspect"] = _try_parse_json(p_insp.stdout)
+
+        plan_path = out_dir / f"hd2_import_plan_{src_p.stem}.json"
+        plan_args = [
+            "import", "plan", str(src_p), "--output", str(plan_path),
+            "--manager-root", str(manager_root), "--json",
+        ]
+        if add_to_profile:
+            plan_args += ["--add-to-profile", add_to_profile]
+        p_plan = _run_hd2mod(hd2mod_exe, plan_args, cwd=manager_root)
+        entry["plan_rc"] = p_plan.returncode
+        entry["plan_path"] = str(plan_path)
+        entry["plan"] = _try_parse_json(p_plan.stdout)
+
+        p_val = _run_hd2mod(
+            hd2mod_exe, ["import", "validate", "--plan", str(plan_path), "--manager-root", str(manager_root), "--json"],
+            cwd=manager_root,
+        )
+        val_json = _try_parse_json(p_val.stdout)
+        entry["validate_rc"] = p_val.returncode
+        entry["validate"] = val_json
+
+        if cfg.hd2.confirm_import and p_val.returncode == 0 and (val_json or {}).get("ok", False):
+            p_app = _run_hd2mod(
+                hd2mod_exe,
+                ["import", "apply", "--plan", str(plan_path), "--confirm", "--manager-root", str(manager_root), "--json"],
+                cwd=manager_root,
+            )
+            entry["apply_rc"] = p_app.returncode
+            entry["apply"] = _try_parse_json(p_app.stdout)
+            entry["applied"] = p_app.returncode == 0
+            summary["applied"] = summary["applied"] or entry["applied"]
+        summary["sources"].append(entry)
+    return summary
+
+
 def extract_hd2_patch_unit_meshes(
     cfg: ProjectConfig,
     patch_file: Path,

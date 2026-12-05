@@ -238,6 +238,10 @@ class Hd2Config:
     auto_import: bool = False  # If True, run hd2mod import inspect/plan/validate (and apply if confirm_import=True)
     confirm_import: bool = False
     add_to_profile: str = ""  # e.g. "active"
+    # Which built package goes into the HD2ModManager library when auto-import runs:
+    # "auto" = IAS patch when an IAS track exists, otherwise the native package; the translucent
+    # prerequisite zip is always added on top because it never collides with an armor slot.
+    import_target: str = "auto"  # "auto" | "ias_patch" | "native" | "all" | "none"
     vpk2patch_extra_args: list[str] = field(default_factory=list)
 
 

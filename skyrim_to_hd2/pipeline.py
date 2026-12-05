@@ -101,6 +101,7 @@ class BuildReport:
     parts: list[dict[str, Any]] = field(default_factory=list)
     materials: list[dict[str, Any]] = field(default_factory=list)
     hd2_logs: list[str] = field(default_factory=list)
+    import_result: dict[str, Any] | None = None
     warnings: list[str] = field(default_factory=list)
 
 
