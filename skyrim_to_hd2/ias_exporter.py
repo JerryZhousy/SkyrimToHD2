@@ -1855,13 +1855,89 @@ def export_ias_dual_packages(
         helmet_archive=armor.helmet_archive,
     )
 
+    inp = _load_vpk2patch_export_inputs(
+        cfg=cfg,
+        res=res,
+        armor=armor,
+        vpk2patch_mod_dir=vpk2patch_mod_dir,
+        out_dir=out_dir,
+        jiggle_bone_names=jiggle_bone_names,
+        work_dir=work_dir,
+        custom_rig_data=custom_rig_data,
+    )
+    if inp is None:
+        return res
+
+    ctx = _IasExportContext(
+        cfg=cfg,
+        res=res,
+        armor=armor,
+        project_id=inp.project_id,
+        safe_name=inp.safe_name,
+        safe_armor=inp.safe_armor,
+        ias_patch_dir=inp.ias_patch_dir,
+        mat_patch_path=inp.mat_patch_path,
+        hdr_prefix=inp.hdr_prefix,
+        hidden_toc=inp.hidden_toc,
+        hidden_gpu=inp.hidden_gpu,
+        slot_to_vpk_unit_hex=inp.slot_to_vpk_unit_hex,
+        vpk_unit_by_hex=inp.vpk_unit_by_hex,
+        source_block_63=inp.source_block_63,
+        hash_to_src_idx=inp.hash_to_src_idx,
+        hash_to_name=inp.hash_to_name,
+        jiggle_hashes=inp.jiggle_hashes,
+        protected_bone_hashes=inp.protected_bone_hashes,
+        irpack_files={},
+        members_meta=[],
+    )
+
+    # ── 2. Build Body & Helmet published units, patches, rigbins, hd2phys, isolation.ini ──
+    _process_ias_domain(ctx, "body", armor.body_archive, armor.body_equipment, armor.body_slots)
+    _process_ias_domain(ctx, "helmet", armor.helmet_archive, armor.helmet_equipment, armor.helmet_slots)
+
+    _finalize_ias_export(ctx, out_dir=out_dir, preview_png=preview_png)
+    return res
+
+
+@dataclass
+class _Vpk2PatchInputs:
+    """Everything read from a vpk2patch output directory before IAS packaging starts."""
+
+    mat_patch_path: Path
+    slot_to_vpk_unit_hex: dict[str, str]
+    hdr_prefix: Any
+    vpk_unit_by_hex: dict[str, "PatchEntryPayload"]
+    hidden_toc: Any
+    hidden_gpu: bytes
+    source_block_63: Any
+    hash_to_src_idx: dict[int, int]
+    hash_to_name: dict[int, str]
+    jiggle_hashes: set[int]
+    protected_bone_hashes: set[int]
+    project_id: str
+    safe_name: str
+    safe_armor: str
+    ias_patch_dir: Path
+
+
+def _load_vpk2patch_export_inputs(
+    cfg: ProjectConfig,
+    res: "IasExportResult",
+    armor: Any,
+    vpk2patch_mod_dir: Path,
+    out_dir: Path,
+    jiggle_bone_names: list[str],
+    work_dir: Path | None,
+    custom_rig_data: Any | None,
+) -> _Vpk2PatchInputs | None:
+    """Read `custom-model.json` + `9ba626afa44a3aa3.patch_0/1` and prepare the IAS rig context."""
     # 1. Read vpk2patch custom-model.json & 9ba626afa44a3aa3.patch_0 (+ patch_1 materials)
     cm_path = vpk2patch_mod_dir / "custom-model.json"
     unit_patch_path = vpk2patch_mod_dir / "9ba626afa44a3aa3.patch_0"
     mat_patch_path = vpk2patch_mod_dir / "9ba626afa44a3aa3.patch_1"
     if not cm_path.is_file() or not unit_patch_path.is_file():
         res.logs.append(f"Missing custom-model.json or 9ba626afa44a3aa3.patch_0 in {vpk2patch_mod_dir}")
-        return res
+        return None
 
     cm = json.loads(cm_path.read_text(encoding="utf-8"))
     slot_to_vpk_unit_hex: dict[str, str] = {}
@@ -1909,186 +1985,358 @@ def export_ias_dual_packages(
     ias_patch_dir.mkdir(parents=True, exist_ok=True)
     res.ias_patch_dir = ias_patch_dir
 
-    # ── 2. Build Body & Helmet published units, patches, rigbins, hd2phys, isolation.ini ──
-    irpack_files: dict[str, bytes] = {}
-    members_meta: list[dict[str, Any]] = []
+    return _Vpk2PatchInputs(
+        mat_patch_path=mat_patch_path,
+        slot_to_vpk_unit_hex=slot_to_vpk_unit_hex,
+        hdr_prefix=hdr_prefix,
+        vpk_unit_by_hex=vpk_unit_by_hex,
+        hidden_toc=hidden_toc,
+        hidden_gpu=hidden_gpu,
+        source_block_63=source_block_63,
+        hash_to_src_idx=hash_to_src_idx,
+        hash_to_name=hash_to_name,
+        jiggle_hashes=jiggle_hashes,
+        protected_bone_hashes=protected_bone_hashes,
+        project_id=project_id,
+        safe_name=safe_name,
+        safe_armor=safe_armor,
+        ias_patch_dir=ias_patch_dir,
+    )
 
-    def process_domain(
-        domain: str,
-        archive_hex: str,
-        equip_hex: str,
-        slots_map: dict[str, list[str]],
-    ) -> None:
-        archive_hex = archive_hex.lower()
-        equip_hex = equip_hex.lower()
-        patch_entries: list[PatchEntryPayload] = []
-        iso_unit_lines: list[str] = []
-        iso_profile_lines: list[str] = []
-        rig_profiles: list[tuple[int, int, list[RigTargetSpec]]] = []
-        member_paths: list[str] = []
-        extra_unit_ids: list[int] = []
 
-        # Include all remaining stock equipment closure units of this archive (e.g., shoulder pads/pouches/collar)
-        # using IAS's authoritative stock-assembly.json + bindings.json closure so zero vanilla armor parts poke through!
-        known_src_hexes = {u.lower() for ul in slots_map.values() for u in ul}
-        all_closure_units = _load_ias_stock_closure_units(cfg, domain, archive_hex, equip_hex)
-        extra_hide_units = [u for u in all_closure_units if u not in known_src_hexes]
-        full_slots_map: dict[str, list[str]] = {k: [u.lower() for u in ul] for k, ul in slots_map.items()}
-        if extra_hide_units:
-            full_slots_map["_VanillaExtraHide"] = extra_hide_units
+@dataclass
+class _IasExportContext:
+    """Mutable state shared by every IAS export stage of a single build."""
 
-        # Reserve all source IDs and deterministic SDK point IDs upfront to prevent collisions
-        used_ids: set[int] = set()
-        for s_name, u_hexes in full_slots_map.items():
-            has_rig = slot_to_vpk_unit_hex.get(s_name) in vpk_unit_by_hex
-            for u_h in u_hexes:
-                used_ids.add(int(u_h, 16))
-                if not has_rig:
-                    used_ids.add(_ias_sdk_point_unit_id(project_id, archive_hex, u_h))
+    cfg: ProjectConfig
+    res: "IasExportResult"
+    armor: Any
+    project_id: str
+    safe_name: str
+    safe_armor: str
+    ias_patch_dir: Path
+    mat_patch_path: Path
+    hdr_prefix: Any
+    hidden_toc: Any
+    hidden_gpu: bytes
+    slot_to_vpk_unit_hex: dict[str, str]
+    vpk_unit_by_hex: dict[str, "PatchEntryPayload"]
+    source_block_63: Any
+    hash_to_src_idx: dict[int, int]
+    hash_to_name: dict[int, str]
+    jiggle_hashes: set[int]
+    protected_bone_hashes: set[int]
+    irpack_files: dict[str, bytes]
+    members_meta: list[dict[str, Any]]
 
-        for slot_name, vanilla_unit_hexes in full_slots_map.items():
-            vpk_uhex = slot_to_vpk_unit_hex.get(slot_name)
-            vpk_entry = vpk_unit_by_hex.get(vpk_uhex) if vpk_uhex else None
 
-            for idx_u, src_hex in enumerate(vanilla_unit_hexes):
-                if vpk_entry is not None:
-                    pub_int = _stable_u64(f"{project_id}|{archive_hex}|{slot_name}|{src_hex}|{idx_u}")
-                    while pub_int in used_ids or pub_int == 0:
-                        pub_int = (pub_int ^ 0x5A5A5A5A5A5A5A5A) & 0xFFFFFFFFFFFFFFFF
-                        if pub_int in used_ids or pub_int == 0:
-                            pub_int = (pub_int + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
-                    used_ids.add(pub_int)
-                else:
-                    # Non-rig route MUST use IAS's deterministic blake2b SDK point identity (`declared_assembly.py`)
-                    pub_int = _ias_sdk_point_unit_id(project_id, archive_hex, src_hex)
+@dataclass
+class _DomainEmitResult:
+    """Everything produced by the per-slot Unit emission pass of one IAS domain."""
 
-                pub_hex = f"{pub_int:016x}"
-                extra_unit_ids.append(pub_int)
-                iso_unit_lines.append(f"unit=0x{src_hex.upper()},0x{pub_hex.upper()}")
-                res.published_units[f"{domain}:{slot_name}:{src_hex}"] = pub_hex
+    patch_entries: list["PatchEntryPayload"] = field(default_factory=list)
+    iso_unit_lines: list[str] = field(default_factory=list)
+    iso_profile_lines: list[str] = field(default_factory=list)
+    rig_profiles: list[tuple[int, int, list["RigTargetSpec"]]] = field(default_factory=list)
+    member_paths: list[str] = field(default_factory=list)
+    extra_unit_ids: list[int] = field(default_factory=list)
+    # source hex -> (published hex, slot) for Units with a real rig (difference manifest input)
+    toggle_published: dict[str, tuple[str, str]] = field(default_factory=dict)
 
-                if vpk_entry is not None:
-                    # Visible slot: normalize TransformInfo topology (+ distinct mesh node hash on secondary variant)
-                    norm_toc = _normalize_ias_unit_topology(
-                        vpk_entry.toc_data,
-                        unique_mesh_tag=(f"ias_{pub_hex}" if idx_u > 0 else None),
-                        protected_hashes=protected_bone_hashes,
-                        prefer_head=(domain == "helmet" or slot_name == "Head"),
-                    )
-                    patch_entries.append(PatchEntryPayload(
-                        file_id=pub_int,
-                        type_id=TYPE_UNIT,
-                        toc_data=norm_toc,
-                        stream_data=vpk_entry.stream_data,
-                        gpu_data=vpk_entry.gpu_data,
-                        unk1=vpk_entry.unk1,
-                        unk2=vpk_entry.unk2,
-                        unk3=vpk_entry.unk3,
-                        unk4=vpk_entry.unk4,
-                    ))
-                    unit_nodes = read_unit_transform_info(norm_toc)
-                    targets, pal_slots = _build_profile_targets_from_unit(
-                        unit_nodes, hash_to_src_idx, hash_to_name, jiggle_hashes
-                    )
-                    rig_profiles.append((pub_int, pal_slots, targets))
-                    iso_profile_lines.append(f"rig_profile=0x{pub_hex.upper()}")
 
-                    if cfg.rig.export_jigglebones and jiggle_hashes:
-                        phys_bytes = build_hd2phys_bytes(
-                            unit_id=pub_int,
-                            palette_slots=pal_slots,
-                            targets=targets,
-                            stiffness=max(1.0, min(12.0, cfg.rig.jiggle_stiffness / 45.0)),
-                            drag=max(0.03, min(0.50, cfg.rig.jiggle_damping / 80.0)),
-                            limit_angle_deg=cfg.rig.jiggle_pitch_limit,
-                            include_body_colliders=bool(cfg.rig.ias_body_colliders),
-                            slot_name=slot_name,
-                        )
-                        if phys_bytes is not None:
-                            phys_rel = f"HD2IndependentRig/{project_id}.{archive_hex}.{slot_name}.{pub_hex}.hd2phys"
-                            irpack_files[phys_rel] = phys_bytes
-                            member_paths.append(phys_rel)
-                            res.physics_files.append(phys_rel)
-                else:
-                    # Unused vanilla slot (e.g. Torso_Armor): hide cleanly with IAS validated_point Unit!
-                    if hidden_toc:
-                        patch_entries.append(PatchEntryPayload(
-                            file_id=pub_int,
-                            type_id=TYPE_UNIT,
-                            toc_data=hidden_toc,
-                            gpu_data=hidden_gpu,
-                        ))
+def _merge_domain_closure_slots(
+    ctx: _IasExportContext,
+    domain: str,
+    archive_hex: str,
+    equip_hex: str,
+    slots_map: dict[str, list[str]],
+) -> dict[str, list[str]]:
+    """Append the stock-assembly closure Units that the target armor still needs hidden."""
+    known_src_hexes = {u.lower() for ul in slots_map.values() for u in ul}
+    all_closure_units = _load_ias_stock_closure_units(ctx.cfg, domain, archive_hex, equip_hex)
+    extra_hide_units = [u for u in all_closure_units if u not in known_src_hexes]
+    full_slots_map: dict[str, list[str]] = {k: [u.lower() for u in ul] for k, ul in slots_map.items()}
+    if extra_hide_units:
+        full_slots_map["_VanillaExtraHide"] = extra_hide_units
+    return full_slots_map
 
-        # Build Stingray `.package` entry for this archive
-        vanilla_assets = _fetch_vanilla_archive_assets(cfg, archive_hex)
-        pkg_bytes = build_stingray_package_bytes(vanilla_assets, extra_unit_ids)
-        patch_entries.insert(0, PatchEntryPayload(
-            file_id=int(archive_hex, 16),
-            type_id=TYPE_PACKAGE,
-            toc_data=pkg_bytes,
-        ))
 
-        # Write `<archive_hex>.patch_0` (+ `.gpu_resources`) into ias_patch_dir
-        out_patch = ias_patch_dir / f"{archive_hex}.patch_0"
-        write_patch_triad(out_patch, hdr_prefix, patch_entries)
-        res.logs.append(f"Wrote IAS {domain} patch: {out_patch} ({len(patch_entries)} entries)")
+def _reserve_domain_unit_ids(ctx: _IasExportContext, full_slots_map: dict[str, list[str]], archive_hex: str) -> set[int]:
+    """Reserve all source IDs and deterministic SDK point IDs upfront to prevent collisions."""
+    used_ids: set[int] = set()
+    for s_name, u_hexes in full_slots_map.items():
+        has_rig = ctx.slot_to_vpk_unit_hex.get(s_name) in ctx.vpk_unit_by_hex
+        for u_h in u_hexes:
+            used_ids.add(int(u_h, 16))
+            if not has_rig:
+                used_ids.add(_ias_sdk_point_unit_id(ctx.project_id, archive_hex, u_h))
+    return used_ids
 
-        # Write `<project>.<archive>.rigbin`
-        rig_bytes = build_rigbin_bytes(source_block_63, rig_profiles)
-        rig_rel = f"HD2IndependentRig/{project_id}.{archive_hex}.rigbin"
-        irpack_files[rig_rel] = rig_bytes
-        member_paths.append(rig_rel)
 
-        # Write `owned_<iso_id>.isolation.ini` using exact IAS blake2s(project_id + '\0' + archive) identity
-        iso_id = _ias_isolation_id(project_id, archive_hex)
-        iso_lines = (
-            [
-                "isolation_version=1",
-                f"isolation_id={iso_id}",
-                f"domain={domain}",
-                f"archive=0x{archive_hex.upper()}",
-                f"equipment=0x{equip_hex.upper()}",
-            ]
-            + sorted(iso_unit_lines)
-            + sorted(iso_profile_lines)
-        )
-        iso_rel = f"HD2IndependentRig/{iso_id}.isolation.ini"
-        irpack_files[iso_rel] = ("\n".join(iso_lines) + "\n").encode("utf-8")
-        member_paths.append(iso_rel)
+def _allocate_published_unit_id(
+    ctx: _IasExportContext,
+    archive_hex: str,
+    slot_name: str,
+    src_hex: str,
+    idx_u: int,
+    has_rig: bool,
+    used_ids: set[int],
+) -> int:
+    """Pick the published Unit ID: stable hash for rigged slots, IAS SDK point identity otherwise."""
+    if not has_rig:
+        # Non-rig route MUST use IAS's deterministic blake2b SDK point identity (`declared_assembly.py`)
+        return _ias_sdk_point_unit_id(ctx.project_id, archive_hex, src_hex)
 
-        members_meta.append({
-            "archive": archive_hex,
-            "project": project_id,
-            "files": [
-                {
-                    "path": mp,
-                    "sha256": hashlib.sha256(irpack_files[mp]).hexdigest(),
-                }
-                for mp in sorted(member_paths)
-            ],
-        })
+    pub_int = _stable_u64(f"{ctx.project_id}|{archive_hex}|{slot_name}|{src_hex}|{idx_u}")
+    while pub_int in used_ids or pub_int == 0:
+        pub_int = (pub_int ^ 0x5A5A5A5A5A5A5A5A) & 0xFFFFFFFFFFFFFFFF
+        if pub_int in used_ids or pub_int == 0:
+            pub_int = (pub_int + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    used_ids.add(pub_int)
+    return pub_int
 
-    process_domain("body", armor.body_archive, armor.body_equipment, armor.body_slots)
-    process_domain("helmet", armor.helmet_archive, armor.helmet_equipment, armor.helmet_slots)
+
+def _emit_visible_domain_unit(
+    ctx: _IasExportContext,
+    domain: str,
+    archive_hex: str,
+    slot_name: str,
+    idx_u: int,
+    pub_int: int,
+    pub_hex: str,
+    vpk_entry: "PatchEntryPayload",
+    emit: _DomainEmitResult,
+) -> None:
+    """Publish one visible slot Unit plus its rig profile and (optional) jiggle physics chain."""
+    # Visible slot: normalize TransformInfo topology (+ distinct mesh node hash on secondary variant)
+    norm_toc = _normalize_ias_unit_topology(
+        vpk_entry.toc_data,
+        unique_mesh_tag=(f"ias_{pub_hex}" if idx_u > 0 else None),
+        protected_hashes=ctx.protected_bone_hashes,
+        prefer_head=(domain == "helmet" or slot_name == "Head"),
+    )
+    emit.patch_entries.append(PatchEntryPayload(
+        file_id=pub_int,
+        type_id=TYPE_UNIT,
+        toc_data=norm_toc,
+        stream_data=vpk_entry.stream_data,
+        gpu_data=vpk_entry.gpu_data,
+        unk1=vpk_entry.unk1,
+        unk2=vpk_entry.unk2,
+        unk3=vpk_entry.unk3,
+        unk4=vpk_entry.unk4,
+    ))
+    unit_nodes = read_unit_transform_info(norm_toc)
+    targets, pal_slots = _build_profile_targets_from_unit(
+        unit_nodes, ctx.hash_to_src_idx, ctx.hash_to_name, ctx.jiggle_hashes
+    )
+    emit.rig_profiles.append((pub_int, pal_slots, targets))
+    emit.iso_profile_lines.append(f"rig_profile=0x{pub_hex.upper()}")
+
+    if not (ctx.cfg.rig.export_jigglebones and ctx.jiggle_hashes):
+        return
+    phys_bytes = build_hd2phys_bytes(
+        unit_id=pub_int,
+        palette_slots=pal_slots,
+        targets=targets,
+        stiffness=max(1.0, min(12.0, ctx.cfg.rig.jiggle_stiffness / 45.0)),
+        drag=max(0.03, min(0.50, ctx.cfg.rig.jiggle_damping / 80.0)),
+        limit_angle_deg=ctx.cfg.rig.jiggle_pitch_limit,
+        include_body_colliders=bool(ctx.cfg.rig.ias_body_colliders),
+        slot_name=slot_name,
+    )
+    if phys_bytes is None:
+        return
+    phys_rel = f"HD2IndependentRig/{ctx.project_id}.{archive_hex}.{slot_name}.{pub_hex}.hd2phys"
+    ctx.irpack_files[phys_rel] = phys_bytes
+    emit.member_paths.append(phys_rel)
+    ctx.res.physics_files.append(phys_rel)
+
+
+def _emit_domain_unit_entries(
+    ctx: _IasExportContext,
+    domain: str,
+    archive_hex: str,
+    full_slots_map: dict[str, list[str]],
+    used_ids: set[int],
+) -> _DomainEmitResult:
+    """Walk every slot of one domain and emit visible / hidden Unit entries."""
+    emit = _DomainEmitResult()
+
+    for slot_name, vanilla_unit_hexes in full_slots_map.items():
+        vpk_uhex = ctx.slot_to_vpk_unit_hex.get(slot_name)
+        vpk_entry = ctx.vpk_unit_by_hex.get(vpk_uhex) if vpk_uhex else None
+
+        for idx_u, src_hex in enumerate(vanilla_unit_hexes):
+            pub_int = _allocate_published_unit_id(
+                ctx, archive_hex, slot_name, src_hex, idx_u, vpk_entry is not None, used_ids
+            )
+            pub_hex = f"{pub_int:016x}"
+            emit.extra_unit_ids.append(pub_int)
+            emit.iso_unit_lines.append(f"unit=0x{src_hex.upper()},0x{pub_hex.upper()}")
+            ctx.res.published_units[f"{domain}:{slot_name}:{src_hex}"] = pub_hex
+
+            if vpk_entry is not None:
+                _emit_visible_domain_unit(
+                    ctx, domain, archive_hex, slot_name, idx_u, pub_int, pub_hex, vpk_entry, emit
+                )
+                emit.toggle_published[src_hex.lower()] = (pub_hex, slot_name)
+            elif ctx.hidden_toc:
+                # Unused vanilla slot (e.g. Torso_Armor): hide cleanly with IAS validated_point Unit!
+                emit.patch_entries.append(PatchEntryPayload(
+                    file_id=pub_int,
+                    type_id=TYPE_UNIT,
+                    toc_data=ctx.hidden_toc,
+                    gpu_data=ctx.hidden_gpu,
+                ))
+
+    return emit
+
+
+def _write_domain_patch(ctx: _IasExportContext, domain: str, archive_hex: str, emit: _DomainEmitResult) -> None:
+    """Write `<archive_hex>.patch_0` with the Stingray package entry prepended."""
+    vanilla_assets = _fetch_vanilla_archive_assets(ctx.cfg, archive_hex)
+    pkg_bytes = build_stingray_package_bytes(vanilla_assets, emit.extra_unit_ids)
+    emit.patch_entries.insert(0, PatchEntryPayload(
+        file_id=int(archive_hex, 16),
+        type_id=TYPE_PACKAGE,
+        toc_data=pkg_bytes,
+    ))
+
+    out_patch = ctx.ias_patch_dir / f"{archive_hex}.patch_0"
+    write_patch_triad(out_patch, ctx.hdr_prefix, emit.patch_entries)
+    ctx.res.logs.append(f"Wrote IAS {domain} patch: {out_patch} ({len(emit.patch_entries)} entries)")
+
+
+def _write_domain_rigbin(ctx: _IasExportContext, archive_hex: str, emit: _DomainEmitResult) -> None:
+    """Write `<project>.<archive>.rigbin` and register it as an IRPack member."""
+    rig_bytes = build_rigbin_bytes(ctx.source_block_63, emit.rig_profiles)
+    rig_rel = f"HD2IndependentRig/{ctx.project_id}.{archive_hex}.rigbin"
+    ctx.irpack_files[rig_rel] = rig_bytes
+    emit.member_paths.append(rig_rel)
+
+
+def _write_isolation_manifest(
+    ctx: _IasExportContext,
+    domain: str,
+    archive_hex: str,
+    equip_hex: str,
+    emit: _DomainEmitResult,
+) -> None:
+    """Write `owned_<iso_id>.isolation.ini` using IAS blake2s(project_id + '\\0' + archive) identity."""
+    iso_id = _ias_isolation_id(ctx.project_id, archive_hex)
+    iso_lines = (
+        [
+            "isolation_version=1",
+            f"isolation_id={iso_id}",
+            f"domain={domain}",
+            f"archive=0x{archive_hex.upper()}",
+            f"equipment=0x{equip_hex.upper()}",
+        ]
+        + sorted(emit.iso_unit_lines)
+        + sorted(emit.iso_profile_lines)
+    )
+    iso_rel = f"HD2IndependentRig/{iso_id}.isolation.ini"
+    ctx.irpack_files[iso_rel] = ("\n".join(iso_lines) + "\n").encode("utf-8")
+    emit.member_paths.append(iso_rel)
+
+
+def _record_domain_members(ctx: _IasExportContext, archive_hex: str, emit: _DomainEmitResult) -> None:
+    """Append the domain's SHA256 member manifest used by `mod_group.json`."""
+    ctx.members_meta.append({
+        "archive": archive_hex,
+        "project": ctx.project_id,
+        "files": [
+            {
+                "path": mp,
+                "sha256": hashlib.sha256(ctx.irpack_files[mp]).hexdigest(),
+            }
+            for mp in sorted(emit.member_paths)
+        ],
+    })
+
+
+def _write_difference_manifest(
+    ctx: _IasExportContext,
+    domain: str,
+    archive_hex: str,
+    equip_hex: str,
+    emit: _DomainEmitResult,
+) -> None:
+    """Write `hd2free_<id>.difference.ini` so `outfit.toggleable_parts` can be switched in game."""
+    from .ias_difference import (
+        build_difference_manifest,
+        difference_manifest_path,
+        free_manifest_id,
+        plan_free_parts,
+    )
+
+    free_parts = plan_free_parts(ctx.cfg.outfit.toggleable_parts, emit.toggle_published)
+    body = build_difference_manifest(
+        project_id=ctx.project_id,
+        archive_hex=archive_hex,
+        equip_hex=equip_hex,
+        domain=domain,
+        parts=free_parts,
+    )
+    if not body:
+        return
+
+    rel = difference_manifest_path(free_manifest_id(ctx.project_id, archive_hex, domain))
+    ctx.irpack_files[rel] = body.encode("utf-8")
+    emit.member_paths.append(rel)
+    ctx.res.logs.append(
+        f"Wrote IAS {domain} difference manifest: {rel} "
+        f"({len(free_parts)} toggle(s): {', '.join(p.display_name for p in free_parts)})"
+    )
+
+
+def _process_ias_domain(
+    ctx: _IasExportContext,
+    domain: str,
+    archive_hex: str,
+    equip_hex: str,
+    slots_map: dict[str, list[str]],
+) -> None:
+    """Build all published Units, patches, rigbins, hd2phys and the isolation manifest of one domain."""
+    archive_hex = archive_hex.lower()
+    equip_hex = equip_hex.lower()
+
+    # Include all remaining stock equipment closure units of this archive (e.g., shoulder pads/pouches/collar)
+    # using IAS's authoritative stock-assembly.json + bindings.json closure so zero vanilla armor parts poke through!
+    full_slots_map = _merge_domain_closure_slots(ctx, domain, archive_hex, equip_hex, slots_map)
+    used_ids = _reserve_domain_unit_ids(ctx, full_slots_map, archive_hex)
+    emit = _emit_domain_unit_entries(ctx, domain, archive_hex, full_slots_map, used_ids)
+
+    _write_domain_patch(ctx, domain, archive_hex, emit)
+    _write_domain_rigbin(ctx, archive_hex, emit)
+    _write_isolation_manifest(ctx, domain, archive_hex, equip_hex, emit)
+    _write_difference_manifest(ctx, domain, archive_hex, equip_hex, emit)
+    _record_domain_members(ctx, archive_hex, emit)
+
+
+def _finalize_ias_export(ctx: _IasExportContext, out_dir: Path, preview_png: Path | None) -> None:
+    """Copy the shared material patch, package both ZIPs and self-validate against the IAS DLL."""
+    cfg, res, armor = ctx.cfg, ctx.res, ctx.armor
 
     # ── 3. Copy shared material & texture patch (`9ba626afa44a3aa3.patch_1` -> `.patch_0`) ──
-    if mat_patch_path.is_file():
-        dst_mat = ias_patch_dir / "9ba626afa44a3aa3.patch_0"
-        shutil.copy2(mat_patch_path, dst_mat)
+    if ctx.mat_patch_path.is_file():
+        dst_mat = ctx.ias_patch_dir / "9ba626afa44a3aa3.patch_0"
+        shutil.copy2(ctx.mat_patch_path, dst_mat)
         for ext in (".gpu_resources", ".stream"):
-            src_ext = Path(str(mat_patch_path) + ext)
+            src_ext = Path(str(ctx.mat_patch_path) + ext)
             if src_ext.is_file():
                 shutil.copy2(src_ext, Path(str(dst_mat) + ext))
         res.logs.append(f"Wrote IAS material/texture patch: {dst_mat}")
 
     # ── 4. Package IAS Patch ZIP (`<name>_<armor>_patch.zip`) & IRPack (`<name>_<armor>.hd2irpack.zip`) ──
     if cfg.hd2.package_as_zip:
-        patch_zip = out_dir / f"{safe_name}_{safe_armor}_patch.zip"
+        patch_zip = out_dir / f"{ctx.safe_name}_{ctx.safe_armor}_patch.zip"
         package_patch_dir_to_zip(
-            patch_dir=ias_patch_dir,
+            patch_dir=ctx.ias_patch_dir,
             output_zip=patch_zip,
             mod_name=f"{cfg.name} (IAS {armor.code})",
-            description=f"SkyrimToHD2 IAS patch package replacing {armor.body_label} + {armor.helmet_label}. Pair with {safe_name}_{safe_armor}.hd2irpack.zip.",
+            description=f"SkyrimToHD2 IAS patch package replacing {armor.body_label} + {armor.helmet_label}. Pair with {ctx.safe_name}_{ctx.safe_armor}.hd2irpack.zip.",
             guid_seed=f"{cfg.name}.{armor.code}.ias_patch",
             preview_png=preview_png,
         )
@@ -2097,24 +2345,24 @@ def export_ias_dual_packages(
 
     mod_group = {
         "exported_at": datetime.now(timezone.utc).isoformat(),
-        "id": hashlib.md5(f"group|{project_id}".encode()).hexdigest(),
-        "members": members_meta,
+        "id": hashlib.md5(f"group|{ctx.project_id}".encode()).hexdigest(),
+        "members": ctx.members_meta,
         "name": f"{cfg.name} ({armor.code})",
         "schema": "HD2RuntimeGroup1",
     }
     mod_group_bytes = (json.dumps(mod_group, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-    irpack_path = out_dir / f"{safe_name}_{safe_armor}.hd2irpack.zip"
+    irpack_path = out_dir / f"{ctx.safe_name}_{ctx.safe_armor}.hd2irpack.zip"
     with zipfile.ZipFile(irpack_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("mod_group.json", mod_group_bytes)
-        for rel_p in sorted(irpack_files.keys()):
-            zf.writestr(rel_p, irpack_files[rel_p])
+        for rel_p in sorted(ctx.irpack_files.keys()):
+            zf.writestr(rel_p, ctx.irpack_files[rel_p])
 
     res.irpack_zip_path = irpack_path
-    res.logs.append(f"Wrote IAS companion package: {irpack_path} ({len(irpack_files) + 1} files)")
+    res.logs.append(f"Wrote IAS companion package: {irpack_path} ({len(ctx.irpack_files) + 1} files)")
 
     # ── 5. Self-validate with IAS's own native C++ validator DLL & companion assembly compiler! ──
-    val = validate_irpack_with_ias_dll(cfg, irpack_path, ias_patch_dir=ias_patch_dir)
+    val = validate_irpack_with_ias_dll(cfg, irpack_path, ias_patch_dir=ctx.ias_patch_dir)
     res.validation = val
     if val.get("ok"):
         res.ok = True
@@ -2129,5 +2377,3 @@ def export_ias_dual_packages(
     else:
         res.ok = False
         res.logs.append(f"IAS C++ DLL validation FAILED: {val.get('error')}")
-
-    return res
