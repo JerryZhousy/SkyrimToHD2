@@ -14,7 +14,6 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
 from typing import Any
@@ -40,12 +39,14 @@ def _run_hd2mod(
     cwd: Path | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    from .ias_exporter import run_hd2mod_locked
+
     cmd = [str(hd2mod_exe)] + args
     env = None
     if extra_env:
         env = dict(os.environ)
         env.update(extra_env)
-    return subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return run_hd2mod_locked(cmd, cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 def _try_parse_json(text: str) -> dict[str, Any] | None:
@@ -203,50 +204,28 @@ def extract_hd2_patch_unit_meshes(
     patch_file: Path,
 ) -> list[tuple[str, np.ndarray, np.ndarray]]:
     """Read back the actual post-vpk2patch HD2 Unit meshes directly from `patch_file` for visual verification."""
-    from .ias_exporter import TYPE_UNIT, parse_patch_toc
+    from .ias_exporter import TYPE_UNIT, parse_patch_toc, read_unit_stream0_layout
 
     if not patch_file.is_file():
         return []
     _, _, entries = parse_patch_toc(patch_file)
-    fmt_sizes = {0: 4, 1: 8, 2: 12, 3: 16, 4: 4, 24: 16, 28: 4, 29: 4, 30: 4, 33: 4, 35: 8}
     meshes: list[tuple[str, np.ndarray, np.ndarray]] = []
     for e in entries:
         if e.type_id != TYPE_UNIT or len(e.gpu_data) <= 1000:
             continue
-        toc = e.toc_data
-        if len(toc) < 0x60:
+        # Skinning is irrelevant for a preview, and non-skinned props must still render.
+        layout = read_unit_stream0_layout(e.toc_data, e.gpu_data, require_skin=False)
+        if layout is None or layout.idx_count < 3:
             continue
-        ver = struct.unpack_from("<I", toc, 0x2C)[0]
-        st_info_off = struct.unpack_from("<I", toc, 0x5C)[0]
-        if st_info_off == 0 or st_info_off + 4 > len(toc):
-            continue
-        n_streams = struct.unpack_from("<I", toc, st_info_off)[0]
-        if n_streams == 0:
-            continue
-        s_rel = struct.unpack_from("<I", toc, st_info_off + 4)[0]
-        sat = st_info_off + s_rel
-        n_comp = struct.unpack_from("<Q", toc, sat + 328)[0]
-        n_verts, stride = struct.unpack_from("<II", toc, sat + 352)
-        n_idx, idx_type = struct.unpack_from("<II", toc, sat + 392)
-        v_off_b, _v_sz, i_off_b, _i_sz = struct.unpack_from("<IIII", toc, sat + 416)
-        pos_off = -1
-        cur_b = 0
-        for ci in range(n_comp):
-            kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, sat + 8 + 20 * ci)
-            eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
-            if kind == 0 and cidx == 0:
-                pos_off = cur_b
-            cur_b += fmt_sizes.get(eff_fmt, 0)
-        if pos_off < 0 or n_verts == 0 or n_idx == 0:
-            continue
-        raw = np.frombuffer(e.gpu_data, dtype=np.uint8, count=n_verts * stride, offset=v_off_b).reshape(n_verts, stride)
-        pos = raw[:, pos_off : pos_off + 12].copy().view(np.float32).reshape(n_verts, 3)
-        idx_dtype = np.uint32 if idx_type == 1 else np.uint16
-        idx_arr = np.frombuffer(e.gpu_data, dtype=idx_dtype, count=n_idx, offset=i_off_b).astype(np.int32)
-        nt = len(idx_arr) // 3
-        if nt == 0:
-            continue
-        tris = idx_arr[: nt * 3].reshape(nt, 3)
+        n_verts = layout.verts
+        pos = (
+            layout.vbuf[:, layout.pos_off : layout.pos_off + 12]
+            .copy()
+            .view(np.float32)
+            .reshape(n_verts, 3)
+        )
+        nt = layout.idx_count // 3
+        tris = layout.ibuf[: nt * 3].reshape(nt, 3)
         meshes.append((f"0x{e.file_id:016x}", pos, tris))
     return meshes
 

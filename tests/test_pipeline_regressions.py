@@ -1699,5 +1699,243 @@ class TestRefactorAndVectorizationRegressions(unittest.TestCase):
         self.assertIn("HairTail_1", bone_map)
 
 
+# ── Synthetic Stingray Unit builder for binary round-trip tests ───────────────
+
+_SYN_NODES: list[tuple[str, tuple[float, float, float]]] = [
+    ("root", (0.0, 0.0, 0.0)),
+    ("hips", (0.0, 0.0, 1.05)),
+    ("chest", (0.0, 0.0, 1.30)),
+    ("l_clavicle", (-0.05, 0.0, 1.42)),
+    ("l_shoulder", (-0.16, 0.0, 1.40)),
+    ("l_elbow", (-0.45, 0.0, 1.38)),
+    ("l_thigh", (-0.09, 0.0, 0.95)),
+    ("l_knee", (-0.09, 0.0, 0.55)),
+    ("l_foot", (-0.09, 0.0, 0.10)),
+]
+
+# (position, [(palette slot, weight), ...]) — slot == node index (identity remap).
+_SYN_VERTS: list[tuple[tuple[float, float, float], list[tuple[int, float]]]] = [
+    ((-0.12, 0.0, 1.40), [(4, 1.0)]),      # 100% l_shoulder, medial -> should hand off to clavicle
+    ((-0.10, 0.0, 1.41), [(4, 1.0)]),
+    ((-0.08, 0.0, 1.39), [(4, 1.0)]),
+    ((-0.09, 0.0, 0.56), [(6, 0.5), (7, 0.5)]),  # thigh/knee band
+    ((-0.09, 0.0, 0.54), [(6, 0.5), (7, 0.5)]),
+    ((0.0, 0.0, 1.30), [(2, 1.0)]),        # far from the shoulder pivot -> untouched
+    ((0.0, 0.05, 1.25), [(2, 1.0)]),
+    ((-0.09, 0.0, 0.20), [(8, 1.0)]),
+]
+
+
+def _make_synthetic_unit(*, bw_fmt: int = 35, bi_fmt: int = 28) -> tuple["PatchEntryPayload", dict[str, int]]:
+    """Build a minimal but structurally valid Stingray Unit (Stream#0 only).
+
+    Component order is POSITION(12B) / NORMAL(4B) / BONE_WEIGHT / BONE_INDEX, mirroring the
+    real fmt-29 donor Units where a too-wide weight write would run into the bone indices.
+    """
+    from skyrim_to_hd2.ias_exporter import TYPE_UNIT, PatchEntryPayload
+
+    bw_size = {35: 8, 3: 16, 29: 4}[bw_fmt]
+    bi_size = {28: 4, 24: 16}[bi_fmt]
+    pos_off, nrm_off = 0, 12
+    bw_off = nrm_off + 4
+    bi_off = bw_off + bw_size
+    stride = bi_off + bi_size
+    n_v = len(_SYN_VERTS)
+    n_nodes = len(_SYN_NODES)
+
+    # ── vertex + index buffers ────────────────────────────────────────────────
+    vbuf = np.zeros((n_v, stride), dtype=np.uint8)
+    for vi, (pos, wts) in enumerate(_SYN_VERTS):
+        vbuf[vi, pos_off : pos_off + 12] = np.asarray(pos, dtype=np.float32).view(np.uint8)
+        vbuf[vi, nrm_off : nrm_off + 4] = np.array([512 | (512 << 10)], dtype=np.uint32).view(np.uint8)
+        bw = np.zeros((1, 4), dtype=np.float16 if bw_fmt == 35 else np.float32)
+        bi = np.zeros((1, 4), dtype=np.uint8 if bi_fmt == 28 else np.uint32)
+        for slot, w in enumerate([x[1] for x in wts]):
+            bw[0, slot] = w
+            bi[0, slot] = wts[slot][0]
+        if bw_fmt == 29:
+            # 4x u8 normalized, as emitted by some third-party donor mods
+            packed = np.zeros((1, 4), dtype=np.uint8)
+            for slot, w in enumerate([x[1] for x in wts]):
+                packed[0, slot] = int(round(w * 255.0))
+            vbuf[vi, bw_off : bw_off + bw_size] = packed.view(np.uint8)
+        else:
+            vbuf[vi, bw_off : bw_off + bw_size] = bw.view(np.uint8)
+        vbuf[vi, bi_off : bi_off + bi_size] = bi.view(np.uint8)
+
+    tris = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.uint16)
+    ibuf = tris.reshape(-1).astype(np.uint16).tobytes()
+
+    gpu = bytearray()
+    gpu += vbuf.tobytes()
+    while len(gpu) % 4:
+        gpu.append(0)
+    i_off = len(gpu)
+    gpu += ibuf
+    gpu += b"\x00" * max(0, 2048 - len(gpu))  # `_decode_unit` ignores Units with tiny gpu blobs
+
+    # ── TransformInfo block ───────────────────────────────────────────────────
+    t_off = 0x100
+    t_buf = bytearray(16 + n_nodes * 136)
+    struct.pack_into("<4I", t_buf, 0, n_nodes, 0, 0, 0)
+    loc_off = 16
+    mat_off = loc_off + n_nodes * 64
+    ent_off = mat_off + n_nodes * 64
+    hsh_off = ent_off + n_nodes * 4
+    for i, (name, pos) in enumerate(_SYN_NODES):
+        struct.pack_into("<9f3f3ff", t_buf, loc_off + i * 64, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0)
+        world = np.eye(4, dtype=np.float64)
+        world[3, :3] = pos  # bone head position (row-vector convention)
+        struct.pack_into("<16f", t_buf, mat_off + i * 64, *world.reshape(-1).tolist())
+        struct.pack_into("<HH", t_buf, ent_off + i * 4, 0 if i == 0 else 1, 0)
+        struct.pack_into("<I", t_buf, hsh_off + i * 4, murmur32_hd2(name))
+
+    # ── BoneInfo block (one LOD record, identity remap) ───────────────────────
+    nb = n_nodes
+    mat_o, ri_o = 16, 16 + nb * 64
+    rm_o = ri_o + nb * 4
+    rm_tbl_sz = 4 + 8 + nb * 4
+    rec = bytearray(rm_o + rm_tbl_sz)
+    struct.pack_into("<4I", rec, 0, nb, mat_o, ri_o, rm_o)
+    for k in range(nb):
+        struct.pack_into("<16f", rec, mat_o + k * 64, *np.eye(4, dtype=np.float64).reshape(-1).tolist())
+        struct.pack_into("<I", rec, ri_o + k * 4, k)
+    struct.pack_into("<I", rec, rm_o, 1)
+    struct.pack_into("<II", rec, rm_o + 4, 12, nb)
+    for k in range(nb):
+        struct.pack_into("<I", rec, rm_o + 12 + k * 4, k)
+    bi_block = bytearray(struct.pack("<I", 1) + struct.pack("<I", 8) + bytes(rec))
+
+    # ── StreamInfo (Stream#0) ─────────────────────────────────────────────────
+    st_off = t_off + len(t_buf) + len(bi_block)
+    st_buf = bytearray(16 + 432)
+    struct.pack_into("<II", st_buf, 0, 1, 16)
+    st0 = 16
+    comps = [
+        (0, 2, 0),          # POSITION  12B float3
+        (1, 30, 0),         # NORMAL     4B oct
+        (7, bw_fmt, 0),     # BONE_WEIGHT
+        (6, bi_fmt, 0),     # BONE_INDEX
+    ]
+    for ci, (kind, fmt, cidx) in enumerate(comps):
+        struct.pack_into("<IIIQ", st_buf, st0 + 8 + 20 * ci, kind, fmt, cidx, 0)
+    struct.pack_into("<Q", st_buf, st0 + 328, len(comps))
+    struct.pack_into("<II", st_buf, st0 + 352, n_v, stride)
+    struct.pack_into("<II", st_buf, st0 + 392, len(tris) * 3, 0)
+    struct.pack_into("<IIII", st_buf, st0 + 416, 0, len(vbuf), i_off, len(ibuf))
+
+    # ── MeshInfo block (one mesh, one section) ────────────────────────────────
+    m_off = st_off + len(st_buf)
+    m_buf = bytearray(8 + 160)
+    struct.pack_into("<II", m_buf, 0, 1, 8)
+    m_at = 8
+    struct.pack_into("<I", m_buf, m_at + 48, 0)   # TransformInfo index (mesh world = identity)
+    struct.pack_into("<i", m_buf, m_at + 56, 0)   # LOD index
+    struct.pack_into("<I", m_buf, m_at + 60, 0)   # Stream index
+    struct.pack_into("<II", m_buf, m_at + 120, 1, 128)
+    struct.pack_into("<6I", m_buf, m_at + 128, 0, 0, n_v, 0, len(tris) * 3, 0)
+
+    toc = bytearray(m_off + len(m_buf))
+    toc[t_off : t_off + len(t_buf)] = t_buf
+    toc[t_off + len(t_buf) : t_off + len(t_buf) + len(bi_block)] = bi_block
+    toc[st_off : st_off + len(st_buf)] = st_buf
+    toc[m_off:] = m_buf
+    struct.pack_into("<I", toc, 0x2C, 10800438)
+    struct.pack_into("<I", toc, 0x34, t_off)
+    struct.pack_into("<I", toc, 0x58, t_off + len(t_buf))
+    struct.pack_into("<I", toc, 0x5C, st_off)
+    struct.pack_into("<I", toc, 0x64, m_off)
+
+    ent = PatchEntryPayload(file_id=0x1234, type_id=TYPE_UNIT, toc_data=bytes(toc), gpu_data=bytes(gpu))
+    return ent, {"stride": stride, "bw_off": bw_off, "bi_off": bi_off, "bw_size": bw_size, "bi_size": bi_size, "n_v": n_v}
+
+
+class TestUnitBinaryRoundTrip(unittest.TestCase):
+    """Guards the `joint_reweight` decode/encode path against silent vertex-buffer corruption."""
+
+    def test_decode_rejects_unsupported_weight_format(self) -> None:
+        from skyrim_to_hd2.joint_reweight import _decode_unit, apply_native_joint_weights
+
+        ent, layout = _make_synthetic_unit(bw_fmt=29)
+        self.assertIsNone(_decode_unit(ent), "fmt 29 (vec4_1010102) weights must be rejected, not mis-decoded")
+
+        out, logs = apply_native_joint_weights({f"0x{ent.file_id:016x}": ent}, shoulder_fix=True, knee_blend=True)
+        self.assertEqual(out[f"0x{ent.file_id:016x}"].gpu_data, ent.gpu_data, "unsupported Unit must stay byte-identical")
+        self.assertEqual(logs, [])
+
+    def test_shared_layout_parser_rejects_unknown_component_format(self) -> None:
+        from skyrim_to_hd2.ias_exporter import read_unit_stream0_layout
+
+        ent, _layout = _make_synthetic_unit()
+        toc = bytearray(ent.toc_data)
+        st_off = struct.unpack_from("<I", toc, 0x5C)[0]
+        st0 = st_off + struct.unpack_from("<I", toc, st_off + 4)[0]
+        struct.pack_into("<I", toc, st0 + 8 + 20 * 1 + 4, 77)  # unknown NORMAL format
+        self.assertIsNone(read_unit_stream0_layout(bytes(toc), ent.gpu_data))
+
+    def test_native_joint_weights_roundtrip_preserves_neighbour_components(self) -> None:
+        from skyrim_to_hd2.joint_reweight import _decode_unit, apply_native_joint_weights
+
+        ent, layout = _make_synthetic_unit(bw_fmt=35, bi_fmt=28)
+        before = _decode_unit(ent)
+        self.assertIsNotNone(before)
+        self.assertEqual(before.bw_fmt, 35)
+
+        key = f"0x{ent.file_id:016x}"
+        out, logs = apply_native_joint_weights({key: ent}, shoulder_fix=True, knee_blend=True)
+        after_gpu = out[key].gpu_data
+        self.assertEqual(len(after_gpu), len(ent.gpu_data), "vertex buffer length must not change")
+        self.assertTrue(logs, "reweight should have run")
+
+        n_v, stride = layout["n_v"], layout["stride"]
+        bw0, bws = layout["bw_off"], layout["bw_size"]
+        bi0, bis = layout["bi_off"], layout["bi_size"]
+        vb_before = np.frombuffer(ent.gpu_data[: n_v * stride], dtype=np.uint8).reshape(n_v, stride)
+        vb_after = np.frombuffer(after_gpu[: n_v * stride], dtype=np.uint8).reshape(n_v, stride)
+
+        touched = np.zeros(stride, dtype=bool)
+        touched[bw0 : bw0 + bws] = True
+        touched[bi0 : bi0 + bis] = True
+        untouched = ~touched
+        self.assertTrue(
+            np.array_equal(vb_before[:, untouched], vb_after[:, untouched]),
+            "positions/normals must not be clobbered by the weight write-back",
+        )
+
+        bw_after = vb_after[:, bw0 : bw0 + bws].copy().view(np.float16).reshape(n_v, 4).astype(np.float64)
+        bi_after = vb_after[:, bi0 : bi0 + bis].copy().astype(np.int32)
+        # Every written bone index must address a real palette slot (no uint8 wraparound).
+        self.assertTrue(np.all(bi_after >= 0) and np.all(bi_after < len(_SYN_NODES)), bi_after.tolist())
+        # Active vertices must still be normalised and finite.
+        active = bw_after.sum(axis=1) > 1e-6
+        self.assertTrue(active.any(), "at least one vertex should have been reweighted")
+        self.assertTrue(np.all(np.isfinite(bw_after[active])))
+        self.assertTrue(np.allclose(bw_after[active].sum(axis=1), 1.0, atol=2e-3))
+
+        # Vertex 0 started at 100% l_shoulder (slot 4) and must hand part of it to l_clavicle (slot 3).
+        per_slot = dict(zip(bi_after[0].tolist(), bw_after[0].tolist()))
+        self.assertLess(per_slot.get(4, 0.0), 0.90, "shoulder weight must be relieved")
+        self.assertGreater(per_slot.get(3, 0.0), 0.10, "clavicle must receive the relieved weight")
+
+    def test_palette_above_256_bones_is_rejected(self) -> None:
+        from skyrim_to_hd2.hd2_base_ias_rig import _rebuild_unit_bone_info
+
+        ent, _layout = _make_synthetic_unit()
+        toc = bytearray(ent.toc_data)
+        # 300 distinct hashes -> a palette the 8-bit BONE_INDEX component cannot address.
+        n = 300
+        all_new_h = np.tile(np.arange(1, n + 1, dtype=np.int64), (2, 1))
+        all_new_w = np.full((2, n), 1.0 / n)
+        with self.assertRaises(ValueError):
+            _rebuild_unit_bone_info(
+                toc,
+                is_helmet=False,
+                all_new_h=all_new_h,
+                all_new_w=all_new_w,
+                hash_to_node_idx={int(h): i for i, h in enumerate(range(1, n + 1))},
+                new_worlds_row=[tuple(np.eye(4, dtype=np.float64).reshape(-1).tolist())] * n,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

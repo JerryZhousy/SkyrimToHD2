@@ -658,82 +658,79 @@ class StingrayMeshFile:
                                 mesh.VertexWeights = vbuf[:, coff:coff+16].copy().view(np.float32).reshape(n_v, 4).tolist()
                     gpu.seek(read_off + n_v * stride)
                 else:
-                    cache_key = (id(mesh.VertexPositions), tuple(vec_specs), stride)
-                    cached_bytes = getattr(mesh, "_cached_vbuf_pack", None)
-                    if cached_bytes is not None and cached_bytes[0] == cache_key:
-                        gpu.write(cached_bytes[1])
-                    else:
-                        vbuf = np.zeros((n_v, stride), dtype=np.uint8)
-                        for ct, eff_fmt, cidx, coff, _csz in vec_specs:
-                            if ct == StreamComponentType.POSITION:
-                                pos = np.asarray(mesh.VertexPositions, dtype=np.float32)[:, :3]
-                                if eff_fmt == 2:
-                                    vbuf[:, coff:coff+12] = np.ascontiguousarray(pos).view(np.uint8).reshape(n_v, 12)
-                                elif eff_fmt == 35:
-                                    p4 = np.zeros((n_v, 4), dtype=np.float16)
-                                    p4[:, :3] = pos.astype(np.float16)
-                                    vbuf[:, coff:coff+8] = p4.view(np.uint8).reshape(n_v, 8)
-                            elif ct == StreamComponentType.NORMAL:
-                                nrm = np.asarray(mesh.VertexNormals, dtype=np.float64)[:, :3]
-                                ln = np.linalg.norm(nrm, axis=1, keepdims=True)
-                                nrm = np.where(ln > 0.0, nrm / np.maximum(ln, 1e-12), 0.0)
-                                if eff_fmt == 30:
-                                    l1 = np.abs(nrm).sum(axis=1, keepdims=True)
-                                    ok_l1 = l1[:, 0] > 0.0
-                                    xy = np.zeros((n_v, 2), dtype=np.float64)
-                                    xy[ok_l1] = nrm[ok_l1, :2] / l1[ok_l1]
-                                    z_neg = nrm[:, 2] < 0.0
-                                    if np.any(z_neg):
-                                        ox = xy[z_neg, 0].copy()
-                                        oy = xy[z_neg, 1].copy()
-                                        xy[z_neg, 0] = (1.0 - np.abs(oy)) * np.where(ox >= 0.0, 1.0, -1.0)
-                                        xy[z_neg, 1] = (1.0 - np.abs(ox)) * np.where(oy >= 0.0, 1.0, -1.0)
-                                    r10 = np.clip((xy[:, 0] + 1.0) * (1023.0 / 2.0), 0.0, 1023.0).astype(np.uint32)
-                                    g10 = np.clip((xy[:, 1] + 1.0) * (1023.0 / 2.0), 0.0, 1023.0).astype(np.uint32)
-                                    packed_n = r10 | (g10 << np.uint32(10))
-                                    vbuf[:, coff:coff+4] = packed_n.view(np.uint8).reshape(n_v, 4)
-                                elif eff_fmt == 2:
-                                    vbuf[:, coff:coff+12] = np.ascontiguousarray(nrm.astype(np.float32)).view(np.uint8).reshape(n_v, 12)
-                                elif eff_fmt == 3:
-                                    n4 = np.zeros((n_v, 4), dtype=np.float32)
-                                    n4[:, :3] = nrm.astype(np.float32)
-                                    vbuf[:, coff:coff+16] = n4.view(np.uint8).reshape(n_v, 16)
-                            elif ct in (StreamComponentType.TANGENT, StreamComponentType.BITANGENT):
-                                src_list = mesh.VertexTangents if ct == StreamComponentType.TANGENT else mesh.VertexBiTangents
-                                if eff_fmt == 30:
-                                    if len(src_list) > 0 and isinstance(src_list[0], int):
-                                        vbuf[:, coff:coff+4] = np.asarray(src_list, dtype=np.uint32).view(np.uint8).reshape(n_v, 4)
-                                elif eff_fmt == 2:
-                                    vbuf[:, coff:coff+12] = np.ascontiguousarray(np.asarray(src_list, dtype=np.float32)[:, :3]).view(np.uint8).reshape(n_v, 12)
-                                elif eff_fmt == 3:
-                                    vbuf[:, coff:coff+16] = np.ascontiguousarray(np.asarray(src_list, dtype=np.float32)[:, :4]).view(np.uint8).reshape(n_v, 16)
-                            elif ct == StreamComponentType.UV:
-                                uv_arr = np.asarray(mesh.VertexUVs[cidx], dtype=np.float32)[:, :2]
-                                if eff_fmt == 1:
-                                    vbuf[:, coff:coff+8] = np.ascontiguousarray(uv_arr).view(np.uint8).reshape(n_v, 8)
-                                elif eff_fmt == 33:
-                                    vbuf[:, coff:coff+4] = np.ascontiguousarray(uv_arr.astype(np.float16)).view(np.uint8).reshape(n_v, 4)
-                            elif ct == StreamComponentType.COLOR:
-                                col_arr = np.asarray(mesh.VertexColors, dtype=np.float32)[:, :4]
-                                if eff_fmt == 4:
-                                    vbuf[:, coff:coff+4] = np.clip((col_arr * 255.0).astype(np.int32), 0, 255).astype(np.uint8)
-                                elif eff_fmt == 3:
-                                    vbuf[:, coff:coff+16] = np.ascontiguousarray(col_arr).view(np.uint8).reshape(n_v, 16)
-                            elif ct == StreamComponentType.BONE_INDEX:
-                                bi_arr = np.asarray(mesh.VertexBoneIndices[cidx], dtype=np.int64)[:, :4]
-                                if eff_fmt == 28:
-                                    vbuf[:, coff:coff+4] = bi_arr.astype(np.uint8)
-                                elif eff_fmt == 24:
-                                    vbuf[:, coff:coff+16] = np.ascontiguousarray(bi_arr.astype(np.uint32)).view(np.uint8).reshape(n_v, 16)
-                            elif ct == StreamComponentType.BONE_WEIGHT:
-                                bw_arr = np.asarray(mesh.VertexWeights, dtype=np.float32)[:, :4]
-                                if eff_fmt == 35:
-                                    vbuf[:, coff:coff+8] = np.ascontiguousarray(bw_arr.astype(np.float16)).view(np.uint8).reshape(n_v, 8)
-                                elif eff_fmt == 3:
-                                    vbuf[:, coff:coff+16] = np.ascontiguousarray(bw_arr).view(np.uint8).reshape(n_v, 16)
-                        raw_vbytes = vbuf.tobytes()
-                        mesh._cached_vbuf_pack = (cache_key, raw_vbytes)
-                        gpu.write(raw_vbytes)
+                    # No packed-buffer cache: the bytes depend on normals, UVs, weights and
+                    # bone indices as well as positions, so an `id()`-keyed cache could serve
+                    # a stale buffer after an in-place edit. `SerializeGpuData` runs once per
+                    # Unit anyway, so the cache never hit in practice.
+                    vbuf = np.zeros((n_v, stride), dtype=np.uint8)
+                    for ct, eff_fmt, cidx, coff, _csz in vec_specs:
+                        if ct == StreamComponentType.POSITION:
+                            pos = np.asarray(mesh.VertexPositions, dtype=np.float32)[:, :3]
+                            if eff_fmt == 2:
+                                vbuf[:, coff:coff+12] = np.ascontiguousarray(pos).view(np.uint8).reshape(n_v, 12)
+                            elif eff_fmt == 35:
+                                p4 = np.zeros((n_v, 4), dtype=np.float16)
+                                p4[:, :3] = pos.astype(np.float16)
+                                vbuf[:, coff:coff+8] = p4.view(np.uint8).reshape(n_v, 8)
+                        elif ct == StreamComponentType.NORMAL:
+                            nrm = np.asarray(mesh.VertexNormals, dtype=np.float64)[:, :3]
+                            ln = np.linalg.norm(nrm, axis=1, keepdims=True)
+                            nrm = np.where(ln > 0.0, nrm / np.maximum(ln, 1e-12), 0.0)
+                            if eff_fmt == 30:
+                                l1 = np.abs(nrm).sum(axis=1, keepdims=True)
+                                ok_l1 = l1[:, 0] > 0.0
+                                xy = np.zeros((n_v, 2), dtype=np.float64)
+                                xy[ok_l1] = nrm[ok_l1, :2] / l1[ok_l1]
+                                z_neg = nrm[:, 2] < 0.0
+                                if np.any(z_neg):
+                                    ox = xy[z_neg, 0].copy()
+                                    oy = xy[z_neg, 1].copy()
+                                    xy[z_neg, 0] = (1.0 - np.abs(oy)) * np.where(ox >= 0.0, 1.0, -1.0)
+                                    xy[z_neg, 1] = (1.0 - np.abs(ox)) * np.where(oy >= 0.0, 1.0, -1.0)
+                                r10 = np.clip((xy[:, 0] + 1.0) * (1023.0 / 2.0), 0.0, 1023.0).astype(np.uint32)
+                                g10 = np.clip((xy[:, 1] + 1.0) * (1023.0 / 2.0), 0.0, 1023.0).astype(np.uint32)
+                                packed_n = r10 | (g10 << np.uint32(10))
+                                vbuf[:, coff:coff+4] = packed_n.view(np.uint8).reshape(n_v, 4)
+                            elif eff_fmt == 2:
+                                vbuf[:, coff:coff+12] = np.ascontiguousarray(nrm.astype(np.float32)).view(np.uint8).reshape(n_v, 12)
+                            elif eff_fmt == 3:
+                                n4 = np.zeros((n_v, 4), dtype=np.float32)
+                                n4[:, :3] = nrm.astype(np.float32)
+                                vbuf[:, coff:coff+16] = n4.view(np.uint8).reshape(n_v, 16)
+                        elif ct in (StreamComponentType.TANGENT, StreamComponentType.BITANGENT):
+                            src_list = mesh.VertexTangents if ct == StreamComponentType.TANGENT else mesh.VertexBiTangents
+                            if eff_fmt == 30:
+                                if len(src_list) > 0 and isinstance(src_list[0], int):
+                                    vbuf[:, coff:coff+4] = np.asarray(src_list, dtype=np.uint32).view(np.uint8).reshape(n_v, 4)
+                            elif eff_fmt == 2:
+                                vbuf[:, coff:coff+12] = np.ascontiguousarray(np.asarray(src_list, dtype=np.float32)[:, :3]).view(np.uint8).reshape(n_v, 12)
+                            elif eff_fmt == 3:
+                                vbuf[:, coff:coff+16] = np.ascontiguousarray(np.asarray(src_list, dtype=np.float32)[:, :4]).view(np.uint8).reshape(n_v, 16)
+                        elif ct == StreamComponentType.UV:
+                            uv_arr = np.asarray(mesh.VertexUVs[cidx], dtype=np.float32)[:, :2]
+                            if eff_fmt == 1:
+                                vbuf[:, coff:coff+8] = np.ascontiguousarray(uv_arr).view(np.uint8).reshape(n_v, 8)
+                            elif eff_fmt == 33:
+                                vbuf[:, coff:coff+4] = np.ascontiguousarray(uv_arr.astype(np.float16)).view(np.uint8).reshape(n_v, 4)
+                        elif ct == StreamComponentType.COLOR:
+                            col_arr = np.asarray(mesh.VertexColors, dtype=np.float32)[:, :4]
+                            if eff_fmt == 4:
+                                vbuf[:, coff:coff+4] = np.clip((col_arr * 255.0).astype(np.int32), 0, 255).astype(np.uint8)
+                            elif eff_fmt == 3:
+                                vbuf[:, coff:coff+16] = np.ascontiguousarray(col_arr).view(np.uint8).reshape(n_v, 16)
+                        elif ct == StreamComponentType.BONE_INDEX:
+                            bi_arr = np.asarray(mesh.VertexBoneIndices[cidx], dtype=np.int64)[:, :4]
+                            if eff_fmt == 28:
+                                vbuf[:, coff:coff+4] = bi_arr.astype(np.uint8)
+                            elif eff_fmt == 24:
+                                vbuf[:, coff:coff+16] = np.ascontiguousarray(bi_arr.astype(np.uint32)).view(np.uint8).reshape(n_v, 16)
+                        elif ct == StreamComponentType.BONE_WEIGHT:
+                            bw_arr = np.asarray(mesh.VertexWeights, dtype=np.float32)[:, :4]
+                            if eff_fmt == 35:
+                                vbuf[:, coff:coff+8] = np.ascontiguousarray(bw_arr.astype(np.float16)).view(np.uint8).reshape(n_v, 8)
+                            elif eff_fmt == 3:
+                                vbuf[:, coff:coff+16] = np.ascontiguousarray(bw_arr).view(np.uint8).reshape(n_v, 16)
+                    gpu.write(vbuf.tobytes())
             else:
                 for vidx in range(n_v):
                     vstart = gpu.tell()
@@ -1862,7 +1859,9 @@ def GetMeshData(og_object, Global_TocManager, Global_BoneNames):
     normals_arr = vn_flat.reshape(n_v, 3).copy()
 
     tangents = normals_arr.tolist()
-    bitangents = tangents
+    # Independent copy: the per-vertex fallback writer mutates `mesh.VertexTangents[vidx]`
+    # in place, so aliasing the two lists would leak packed tangents into the bitangents.
+    bitangents = normals_arr.tolist()
     colors_arr = np.zeros((n_v, 4), dtype=np.float32)
     uvs         = []
     weights     = [[0,0,0,0] for n in range(n_v)]
@@ -2221,10 +2220,13 @@ def GetMeshData(og_object, Global_TocManager, Global_BoneNames):
             bone_info[lod_index].SetRemap(remap_info, transform_info)
 
         vertex_to_material_index = [5000 for _ in range(n_v)]
-        if all_tris and n_polys > 0:
+        if all_tris and n_polys > 0 and n_loops > 0:
+            # Assign in loop (polygon) order so a vertex shared by several polygons keeps the
+            # material of the *last* polygon referencing it, exactly like the per-polygon loop
+            # this replaced. Column-major assignment (`for c_v in range(3)`) would instead let
+            # the 3rd corner of an earlier polygon win over the 1st corner of a later one.
             v2m = np.full(n_v, 5000, dtype=np.int32)
-            for c_v in range(3):
-                v2m[poly_verts[:, c_v]] = poly_mat_arr
+            v2m[loop_vi] = np.repeat(poly_mat_arr, 3)
             vertex_to_material_index = v2m.tolist()
         else:
             for polygon in mesh.polygons:

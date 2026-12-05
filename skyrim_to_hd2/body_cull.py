@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import math
 from typing import Callable
 
 import numpy as np
@@ -465,8 +464,10 @@ def _triangle_connected_components(n_verts: int, triangles: np.ndarray) -> list[
     t2 = triangles[:, 2]
     rows = np.concatenate([t0, t1, t2])
     cols = np.concatenate([t1, t2, t0])
+    # int32 rather than int8: `csr_matrix` sums duplicate entries, and an int8 count that
+    # wraps to exactly 0 would silently drop that edge from the adjacency graph.
     adj = sp.csr_matrix(
-        (np.ones(len(rows), dtype=np.int8), (rows, cols)),
+        (np.ones(len(rows), dtype=np.int32), (rows, cols)),
         shape=(n_verts, n_verts),
     )
     _n_comp, v_labels = connected_components(adj, directed=False, return_labels=True)

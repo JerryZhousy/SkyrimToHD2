@@ -29,22 +29,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .ias_exporter import TYPE_UNIT, PatchEntryPayload, murmur32_hd2 as _murmur32_hd2
-
-
-_FMT_SIZES: dict[int, int] = {
-    0: 4,
-    1: 8,
-    2: 12,
-    3: 16,
-    4: 4,
-    24: 16,
-    28: 4,
-    29: 4,
-    30: 4,
-    33: 4,
-    35: 8,
-}
+from .ias_exporter import (
+    TYPE_UNIT,
+    PatchEntryPayload,
+    murmur32_hd2 as _murmur32_hd2,
+    read_bone_info_block,
+    read_unit_stream0_layout,
+)
 
 
 def smoothstep(edge0: float, edge1: float, x: np.ndarray | float) -> np.ndarray:
@@ -640,6 +631,7 @@ class _DecodedUnit:
     pos_off: int
     nrm_off: int
     bw_off: int
+    bw_fmt: int
     bi_comps: list[tuple[int, int]]
     st0_verts: int
     st0_stride: int
@@ -660,24 +652,8 @@ _QUERY_BONES = (
 )
 _QUERY_HASH_TO_NAME = {_murmur32_hd2(nm): nm for nm in _QUERY_BONES}
 
-
-def _read_old_bone_infos(toc: bytes, bone_info_off: int, end_off: int) -> list[tuple[list[int], list[list[int]]]]:
-    if bone_info_off == 0 or bone_info_off + 4 > len(toc):
-        return []
-    cnt = struct.unpack_from("<I", toc, bone_info_off)[0]
-    rels = list(struct.unpack_from(f"<{cnt}I", toc, bone_info_off + 4))
-    out: list[tuple[list[int], list[list[int]]]] = []
-    for i in range(cnt):
-        at = bone_info_off + rels[i]
-        nb, _mat_o, ri_o, rm_o = struct.unpack_from("<4I", toc, at)
-        r_idx = list(struct.unpack_from(f"<{nb}I", toc, at + ri_o))
-        rm_c = struct.unpack_from("<I", toc, at + rm_o)[0]
-        remaps: list[list[int]] = []
-        for r_i in range(rm_c):
-            val_o, cnt_r = struct.unpack_from("<II", toc, at + rm_o + 4 + r_i * 8)
-            remaps.append(list(struct.unpack_from(f"<{cnt_r}I", toc, at + rm_o + val_o)))
-        out.append((r_idx, remaps))
-    return out
+# Byte width of the BONE_WEIGHT component per supported format (35 = half4, 3 = float4).
+_BW_BYTES = {35: 8, 3: 16}
 
 
 def _decode_oct_normals(u32_vals: np.ndarray) -> np.ndarray:
@@ -700,73 +676,44 @@ def _decode_oct_normals(u32_vals: np.ndarray) -> np.ndarray:
 
 
 def _decode_unit(ent: PatchEntryPayload) -> _DecodedUnit | None:
+    """Decode one visual Unit into world-space vertex slices plus per-vertex bone palettes.
+
+    Delegates the byte layout to `ias_exporter.read_unit_stream0_layout`, which rejects Units
+    whose vertex component formats this project cannot round-trip (see that function's docstring).
+    """
     if ent.type_id != TYPE_UNIT or len(ent.gpu_data) <= 2000:
         return None
+    layout = read_unit_stream0_layout(ent.toc_data, ent.gpu_data)
+    if layout is None:
+        return None
+
     toc = bytearray(ent.toc_data)
     gpu = bytearray(ent.gpu_data)
-    ver = struct.unpack_from("<I", toc, 0x2C)[0]
-    t_off = struct.unpack_from("<I", toc, 0x34)[0]
-    bone_info_off = struct.unpack_from("<I", toc, 0x58)[0]
-    stream_info_off = struct.unpack_from("<I", toc, 0x5C)[0]
-    mesh_info_off = struct.unpack_from("<I", toc, 0x64)[0]
-    if t_off == 0 or bone_info_off == 0 or stream_info_off == 0 or mesh_info_off == 0:
-        return None
-
-    old_t_cnt = struct.unpack_from("<I", toc, t_off)[0]
-    old_loc_off = t_off + 16
-    old_mat_off = old_loc_off + old_t_cnt * 64
-    old_ent_off = old_mat_off + old_t_cnt * 64
-    old_hsh_off = old_ent_off + old_t_cnt * 4
-    old_hashes = list(struct.unpack_from(f"<{old_t_cnt}I", toc, old_hsh_off))
-    old_links = [struct.unpack_from("<HH", toc, old_ent_off + i * 4) for i in range(old_t_cnt)]
-    old_worlds = [
-        np.array(struct.unpack_from("<16f", toc, old_mat_off + i * 64), dtype=np.float64).reshape(4, 4)
-        for i in range(old_t_cnt)
-    ]
-    old_bone_infos = _read_old_bone_infos(bytes(toc), bone_info_off, stream_info_off)
+    old_bone_infos = read_bone_info_block(bytes(toc), layout.bone_info_off)
     if not old_bone_infos:
         return None
+    # 4-byte bone indices (fmt 28) can only address a palette of 256 bones.
+    if any(f == 28 for f, _ in layout.bi_comps):
+        max_pal = max((len(rm) for _ri, rms in old_bone_infos for rm in rms), default=0)
+        if max_pal > 256:
+            return None
 
     bone_pos_by_name: dict[str, np.ndarray] = {}
-    for i, h in enumerate(old_hashes):
+    for i, h in enumerate(layout.hashes):
         nm = _QUERY_HASH_TO_NAME.get(h)
         if nm is not None and nm not in bone_pos_by_name:
-            bone_pos_by_name[nm] = old_worlds[i][3, :3].copy()
+            bone_pos_by_name[nm] = layout.worlds[i][3, :3].copy()
 
-    st0_rel = struct.unpack_from("<I", toc, stream_info_off + 4)[0]
-    st0_at = stream_info_off + st0_rel
-    n_comp = struct.unpack_from("<Q", toc, st0_at + 328)[0]
-    st0_verts, st0_stride = struct.unpack_from("<II", toc, st0_at + 352)
-    st0_idx_cnt, st0_idx_t = struct.unpack_from("<II", toc, st0_at + 392)
-    st0_vo, _st0_vs, st0_io, _st0_is = struct.unpack_from("<IIII", toc, st0_at + 416)
-    if st0_verts == 0:
-        return None
-
-    pos_off = nrm_off = bw_off = -1
-    bi_comps: list[tuple[int, int]] = []
-    cur_b = 0
-    for ci in range(n_comp):
-        kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, st0_at + 8 + 20 * ci)
-        eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
-        if eff_fmt not in _FMT_SIZES:
-            return None
-        bsz = _FMT_SIZES[eff_fmt]
-        if kind == 0 and cidx == 0:
-            pos_off = cur_b
-        elif kind == 1 and cidx == 0:
-            nrm_off = cur_b
-        elif kind == 7 and cidx == 0:
-            bw_off = cur_b
-        elif kind == 6:
-            bi_comps.append((eff_fmt, cur_b))
-        cur_b += bsz
-
-    if pos_off < 0 or bw_off < 0 or not bi_comps:
-        return None
-
-    vbuf_all = np.frombuffer(gpu, dtype=np.uint8, count=st0_verts * st0_stride, offset=st0_vo).reshape(st0_verts, st0_stride).copy()
-    idx_dt = np.uint32 if st0_idx_t == 1 else np.uint16
-    ibuf_all = np.frombuffer(gpu, dtype=idx_dt, count=st0_idx_cnt, offset=st0_io).astype(np.int32)
+    pos_off = layout.pos_off
+    nrm_off = layout.nrm_off
+    bw_off = layout.bw_off
+    bw_bytes = _BW_BYTES[layout.bw_fmt]
+    bi_comps = layout.bi_comps
+    vbuf_all = layout.vbuf
+    ibuf_all = layout.ibuf
+    old_hashes = layout.hashes
+    old_worlds = layout.worlds
+    mesh_info_off = layout.mesh_info_off
 
     m_cnt = struct.unpack_from("<I", toc, mesh_info_off)[0]
     slice_done: set[tuple[int, int]] = set()
@@ -799,7 +746,10 @@ def _decode_unit(ent: PatchEntryPayload) -> _DecodedUnit | None:
         else:
             nrm_w = np.tile(np.array([[0.0, 1.0, 0.0]]), (vc, 1))
 
-        raw_bw = vslice[:, bw_off : bw_off + 8].copy().view(np.float16).reshape(vc, 4).astype(np.float64)
+        if layout.bw_fmt == 35:
+            raw_bw = vslice[:, bw_off : bw_off + bw_bytes].copy().view(np.float16).reshape(vc, 4).astype(np.float64)
+        else:  # fmt 3: four float32 weights
+            raw_bw = vslice[:, bw_off : bw_off + bw_bytes].copy().view(np.float32).reshape(vc, 4).astype(np.float64)
         bi0_fmt, bi0_off = bi_comps[0]
         if bi0_fmt == 28:
             raw_bi = vslice[:, bi0_off : bi0_off + 4].copy().astype(np.int32)
@@ -857,10 +807,10 @@ def _decode_unit(ent: PatchEntryPayload) -> _DecodedUnit | None:
     if not slices:
         return None
     return _DecodedUnit(
-        toc=toc, gpu=gpu, ver=ver, old_t_cnt=old_t_cnt,
-        old_hashes=old_hashes, old_links=old_links, old_worlds=old_worlds,
-        pos_off=pos_off, nrm_off=nrm_off, bw_off=bw_off, bi_comps=bi_comps,
-        st0_verts=st0_verts, st0_stride=st0_stride, st0_vo=st0_vo,
+        toc=toc, gpu=gpu, ver=layout.ver, old_t_cnt=layout.t_cnt,
+        old_hashes=old_hashes, old_links=layout.links, old_worlds=old_worlds,
+        pos_off=pos_off, nrm_off=nrm_off, bw_off=bw_off, bw_fmt=layout.bw_fmt, bi_comps=bi_comps,
+        st0_verts=layout.verts, st0_stride=layout.stride, st0_vo=layout.v_off,
         vbuf_all=vbuf_all, slices=slices, bone_pos_by_name=bone_pos_by_name,
     )
 
@@ -1244,15 +1194,23 @@ def apply_native_joint_weights(
                     unit_changed = True
 
             if slice_changed:
-                du.vbuf_all[sl.v_start : sl.v_end, du.bw_off : du.bw_off + 8] = (
-                    sl.raw_bw.astype(np.float16).view(np.uint8).reshape(vc, 8)
+                bw_bytes = _BW_BYTES[du.bw_fmt]
+                bw_pack = (
+                    sl.raw_bw.astype(np.float16) if du.bw_fmt == 35 else sl.raw_bw.astype(np.float32)
+                )
+                du.vbuf_all[sl.v_start : sl.v_end, du.bw_off : du.bw_off + bw_bytes] = (
+                    np.ascontiguousarray(bw_pack).view(np.uint8).reshape(vc, bw_bytes)
                 )
                 for bic_fmt, bic_off in du.bi_comps:
                     if bic_fmt == 28:
-                        du.vbuf_all[sl.v_start : sl.v_end, bic_off : bic_off + 4] = sl.raw_bi.astype(np.uint8)
+                        # Palette size is validated <= 256 in `_decode_unit`, so the clip is a
+                        # pure safety net that can never silently merge two bones.
+                        du.vbuf_all[sl.v_start : sl.v_end, bic_off : bic_off + 4] = np.clip(
+                            sl.raw_bi, 0, 255
+                        ).astype(np.uint8)
                     elif bic_fmt == 24:
                         du.vbuf_all[sl.v_start : sl.v_end, bic_off : bic_off + 16] = (
-                            sl.raw_bi.astype(np.uint32).view(np.uint8).reshape(vc, 16)
+                            np.clip(sl.raw_bi, 0, None).astype(np.uint32).view(np.uint8).reshape(vc, 16)
                         )
 
         if unit_changed:

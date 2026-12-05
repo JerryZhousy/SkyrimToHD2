@@ -22,7 +22,12 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from .config import ProjectConfig
-from .ias_exporter import PatchEntryPayload, TYPE_UNIT
+from .ias_exporter import (
+    PatchEntryPayload,
+    TYPE_UNIT,
+    read_bone_info_block,
+    read_unit_stream0_layout,
+)
 from .ias_rig import (
     IasExtraBone,
     _col_to_row16,
@@ -804,29 +809,6 @@ def _apply_spatial_physics_weights(
     return out_h, out_w
 
 
-def _read_old_bone_infos(toc: bytes, bone_info_off: int, end_off: int) -> list[tuple[list[int], list[list[int]]]]:
-    """Parse `(real_indices, remaps)` for every LOD record in `BoneInfo`."""
-    if bone_info_off == 0 or bone_info_off + 4 > len(toc):
-        return []
-    cnt = struct.unpack_from("<I", toc, bone_info_off)[0]
-    rels = list(struct.unpack_from(f"<{cnt}I", toc, bone_info_off + 4))
-    out: list[tuple[list[int], list[list[int]]]] = []
-    for i in range(cnt):
-        at = bone_info_off + rels[i]
-        nb, _mo, rio, rmo = struct.unpack_from("<4I", toc, at)
-        r_indices = list(struct.unpack_from(f"<{nb}I", toc, at + rio))
-        rm_start = at + rmo
-        rm_cnt = struct.unpack_from("<I", toc, rm_start)[0]
-        remaps: list[list[int]] = []
-        for r_i in range(rm_cnt):
-            vo, vc = struct.unpack_from("<II", toc, rm_start + 4 + r_i * 8)
-            remaps.append(list(struct.unpack_from(f"<{vc}I", toc, rm_start + vo)))
-        out.append((r_indices, remaps))
-    return out
-
-
-_FMT_SIZES: dict[int, int] = {0: 4, 1: 8, 2: 12, 3: 16, 4: 4, 24: 16, 28: 4, 29: 4, 30: 4, 33: 4, 35: 8}
-
 _CANON_PARENT_MAP: dict[str, str] = {
     "boss": "root",
     "hips": "boss",
@@ -874,82 +856,40 @@ class _UnitStream0Layout:
 
 
 def _parse_unit_stream0_layout(toc: bytearray, gpu: bytearray) -> _UnitStream0Layout | None:
-    """Stage A: parse Unit TransformInfo, BoneInfo, and Stream#0 vertex/index buffer layout."""
-    ver = struct.unpack_from("<I", toc, 0x2C)[0]
-    t_off = struct.unpack_from("<I", toc, 0x34)[0]
-    bone_info_off = struct.unpack_from("<I", toc, 0x58)[0]
-    stream_info_off = struct.unpack_from("<I", toc, 0x5C)[0]
-    mesh_info_off = struct.unpack_from("<I", toc, 0x64)[0]
-    if t_off == 0 or bone_info_off == 0 or stream_info_off == 0 or mesh_info_off == 0:
+    """Stage A: parse Unit TransformInfo, BoneInfo, and Stream#0 vertex/index buffer layout.
+
+    Thin adapter over `ias_exporter.read_unit_stream0_layout` so the byte offsets and the
+    accepted component formats live in exactly one place; this module only keeps the
+    TransformInfo resources (`t_res0..2`) and the per-LOD `BoneInfo` records it rewrites.
+    """
+    base = read_unit_stream0_layout(toc, gpu)
+    if base is None or base.nrm_off < 0:
         return None
-
-    old_t_cnt, t_res0, t_res1, t_res2 = struct.unpack_from("<4I", toc, t_off)
-    old_loc_off = t_off + 16
-    old_mat_off = old_loc_off + old_t_cnt * 64
-    old_ent_off = old_mat_off + old_t_cnt * 64
-    old_hsh_off = old_ent_off + old_t_cnt * 4
-    old_hashes = list(struct.unpack_from(f"<{old_t_cnt}I", toc, old_hsh_off))
-    old_links = [struct.unpack_from("<HH", toc, old_ent_off + i * 4) for i in range(old_t_cnt)]
-    old_worlds = [
-        np.array(struct.unpack_from("<16f", toc, old_mat_off + i * 64), dtype=np.float64).reshape(4, 4)
-        for i in range(old_t_cnt)
-    ]
-    old_bone_infos = _read_old_bone_infos(bytes(toc), bone_info_off, stream_info_off)
-
-    st0_rel = struct.unpack_from("<I", toc, stream_info_off + 4)[0]
-    st0_at = stream_info_off + st0_rel
-    n_comp = struct.unpack_from("<Q", toc, st0_at + 328)[0]
-    st0_verts, st0_stride = struct.unpack_from("<II", toc, st0_at + 352)
-    st0_idx_cnt, st0_idx_t = struct.unpack_from("<II", toc, st0_at + 392)
-    st0_vo, _st0_vs, st0_io, _st0_is = struct.unpack_from("<IIII", toc, st0_at + 416)
-    if st0_verts == 0:
+    old_bone_infos = read_bone_info_block(bytes(toc), base.bone_info_off)
+    if not old_bone_infos:
         return None
-
-    pos_off = nrm_off = bw_off = -1
-    bi_comps: list[tuple[int, int]] = []
-    cur_b = 0
-    for ci in range(n_comp):
-        kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, st0_at + 8 + 20 * ci)
-        eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
-        bsz = _FMT_SIZES[eff_fmt]
-        if kind == 0 and cidx == 0:
-            pos_off = cur_b
-        elif kind == 1 and cidx == 0:
-            nrm_off = cur_b
-        elif kind == 7 and cidx == 0:
-            bw_off = cur_b
-        elif kind == 6:
-            bi_comps.append((eff_fmt, cur_b))
-        cur_b += bsz
-
-    if pos_off < 0 or nrm_off < 0 or bw_off < 0 or not bi_comps:
-        return None
-
-    vbuf_all = np.frombuffer(gpu, dtype=np.uint8, count=st0_verts * st0_stride, offset=st0_vo).reshape(st0_verts, st0_stride).copy()
-    idx_dt = np.uint32 if st0_idx_t == 1 else np.uint16
-    ibuf_all = np.frombuffer(gpu, dtype=idx_dt, count=st0_idx_cnt, offset=st0_io).astype(np.int32)
     return _UnitStream0Layout(
-        t_off=t_off,
-        bone_info_off=bone_info_off,
-        stream_info_off=stream_info_off,
-        mesh_info_off=mesh_info_off,
-        old_t_cnt=old_t_cnt,
-        t_res0=t_res0,
-        t_res1=t_res1,
-        t_res2=t_res2,
-        old_hashes=old_hashes,
-        old_links=old_links,
-        old_worlds=old_worlds,
+        t_off=base.t_off,
+        bone_info_off=base.bone_info_off,
+        stream_info_off=base.stream_info_off,
+        mesh_info_off=base.mesh_info_off,
+        old_t_cnt=base.t_cnt,
+        t_res0=base.t_res[0],
+        t_res1=base.t_res[1],
+        t_res2=base.t_res[2],
+        old_hashes=base.hashes,
+        old_links=base.links,
+        old_worlds=base.worlds,
         old_bone_infos=old_bone_infos,
-        st0_verts=st0_verts,
-        st0_stride=st0_stride,
-        st0_vo=st0_vo,
-        pos_off=pos_off,
-        nrm_off=nrm_off,
-        bw_off=bw_off,
-        bi_comps=bi_comps,
-        vbuf_all=vbuf_all,
-        ibuf_all=ibuf_all,
+        st0_verts=base.verts,
+        st0_stride=base.stride,
+        st0_vo=base.v_off,
+        pos_off=base.pos_off,
+        nrm_off=base.nrm_off,
+        bw_off=base.bw_off,
+        bi_comps=base.bi_comps,
+        vbuf_all=base.vbuf,
+        ibuf_all=base.ibuf,
     )
 
 
@@ -1313,6 +1253,14 @@ def _rebuild_unit_bone_info(
     active_hashes = sorted(set(int(x) for x in np.unique(all_new_h[all_new_w > 0.0])) & set(hash_to_node_idx.keys()))
     if not active_hashes:
         active_hashes = [_murmur32_hd2("head" if is_helmet else "hips")]
+    # `BONE_INDEX` is 4x u8 in every HD2 Unit we have seen, so a palette above 256 bones
+    # would wrap indices modulo 256 and silently bind vertices to the wrong bones.
+    # Observed donor palettes already reach 248 bones, and IAS adds physics bones on top.
+    if len(active_hashes) > 256:
+        raise ValueError(
+            f"Skin palette would need {len(active_hashes)} bones but 8-bit BONE_INDEX slots only "
+            "address 256; reduce extra physics bones or pick a donor body with a smaller palette."
+        )
     real_indices = [hash_to_node_idx[h] for h in active_hashes]
     ibm_bytes_list = [_invert_rigid_row16_bytes(new_worlds_row[ri]) for ri in real_indices]
 

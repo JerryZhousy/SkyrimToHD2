@@ -27,6 +27,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import Any
 import uuid
 import zipfile
@@ -38,6 +39,18 @@ from .config import ProjectConfig
 
 TYPE_UNIT = 0xE0A48D0BE9A7453F
 TYPE_PACKAGE = 0xAD9C6D9ED1E5E77A
+
+# `pipeline._export_tracks` runs the Native and IAS tracks in parallel threads, and both shell
+# out to `hd2mod.exe` with the same `--manager-root`. HD2ModManager is not documented as
+# re-entrant (it stages scratch data inside the manager root), so every invocation goes through
+# this lock. Pure-Python work still overlaps; only the external process is serialised.
+_HD2MOD_LOCK = threading.Lock()
+
+
+def run_hd2mod_locked(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+    """`subprocess.run` for `hd2mod.exe`, serialised against concurrent export tracks."""
+    with _HD2MOD_LOCK:
+        return subprocess.run(cmd, **kwargs)
 PATCH_TOC_MAGIC = 4026531857
 PATCH_ENTRY_SIZE = 80
 PATCH_TYPE_SIZE = 32
@@ -166,6 +179,229 @@ def parse_patch_toc(patch_path: Path) -> tuple[bytes, int, list[PatchEntryPayloa
             unk4=u4,
         ))
     return toc[:type_off], type_off, out
+
+
+# ── Stingray Unit Stream#0 layout (single source of truth) ───────────────────
+#
+# Every HD2 `.unit` keeps a fixed StreamInfo block; these are the only hard-coded
+# offsets in the codebase now (previously duplicated in hd2_base_ias_rig,
+# joint_reweight and hd2_bridge, where they could drift apart):
+#
+#   +8 + 20*ci   component table (kind u32, format u32, index u32, pad u64)
+#   +328         component count (u64)
+#   +352         vertex count, vertex stride (u32 x2)
+#   +392         index count, index type   (u32 x2)
+#   +416         vertex buffer offset/size, index buffer offset/size (u32 x4)
+#
+# Verified against 249 Units from a 309-mod library (all unit version 10800438).
+
+VERTEX_FMT_SIZES: dict[int, int] = {
+    0: 4, 1: 8, 2: 12, 3: 16, 4: 4,
+    24: 16, 28: 4, 29: 4, 30: 4, 33: 4, 35: 8,
+}
+
+STREAM0_COMPONENT_OFF = 8
+STREAM0_N_COMPONENTS_OFF = 328
+STREAM0_VERT_OFF = 352
+STREAM0_INDEX_OFF = 392
+STREAM0_BUFFER_OFF = 416
+
+COMP_POSITION = 0
+COMP_NORMAL = 1
+COMP_BONE_INDEX = 6
+COMP_BONE_WEIGHT = 7
+
+# Component formats this project can read *and* write back in place.
+# `fmt 29` (vec4_1010102) bone weights really do occur in third-party donor mods;
+# decoding them as half4 would read 4 bytes of the neighbouring component and
+# writing back would clobber it, so such Units are rejected instead.
+POS_FMT_SUPPORTED = (2,)
+NRM_FMT_SUPPORTED = (30,)
+BW_FMT_SUPPORTED = (35, 3)
+BI_FMT_SUPPORTED = (28, 24)
+
+
+@dataclass
+class UnitStream0Layout:
+    """Decoded TransformInfo + BoneInfo + Stream#0 header of one Stingray Unit."""
+
+    ver: int
+    t_off: int
+    bone_info_off: int
+    stream_info_off: int
+    mesh_info_off: int
+    t_cnt: int
+    t_res: tuple[int, int, int]
+    hashes: list[int]
+    links: list[tuple[int, int]]
+    worlds: list[np.ndarray]
+    verts: int
+    stride: int
+    idx_count: int
+    idx_type: int
+    v_off: int
+    i_off: int
+    pos_off: int
+    nrm_off: int
+    bw_off: int
+    pos_fmt: int
+    nrm_fmt: int
+    bw_fmt: int
+    bi_comps: list[tuple[int, int]]
+    vbuf: np.ndarray
+    ibuf: np.ndarray
+
+
+def read_bone_info_block(toc: bytes, bone_info_off: int) -> list[tuple[list[int], list[list[int]]]]:
+    """Decode the BoneInfo block into `[(real_indices, remap_tables), ...]` per LOD record."""
+    if bone_info_off <= 0 or bone_info_off + 4 > len(toc):
+        return []
+    cnt = struct.unpack_from("<I", toc, bone_info_off)[0]
+    if not (0 < cnt <= 4096):
+        return []
+    try:
+        rels = struct.unpack_from(f"<{cnt}I", toc, bone_info_off + 4)
+        out: list[tuple[list[int], list[list[int]]]] = []
+        for rel in rels:
+            at = bone_info_off + rel
+            nb, _mat_o, ri_o, rm_o = struct.unpack_from("<4I", toc, at)
+            if nb > 4096:
+                return []
+            r_idx = list(struct.unpack_from(f"<{nb}I", toc, at + ri_o))
+            rm_c = struct.unpack_from("<I", toc, at + rm_o)[0]
+            remaps: list[list[int]] = []
+            for r_i in range(min(rm_c, 4096)):
+                val_o, cnt_r = struct.unpack_from("<II", toc, at + rm_o + 4 + r_i * 8)
+                remaps.append(list(struct.unpack_from(f"<{cnt_r}I", toc, at + rm_o + val_o)))
+            out.append((r_idx, remaps))
+        return out
+    except (struct.error, ValueError):
+        return []
+
+
+def read_unit_stream0_layout(
+    toc: bytes | bytearray,
+    gpu: bytes | bytearray,
+    *,
+    require_skin: bool = True,
+) -> UnitStream0Layout | None:
+    """Parse TransformInfo / BoneInfo / Stream#0 of a Stingray Unit, or None if unsupported.
+
+    Returns None (rather than raising) for anything this project cannot round-trip safely:
+    truncated blocks, unknown component formats, or component formats whose byte width differs
+    from what the callers assume (see `POS_FMT_SUPPORTED` & friends). Callers treat None as
+    "leave this Unit untouched".
+
+    `require_skin=False` relaxes the bone-weight/bone-index requirements for callers that only
+    read positions and indices (e.g. the preview read-back of non-skinned props).
+    """
+    if len(toc) < 0x68 or not gpu:
+        return None
+    try:
+        ver = struct.unpack_from("<I", toc, 0x2C)[0]
+        t_off = struct.unpack_from("<I", toc, 0x34)[0]
+        bone_info_off = struct.unpack_from("<I", toc, 0x58)[0]
+        stream_info_off = struct.unpack_from("<I", toc, 0x5C)[0]
+        mesh_info_off = struct.unpack_from("<I", toc, 0x64)[0]
+        if not (t_off and bone_info_off and stream_info_off and mesh_info_off):
+            return None
+
+        t_cnt, t_res0, t_res1, t_res2 = struct.unpack_from("<4I", toc, t_off)
+        if not (0 < t_cnt <= 4096):
+            return None
+        loc_off = t_off + 16
+        mat_off = loc_off + t_cnt * 64
+        ent_off = mat_off + t_cnt * 64
+        hsh_off = ent_off + t_cnt * 4
+        if hsh_off + t_cnt * 4 > len(toc):
+            return None
+        hashes = list(struct.unpack_from(f"<{t_cnt}I", toc, hsh_off))
+        links = [struct.unpack_from("<HH", toc, ent_off + i * 4) for i in range(t_cnt)]
+        worlds = [
+            np.array(struct.unpack_from("<16f", toc, mat_off + i * 64), dtype=np.float64).reshape(4, 4)
+            for i in range(t_cnt)
+        ]
+
+        st0 = stream_info_off + struct.unpack_from("<I", toc, stream_info_off + 4)[0]
+        n_comp = struct.unpack_from("<Q", toc, st0 + STREAM0_N_COMPONENTS_OFF)[0]
+        if not (0 < n_comp < 64):
+            return None
+        verts, stride = struct.unpack_from("<II", toc, st0 + STREAM0_VERT_OFF)
+        idx_count, idx_type = struct.unpack_from("<II", toc, st0 + STREAM0_INDEX_OFF)
+        v_off, _v_size, i_off, _i_size = struct.unpack_from("<IIII", toc, st0 + STREAM0_BUFFER_OFF)
+        if verts == 0 or stride == 0 or v_off + verts * stride > len(gpu):
+            return None
+
+        pos_off = nrm_off = bw_off = -1
+        pos_fmt = nrm_fmt = bw_fmt = -1
+        bi_comps: list[tuple[int, int]] = []
+        cur_b = 0
+        for ci in range(n_comp):
+            kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, st0 + STREAM0_COMPONENT_OFF + 20 * ci)
+            eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
+            size = VERTEX_FMT_SIZES.get(eff_fmt)
+            if size is None:
+                return None  # unknown component width: cannot advance the cursor safely
+            if kind == COMP_POSITION and cidx == 0:
+                pos_off, pos_fmt = cur_b, eff_fmt
+            elif kind == COMP_NORMAL and cidx == 0:
+                nrm_off, nrm_fmt = cur_b, eff_fmt
+            elif kind == COMP_BONE_WEIGHT and cidx == 0:
+                bw_off, bw_fmt = cur_b, eff_fmt
+            elif kind == COMP_BONE_INDEX:
+                bi_comps.append((eff_fmt, cur_b))
+            cur_b += size
+        if cur_b > stride:
+            return None
+        if pos_off < 0 or pos_fmt not in POS_FMT_SUPPORTED:
+            return None
+        if nrm_off >= 0 and nrm_fmt not in NRM_FMT_SUPPORTED:
+            return None
+        if require_skin:
+            if bw_off < 0 or bw_fmt not in BW_FMT_SUPPORTED:
+                return None
+            if not bi_comps or any(f not in BI_FMT_SUPPORTED for f, _ in bi_comps):
+                return None
+
+        idx_dt = np.uint32 if idx_type == 1 else np.uint16
+        if idx_count and i_off + idx_count * np.dtype(idx_dt).itemsize > len(gpu):
+            return None
+        vbuf = np.frombuffer(gpu, dtype=np.uint8, count=verts * stride, offset=v_off).reshape(verts, stride).copy()
+        ibuf = (
+            np.frombuffer(gpu, dtype=idx_dt, count=idx_count, offset=i_off).astype(np.int32)
+            if idx_count
+            else np.empty(0, dtype=np.int32)
+        )
+    except (struct.error, ValueError, IndexError):
+        return None
+
+    return UnitStream0Layout(
+        ver=ver,
+        t_off=t_off,
+        bone_info_off=bone_info_off,
+        stream_info_off=stream_info_off,
+        mesh_info_off=mesh_info_off,
+        t_cnt=t_cnt,
+        t_res=(t_res0, t_res1, t_res2),
+        hashes=hashes,
+        links=links,
+        worlds=worlds,
+        verts=verts,
+        stride=stride,
+        idx_count=idx_count,
+        idx_type=idx_type,
+        v_off=v_off,
+        i_off=i_off,
+        pos_off=pos_off,
+        nrm_off=nrm_off,
+        bw_off=bw_off,
+        pos_fmt=pos_fmt,
+        nrm_fmt=nrm_fmt,
+        bw_fmt=bw_fmt,
+        bi_comps=bi_comps,
+        vbuf=vbuf,
+        ibuf=ibuf,
+    )
 
 
 def write_patch_triad(
@@ -1023,7 +1259,7 @@ def _fetch_vanilla_archive_assets(cfg: ProjectConfig, archive_hex: str) -> list[
         ]
         if offset > 0:
             cmd += ["--cursor", str(offset)]
-        proc = subprocess.run(
+        proc = run_hd2mod_locked(
             cmd,
             cwd=str(manager_root) if manager_root.is_dir() else None,
             capture_output=True,
@@ -1382,7 +1618,7 @@ def _make_hidden_dummy_unit(
     with tempfile.TemporaryDirectory(prefix="hd2_hidden_dummy_") as tmp:
         out_dir = Path(tmp)
         key = f"0x{TYPE_UNIT:016x}:0x{donor_unit_id:016x}"
-        proc = subprocess.run(
+        proc = run_hd2mod_locked(
             [
                 str(hd2mod_exe), "patch", "hide-unit", str(donor_patch),
                 "--keys", key,
@@ -1795,7 +2031,7 @@ def export_native_armor_patch(
         shutil.copy2(rig_bin, native_dir / "physbone-rig.bin")
         hd2mod_exe = Path(cfg.paths.hd2mod_exe)
         manager_root = Path(cfg.paths.hd2_manager_root)
-        p_emb = subprocess.run(
+        p_emb = run_hd2mod_locked(
             [str(hd2mod_exe), "physbone", "embed-mod", str(native_dir), "--manager-root", str(manager_root), "--json"],
             cwd=str(manager_root),
             capture_output=True,

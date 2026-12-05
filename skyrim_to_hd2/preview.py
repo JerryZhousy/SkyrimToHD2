@@ -180,9 +180,14 @@ def _render_panel(
             ax, ay = x0_f[rep_t], y0_f[rep_t]
             bx, by = x1_f[rep_t], y1_f[rep_t]
             cx_, cy_ = x2_f[rep_t], y2_f[rep_t]
-            denom = (by - cy_) * (ax - cx_) + (cx_ - bx) * (ay - cy_)
-            ok_d = np.abs(denom) > 1e-6
-            safe_d = np.where(ok_d, denom, np.float32(1.0))
+            # Degenerate-triangle test stays in float64 (float32 epsilon is ~1e-7, i.e. the same
+            # order as the 1e-8 threshold) so sliver triangles are dropped exactly as before.
+            denom64 = (
+                (y1[rep_t] - y2[rep_t]) * (x0[rep_t] - x2[rep_t])
+                + (x2[rep_t] - x1[rep_t]) * (y0[rep_t] - y2[rep_t])
+            )
+            ok_d = np.abs(denom64) > 1e-8
+            safe_d = np.where(ok_d, denom64, 1.0).astype(np.float32)
             w0 = ((by - cy_) * (sx - cx_) + (cx_ - bx) * (sy - cy_)) / safe_d
             w1 = ((cy_ - ay) * (sx - cx_) + (ax - cx_) * (sy - cy_)) / safe_d
             w2 = np.float32(1.0) - w0 - w1
@@ -197,7 +202,6 @@ def _render_panel(
     big = np.flatnonzero(area_bb > 256)
     if len(big) > 0:
         packed_2d = packed.reshape(height, width)
-        inv_zspan_scale = np.float64(4294967290.0 / zspan)
         for ti in big:
             ax, ay = float(x0[ti]), float(y0[ti])
             bx, by = float(x1[ti]), float(y1[ti])
@@ -218,8 +222,9 @@ def _render_panel(
             m = (w0 >= np.float32(-1e-4)) & (w1 >= np.float32(-1e-4)) & (w2 >= np.float32(-1e-4))
             if np.any(m):
                 zv = w0 * np.float32(z0[ti]) + w1 * np.float32(z1[ti]) + w2 * np.float32(z2[ti])
+                # Same expression as `_emit` so big and small triangles quantise depth identically.
                 zu = np.clip(
-                    np.rint((zv.astype(np.float64) - zmin) * inv_zspan_scale) + 1.0,
+                    np.rint(((zv.astype(np.float64) - zmin) / zspan) * 4294967290.0) + 1.0,
                     1.0,
                     4294967294.0,
                 ).astype(np.uint64)
