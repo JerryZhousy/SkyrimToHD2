@@ -142,7 +142,7 @@ python -m unittest discover -s tests -v
 | `rig.breast_physics_gravity` | `-2.20` | 乳摇链重力（链空间 Z 分量） |
 | `rig.breast_physics_limit_deg` | `30.0` | 胸链根关节锥角半角（°），直接决定最大摆幅 |
 | `rig.breast_physics_radius` | `0.035` | 胸链各关节自碰撞球半径（m） |
-| `rig.breast_physics_weight` | `0.80` | 每顶点最多从 `chest`/`spine2` 抢走的权重比例（越大胸面跟随越彻底） |
+| `rig.breast_physics_weight` | `0.85` | 每顶点最多从 `chest`/`spine2` 抢走的权重比例（越大胸面跟随越彻底） |
 | `rig.ias_body_colliders` | `true` | 写入头、胸、大腿球形防穿模碰撞体 |
 | `rig.breast_attach_out_deg` | `0.0` | 刚性胸饰（乳头玩具/罩杯）静息朝向：相对乳尖法线向外张开的角度；`0` 表示贴着乳尖法线朝前 |
 | `rig.breast_attach_down_deg` | `0.0` | 刚性胸饰向下低垂的角度（与上一项叠加） |

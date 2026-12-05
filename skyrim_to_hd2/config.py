@@ -186,7 +186,7 @@ class RigConfig:
     breast_physics_gravity: float = -2.20  # Downward gravity on the bust (m/s^2 in chain space)
     breast_physics_limit_deg: float = 30.0  # Cone half-angle of the root anchor joint
     breast_physics_radius: float = 0.035  # Self-collision sphere radius of each bust joint
-    breast_physics_weight: float = 0.80  # Max weight fraction stolen from chest/spine2 per vertex
+    breast_physics_weight: float = 0.85  # Max weight fraction stolen from chest/spine2 per vertex
     uniform_scale: float = 0.0  # 0 = standard Skyrim-to-Source inches (0.5625); HD2 vpk2patch auto-scales height
     hand_palm_down: bool = True  # Align palms facing -Z and thumbs +Y in T-pose for HD2 Retargeter
     # Rigid breast attachment (nipple toy/cover, `phys_tag == 6`) resting orientation. 0/0 keeps the

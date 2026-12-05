@@ -54,13 +54,64 @@ class BaseModIasCustomRig:
     z_ground_shift: float
     posture_strength: float
     has_boots: bool
-    breast_weight: float = 0.80
+    breast_weight: float = 0.85
+    bust_apex: dict[str, np.ndarray] = field(default_factory=dict)
     diagnostics: list[str] = field(default_factory=list)
 
 
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
     t = np.clip((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
+
+
+def _measure_bust_apex(
+    pts_w: np.ndarray,
+    bp: np.ndarray,
+    side: float,
+    min_verts: int = 400,
+) -> np.ndarray | None:
+    """Locate the real bust apex of THIS body instead of trusting a fixed offset from `chest`.
+
+    The chain bones are authored at `chest + (±0.076, +0.108, -0.005)` — a modest-bust layout.
+    A large HD2 base body (e.g. `Milltina Lune Eclipse` at weight 100) puts the actual surface
+    ~13-16 cm in front of that point, so an ellipsoid centred on the bone reaches only the inner
+    chest wall: the bust ends up ~80 % `chest` and never moves. Measuring the apex once from the
+    base-skin mesh (units are processed base-skin-first) and re-centring the field fixes that for
+    every bust size, and every garment unit reuses the same apex so layers stay welded.
+    """
+    band = (
+        (side * pts_w[:, 0] > 0.02)
+        & (side * pts_w[:, 0] < 0.20)
+        & (pts_w[:, 1] > bp[1] + 0.02)
+        & (np.abs(pts_w[:, 2] - bp[2]) < 0.12)
+    )
+    q = pts_w[band]
+    if len(q) < min_verts:
+        return None
+    top = float(np.percentile(q[:, 1], 99.5))
+    if top - float(bp[1]) < 0.04:
+        return None
+    front_cap = q[q[:, 1] > top - 0.03]
+    return np.array([float(np.median(front_cap[:, 0])), top, float(np.median(front_cap[:, 2]))])
+
+
+def _bust_field(
+    pts_w: np.ndarray,
+    apex: np.ndarray,
+    bp: np.ndarray,
+    cap: float,
+) -> np.ndarray:
+    """Depth-normalised bust ellipsoid centred on the measured apex (plateau core, soft rim)."""
+    depth = max(float(apex[1] - bp[1]), 0.04)
+    rx = float(np.clip(depth * 0.70, 0.075, 0.115))
+    ry = depth * 0.60 + 0.015
+    rz = float(np.clip(depth * 0.66, 0.070, 0.100))
+    d2 = (
+        ((pts_w[:, 0] - apex[0]) / rx) ** 2
+        + ((pts_w[:, 1] - apex[1]) / ry) ** 2
+        + ((pts_w[:, 2] - apex[2]) / rz) ** 2
+    )
+    return float(cap) * (1.0 - _smoothstep(0.55, 1.55, d2))
 
 
 def _decode_oct_normals_vec(u32_vals: np.ndarray) -> np.ndarray:
@@ -668,6 +719,34 @@ def _apply_spatial_physics_weights(
     n_v = len(pts_w)
     extra_by_name = {eb.name: eb for eb in rig.extra_bones}
 
+    # Measure the real bust apex once (base-skin units are processed first) so every later
+    # garment unit reuses the identical field centre and the layers cannot drift apart.
+    if (
+        not rig.bust_apex
+        and n_v > 0
+        and not is_helmet
+        and not is_head_accessory
+        and not is_tail_unit
+    ):
+        found: dict[str, np.ndarray] = {}
+        for side_key, sgn, b_nm in (("l", -1.0, "phys_breast_l"), ("r", 1.0, "phys_breast_r")):
+            eb = extra_by_name.get(b_nm)
+            if eb is None:
+                continue
+            apex = _measure_bust_apex(pts_w, eb.world_pos, sgn)
+            if apex is not None:
+                found[side_key] = apex
+        # Only accept a symmetric pair from one and the same mesh, otherwise keep looking: a
+        # one-sided piece (holster / single strap) must never seed a lopsided field.
+        if len(found) == 2:
+            rig.bust_apex.update(found)
+            _msg = "Bust field fitted to measured apex: " + ", ".join(
+                f"{k}=({v[0]:+.3f},{v[1]:.3f},{v[2]:.3f})" for k, v in sorted(rig.bust_apex.items())
+            )
+            rig.diagnostics.append(_msg)
+            if diag is not None:
+                diag.append(_msg)
+
     # Expand influence buffer by 20 columns before top-4 reduction (breast/butt/skirt/jacket/tape/sleeve/tail/hair)
     ext_h = np.hstack([mapped_h, np.full((n_v, 20), -1, dtype=np.int64)])
     ext_w = np.hstack([mapped_w, np.zeros((n_v, 20), dtype=np.float64)])
@@ -732,17 +811,26 @@ def _apply_spatial_physics_weights(
     else:
         # Body & Outfit shared spatial physics weights (skip head accessories & standalone tails!)
         if not is_head_accessory and not is_tail_unit:
-            for col_i, b_nm in ((0, "phys_breast_l"), (1, "phys_breast_r")):
+            for col_i, b_nm, side_key in ((0, "phys_breast_l", "l"), (1, "phys_breast_r", "r")):
                 if b_nm in extra_by_name:
                     bp = extra_by_name[b_nm].world_pos
-                    # Ellipsoidal cup around each breast (anterior Y > bp[1] - 0.06)
+                    # Legacy fixed-offset ellipsoid: fallback for synthetic rigs AND a faint medial
+                    # tail, so cleavage / under-bust pieces keep a (weak) chain instead of going rigid.
                     d2 = (
                         ((pts_w[:, 0] - bp[0]) / 0.082) ** 2
                         + ((pts_w[:, 1] - (bp[1] + 0.025)) / 0.088) ** 2
                         + ((pts_w[:, 2] - bp[2]) / 0.085) ** 2
                     )
                     front_gate = _smoothstep(bp[1] - 0.065, bp[1] + 0.010, pts_w[:, 1])
-                    w_br = float(rig.breast_weight) * np.exp(-d2) * front_gate
+                    w_legacy = np.exp(-d2) * front_gate
+                    apex = rig.bust_apex.get(side_key)
+                    if apex is not None:
+                        w_br = np.maximum(
+                            _bust_field(pts_w, apex, bp, float(rig.breast_weight)),
+                            0.22 * float(rig.breast_weight) * w_legacy,
+                        )
+                    else:
+                        w_br = float(rig.breast_weight) * w_legacy
                     b2 = extra_by_name.get(f"{b_nm}_2")
                     if b2 is None:
                         _steal_weight(
@@ -750,9 +838,10 @@ def _apply_spatial_physics_weights(
                             base_k + col_i, max_frac=0.92,
                         )
                     else:
-                        # Split the cup along its own centre -> nipple axis: the outer half rides the
+                        # Split the cup along its own base -> apex axis: the outer half rides the
                         # distal `phys_breast_l_2` segment so the bust keeps a real secondary lag.
-                        ax = b2.world_pos - bp
+                        # Use the measured apex when available so the split stays bust-size agnostic.
+                        ax = (apex - bp) if apex is not None else (b2.world_pos - bp)
                         ax_len2 = max(float(ax @ ax), 1e-9)
                         t_ax = np.clip(((pts_w - bp[None, :]) @ ax) / ax_len2, 0.0, 1.0)
                         dist_gate = _smoothstep(0.30, 0.85, t_ax)
