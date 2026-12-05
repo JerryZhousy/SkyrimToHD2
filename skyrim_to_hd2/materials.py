@@ -1422,8 +1422,8 @@ class MaterialCompiler:
             # Split smooth dark sheer panels (`__sheer`, e.g. EFR_MainSuit.t__sheer):
             # Render as smooth obsidian continuous semi-transparent latex over skin!
             sh_a_u8 = int(np.clip(round(samp_p50_a), 52, 200)) if samp_p50_a < 245 else 96
-            albedo_64 = np.full((64, 64, 4), [10, 11, 13, 255], dtype=np.uint8)
-            rmo_64 = np.full((64, 64, 4), [34, 0, 255, 255], dtype=np.uint8)
+            albedo_64 = np.full((64, 64, 4), [18, 20, 24, 255], dtype=np.uint8)
+            rmo_64 = np.full((64, 64, 4), [34, 0, 255, 0], dtype=np.uint8)
             norm_64 = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
             em_64 = np.full((64, 64, 4), [0, 0, 0, 255], dtype=np.uint8)
             alpha_64 = np.full((64, 64, 4), [sh_a_u8, sh_a_u8, sh_a_u8, sh_a_u8], dtype=np.uint8)

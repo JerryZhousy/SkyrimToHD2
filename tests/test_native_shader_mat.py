@@ -27,6 +27,7 @@ from skyrim_to_hd2.native_shader_mat import (
     QUEUE_WORLD_FALLBACK,
     QUEUE_WORLD_PREREQ,
     _SJsonInt,
+    _parse_and_verify_gpu_blocks,
     build_translucent_prerequisite_zip,
     compile_hlsl,
     decode_render_config_sjson,
@@ -238,14 +239,55 @@ class TestNativeShaderMaterial(unittest.TestCase):
         n_blk, n_prog = verify_gpu_program_layout(n_gpu)
         self.assertEqual(n_blk, 39)
         self.assertEqual(n_prog, 119)
+        cb_len = struct.unpack_from("<I", n_toc, 0x78)[0]
+        self.assertEqual(cb_len, 528)
+        cb_off = len(n_toc) - cb_len
+        self.assertEqual(struct.unpack_from("<3f", n_toc, cb_off + 17 * 16 + 4), (1.0, 1.0, 1.0))
+
+        # Verify single-RT states across LOD/World/Thumb/UI (Cull=state 1, Stencil OFF=state 13, RT1/2=0)
+        _, _, parsed_blocks, _ = _parse_and_verify_gpu_blocks(n_gpu)
+        for bi, pi in [(0, 0), (5, 0), (26, 4), (31, 4)]:
+            st_buf = parsed_blocks[bi][pi].states
+            n_st = struct.unpack_from("<I", parsed_blocks[bi][pi].header, 8)[0]
+            st_map = {
+                struct.unpack_from("<q", st_buf, i * 16)[0]: struct.unpack_from("<q", st_buf, i * 16 + 8)[0]
+                for i in range(n_st)
+            }
+            self.assertEqual(st_map[1], 1)   # CullMode = NONE (double_sided=True)
+            self.assertEqual(st_map[10], 1)  # DepthEnable = TRUE
+            self.assertEqual(st_map[11], 0)  # DepthWriteMask = ZERO
+            self.assertEqual(st_map[13], 0)  # StencilEnable = FALSE
+            self.assertEqual(st_map[18], 1)  # StencilFunc = NEVER
+            self.assertEqual(st_map[29], 0)  # IndependentBlendEnable = FALSE
+            self.assertEqual(st_map[30], 1)  # RT0.BlendEnable = TRUE
+            if bi < 25:
+                self.assertEqual(st_map[31], 0)
+                self.assertEqual(st_map[32], 0)
+
+        # Verify UI PS reads v2 (normal) and cb1[4] - v1 (view), not overwritten r13.z / r32
+        ui_ps_dxbc = next(
+            bytes(st.blob) for st in parsed_blocks[31][4].stages
+            if bytes(st.blob)[:4] == b"DXBC" and "ps_5_0" in disassemble_dxbc(bytes(st.blob))
+        )
+        ui_asm = disassemble_dxbc(ui_ps_dxbc)
+        self.assertIn("v2.xyzw", ui_asm)
+        self.assertIn("cb1[4].xyzw, -v1.xyzw", ui_asm)
+
         # Queue hashes routed cleanly to prereq queues
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_WORLD_PREREQ)), n_gpu[:prog_off])
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_UI_PREREQ)), n_gpu[:prog_off])
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_THUMB_PREREQ)), n_gpu[:prog_off])
 
-        # Also check zero-prereq fallback route
-        params_fb = LatexShaderParams(use_prereq_queues=False)
+        # Also check zero-prereq fallback route and single-sided CullMode = BACK (state 1 == 3)
+        params_fb = LatexShaderParams(double_sided=False, use_prereq_queues=False)
         _t2, g2 = patch_carrier_toc_and_gpu(c_toc, c_gpu, {0: 1, 1: 2, 2: 3, 3: 4, 5: 5}, params_fb)
+        _, _, b2, _ = _parse_and_verify_gpu_blocks(g2)
+        st_b5 = {
+            struct.unpack_from("<q", b2[5][0].states, i * 16)[0]: struct.unpack_from("<q", b2[5][0].states, i * 16 + 8)[0]
+            for i in range(struct.unpack_from("<I", b2[5][0].header, 8)[0])
+        }
+        self.assertEqual(st_b5[1], 3)    # CullMode = BACK
+        self.assertEqual(st_b5[10], 1)   # DepthEnable remains TRUE!
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_WORLD_FALLBACK)), g2[:prog_off])
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_UI_FALLBACK)), g2[:prog_off])
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_THUMB_FALLBACK)), g2[:prog_off])

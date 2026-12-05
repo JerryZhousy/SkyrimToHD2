@@ -388,6 +388,26 @@ def _make_mov_instr(dst_temp: int, dst_mask: int, src_tokens: list[int]) -> list
     return [op0, dst_op0, dst_temp] + src_tokens
 
 
+def _make_sub_cb_minus_input_instr(
+    dst_temp: int,
+    dst_mask: int,
+    cb_slot: int,
+    cb_vec: int,
+    in_reg: int,
+) -> list[int]:
+    """Assemble `add r{dst_temp}.{mask}, cb{cb_slot}[{cb_vec}].xyzx, -v{in_reg}.xyzx` in SM5.0 tokens."""
+    # add opcode = 0x00; dst = TEMP; src0 = CONSTANT_BUFFER; src1 = extended(-1) INPUT
+    dst_op0 = 2 | (0 << 2) | (dst_mask << 4) | (_OP_TYPE_TEMP << 12) | (1 << 20)
+    src0_tokens = _src_cb_reg_xyz(cb_slot, cb_vec)
+    # Bit 31 enables extended operand modifier dword: type=1 (bits 0..5), neg=1 (bits 6..13) => 0x41
+    src1_op0 = 2 | (1 << 2) | (0xE4 << 4) | (_OP_TYPE_INPUT << 12) | (1 << 20) | (1 << 31)
+    src1_ext = 0x41
+    src1_tokens = [src1_op0, src1_ext, in_reg]
+    total_len = 1 + 2 + len(src0_tokens) + len(src1_tokens)
+    op0 = 0x00 | (total_len << 24)
+    return [op0, dst_op0, dst_temp] + src0_tokens + src1_tokens
+
+
 def _make_mov_out_from_temp(out_idx: int, src_temp: int, mask: int = 0xF) -> list[int]:
     """Assemble `mov o{out_idx}.{mask}, r{src_temp}.xyzw` in SM5.0 tokens."""
     dst_op0 = 2 | (0 << 2) | (mask << 4) | (_OP_TYPE_OUTPUT << 12) | (1 << 20)
@@ -781,11 +801,11 @@ def _splice_thumb_or_ui_ps(dxbc: bytes, helper_dxbc: bytes, variant_kind: str) -
     elif variant_kind == "ui":
         # Look up `t20, s7` sample instruction after div_sat (`sample r27.x, v3.xyxx, t20, s7`)!
         # We run `sample` BEFORE our helper so alpha is ready, write helper output, then run tonemap!
+        # In UI31..35 (`b=31..35`), `v2.xyz` is untouched world normal `N` and `cb1[4].xyz - v1.xyz`
+        # is exact view vector `V` (earlier temporaries `r1`/`r2`/`r3`/`r13.z` are overwritten by lights).
         alpha_op_tokens = _src_reg_w_broadcast(_OP_TYPE_TEMP, 27)
-        # In UI shader, r13.z holds `ndv` directly (`r13.zzzz` broadcast!)
-        n_src = [2 | (1 << 2) | (0xAA << 4) | (_OP_TYPE_TEMP << 12) | (1 << 20), 13]
-        # Check v1/cb1[4] for V
-        v_src = _src_reg_xyz(_OP_TYPE_TEMP, 32) if "r32.xyz, v1.xyzx, -cb0[2].xyzx" in asm_txt else _src_reg_xyz(_OP_TYPE_INPUT, 1)
+        n_src = _src_reg_xyz(_OP_TYPE_INPUT, 2)
+        v_src = None
         l_src = _src_cb_reg_xyz(1, 6)
         lcol_src = _src_cb_reg_xyz(1, 10)
     else:
@@ -815,7 +835,10 @@ def _splice_thumb_or_ui_ps(dxbc: bytes, helper_dxbc: bytes, variant_kind: str) -
     preamble += _make_mov_instr(temp_base + 0, 0x7, _src_reg_xyz(_OP_TYPE_TEMP, 0))
     preamble += _make_mov_instr(temp_base + 0, 0x8, alpha_op_tokens)
     preamble += _make_mov_instr(temp_base + 1, 0xF, n_src)
-    preamble += _make_mov_instr(temp_base + 2, 0xF, v_src)
+    if v_src is None:
+        preamble += _make_sub_cb_minus_input_instr(temp_base + 2, 0x7, 1, 4, 1)
+    else:
+        preamble += _make_mov_instr(temp_base + 2, 0xF, v_src)
     preamble += _make_mov_instr(temp_base + 3, 0xF, l_src)
     preamble += _make_mov_instr(temp_base + 4, 0xF, lcol_src)
 
@@ -859,8 +882,7 @@ def splice_latex_ps(orig_dxbc: bytes, variant_kind: str, params: LatexShaderPara
     if cached is not None:
         return cached
 
-    is_ui = variant_kind == "ui"
-    hlsl_src = _build_latex_exit_hlsl(params, has_ndv_direct=is_ui)
+    hlsl_src = _build_latex_exit_hlsl(params, has_ndv_direct=False)
     helper_dxbc = compile_hlsl(hlsl_src, entry="main", target="ps_5_0")
 
     if variant_kind in ("world", "lod"):
@@ -1427,16 +1449,26 @@ def patch_carrier_toc_and_gpu(
             idx = hit + 4
 
     # 2. Patch states + PS DXBCs per target program and re-emit with exact alignment
+
     desired_states = {
-        10: 1 if params.double_sided else 3,  # CULL_NONE vs CULL_BACK
-        11: 0,  # DepthWriteMask = ZERO
-        30: 1,  # RT0.BlendEnable = TRUE
-        38: 2,  # RT0.SrcBlend = ONE (premultiplied!)
-        46: 6,  # RT0.DestBlend = INV_SRC_ALPHA
-        54: 1,  # RT0.BlendOp = ADD
-        70: 2,  # RT0.SrcBlendAlpha = ONE
-        78: 6,  # RT0.DestBlendAlpha = INV_SRC_ALPHA
-        86: 1,  # RT0.BlendOpAlpha = ADD
+        1: 1 if params.double_sided else 3,  # D3D11 CullMode: 1=NONE, 3=BACK (state 10 is DepthEnable!)
+        10: 1,   # DepthEnable = TRUE
+        11: 0,   # DepthWriteMask = ZERO
+        13: 0,   # StencilEnable = FALSE (disable WBOIT GBuffer 0x78 EQUAL stencil for single-RT)
+        14: 255, # StencilReadMask = 0xFF
+        15: 255, # StencilWriteMask = 0xFF
+        18: 1,   # FrontFace.StencilFunc = NEVER (matches vanilla single-RT UI3D/Thumb)
+        24: 1,   # Single-RT pass flag (matches UI3D/Thumb, clears WBOIT 0)
+        29: 0,   # IndependentBlendEnable = FALSE (single-RT)
+        30: 1,   # RT0.BlendEnable = TRUE
+        31: 0,   # RT1.BlendEnable = FALSE (disable WBOIT RT1)
+        32: 0,   # RT2.BlendEnable = FALSE (disable WBOIT RT2)
+        38: 2,   # RT0.SrcBlend = ONE (premultiplied!)
+        46: 6,   # RT0.DestBlend = INV_SRC_ALPHA
+        54: 1,   # RT0.BlendOp = ADD
+        70: 2,   # RT0.SrcBlendAlpha = ONE
+        78: 6,   # RT0.DestBlendAlpha = INV_SRC_ALPHA
+        86: 1,   # RT0.BlendOpAlpha = ADD
         94: 15,  # WriteMask = RGBA
     }
 
@@ -1488,8 +1520,13 @@ def patch_carrier_toc_and_gpu(
     new_gpu = bytes(out)
     verify_gpu_program_layout(new_gpu)
 
-    # 3. Patch carrier Material TOC (`toc+232 + slot*8`, and `toc+16 = len(new_gpu)`)
+    # 3. Patch carrier Material TOC (`toc+232 + slot*8`, `toc+16 = len(new_gpu)`, and cb8[17].yzw)
     new_toc = bytearray(carrier_toc)
+    if len(new_toc) >= 0x80:
+        cb_len = struct.unpack_from("<I", new_toc, 0x78)[0]
+        if cb_len == 528 and len(new_toc) >= cb_len:
+            cb_off = len(new_toc) - cb_len
+            struct.pack_into("<3f", new_toc, cb_off + 17 * 16 + 4, 1.0, 1.0, 1.0)
     for slot_idx, tex_fid in tex_ids.items():
         if not (0 <= slot_idx <= 5):
             raise ValueError(f"Texture slot index out of range 0..5: {slot_idx}")
