@@ -93,17 +93,17 @@ def align_head_to_body_neck(
         t = shape.triangles
         if len(t) == 0:
             return np.zeros(len(shape.vertices), dtype=bool)
-        edges = np.vstack([
-            np.sort(t[:, [0, 1]], axis=1),
-            np.sort(t[:, [1, 2]], axis=1),
-            np.sort(t[:, [2, 0]], axis=1),
-        ])
-        uniq, counts = np.unique(edges, axis=0, return_counts=True)
-        b_edges = uniq[counts == 1]
+        e0 = np.concatenate([t[:, 0], t[:, 1], t[:, 2]]).astype(np.int64, copy=False)
+        e1 = np.concatenate([t[:, 1], t[:, 2], t[:, 0]]).astype(np.int64, copy=False)
+        lo = np.minimum(e0, e1)
+        hi = np.maximum(e0, e1)
+        keys = (lo << np.int64(32)) | hi
+        uniq_k, counts = np.unique(keys, return_counts=True)
+        b_keys = uniq_k[counts == 1]
         mask = np.zeros(len(shape.vertices), dtype=bool)
-        if len(b_edges) > 0:
-            mask[b_edges[:, 0]] = True
-            mask[b_edges[:, 1]] = True
+        if len(b_keys) > 0:
+            mask[(b_keys >> np.int64(32)).astype(np.intp)] = True
+            mask[(b_keys & np.int64(0xFFFFFFFF)).astype(np.intp)] = True
         return mask
 
     # Skyrim neck seam loops slope ~4.5 units from front throat (z ~ 109.9) up to back nape (z ~ 114.8).
@@ -314,6 +314,7 @@ def deduplicate_coplanar_overlays_and_glass_sheaths(
     kept_idx_set: set[int] = set()
     kept_order: list[int] = []
     base_trees: dict[int, cKDTree] = {}
+    union_trees: dict[tuple[int, ...], cKDTree] = {}
     dropped_coplanar: dict[int, str] = {}
     decal_layer_by_base: dict[int, int] = {}
 
@@ -370,7 +371,7 @@ def deduplicate_coplanar_overlays_and_glass_sheaths(
                 nrm_l = np.linalg.norm(sh_cur.normals, axis=1, keepdims=True)
                 nrm_u = np.where(nrm_l > 1e-6, sh_cur.normals / np.maximum(nrm_l, 1e-6), 0.0)
                 offset_sky = 0.055 + 0.030 * layer_idx  # +0.8 mm, +1.2 mm, +1.6 mm in HD2 meters
-                sh_cur.vertices = (sh_cur.vertices + nrm_u * offset_sky).astype(np.float32)
+                sh_cur.vertices = (sh_cur.vertices + nrm_u * offset_sky).astype(sh_cur.vertices.dtype)
             kept_idx_set.add(orig_i)
             kept_order.append(orig_i)
             continue
@@ -379,8 +380,12 @@ def deduplicate_coplanar_overlays_and_glass_sheaths(
         if not is_coplanar_dup and kept_order:
             cand_bases = [ki for ki in kept_order if _tier(shapes[ki]) < cur_t or (cur_t == 1 and _tier(shapes[ki]) == 0)]
             if cand_bases:
-                union_pts = np.vstack([shapes[ki].vertices for ki in cand_bases])
-                union_tree = cKDTree(union_pts)
+                cand_key = tuple(cand_bases)
+                union_tree = union_trees.get(cand_key)
+                if union_tree is None:
+                    union_pts = np.vstack([shapes[ki].vertices for ki in cand_bases])
+                    union_tree = cKDTree(union_pts)
+                    union_trees[cand_key] = union_tree
                 d_u, _ = union_tree.query(v_cur, k=1)
                 if float((d_u < 0.15).mean()) >= 0.90:
                     is_coplanar_dup = True
@@ -448,6 +453,30 @@ def deduplicate_coplanar_overlays_and_glass_sheaths(
     return final_kept, logs
 
 
+def _triangle_connected_components(n_verts: int, triangles: np.ndarray) -> list[np.ndarray]:
+    """Partition triangle indices into connected components using SciPy C-level csgraph."""
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+
+    if len(triangles) == 0 or n_verts == 0:
+        return []
+    t0 = triangles[:, 0]
+    t1 = triangles[:, 1]
+    t2 = triangles[:, 2]
+    rows = np.concatenate([t0, t1, t2])
+    cols = np.concatenate([t1, t2, t0])
+    adj = sp.csr_matrix(
+        (np.ones(len(rows), dtype=np.int8), (rows, cols)),
+        shape=(n_verts, n_verts),
+    )
+    _n_comp, v_labels = connected_components(adj, directed=False, return_labels=True)
+    tri_labels = v_labels[t0]
+    order = np.argsort(tri_labels, kind="mergesort")
+    sorted_labels = tri_labels[order]
+    _uniq, split_idx = np.unique(sorted_labels, return_index=True)
+    return list(np.split(order, split_idx[1:]))
+
+
 def _compute_lscm_conformal_uvs(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray | None:
     """Solve angle-preserving Least-Squares Conformal Map (LSCM) per connected component so
     double-dome sheer breast-cup meshes have near-1.05x isotropic UVs everywhere (top slope,
@@ -464,29 +493,11 @@ def _compute_lscm_conformal_uvs(vertices: np.ndarray, triangles: np.ndarray) -> 
     if n_total < 4 or len(F_all) < 2:
         return None
 
-    # Find connected components over triangles
-    parent = list(range(n_total))
-
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for a, b, c in F_all:
-        ra, rb, rc = _find(int(a)), _find(int(b)), _find(int(c))
-        if rb != ra:
-            parent[rb] = ra
-        if rc != ra:
-            parent[rc] = ra
-
-    comp_tris: dict[int, list[int]] = {}
-    for ti, (a, _, _) in enumerate(F_all):
-        comp_tris.setdefault(_find(int(a)), []).append(ti)
+    comp_tri_groups = _triangle_connected_components(n_total, F_all)
 
     out_uv = np.zeros((n_total, 2), dtype=np.float64)
-    for t_ids in comp_tris.values():
-        sub_f_global = F_all[np.asarray(t_ids, dtype=np.int32)]
+    for t_ids in comp_tri_groups:
+        sub_f_global = F_all[t_ids]
         used_v, inv = np.unique(sub_f_global, return_inverse=True)
         V = V_all[used_v]
         F = inv.reshape((-1, 3))
@@ -500,39 +511,53 @@ def _compute_lscm_conformal_uvs(vertices: np.ndarray, triangles: np.ndarray) -> 
         if left_v == right_v:
             return None
 
-        rows: list[int] = []
-        cols: list[int] = []
-        vals: list[float] = []
-        for ti, (i0, i1, i2) in enumerate(F):
-            p0, p1, p2 = V[i0], V[i1], V[i2]
-            e1 = p1 - p0
-            e2 = p2 - p0
-            l1 = float(np.linalg.norm(e1))
-            if l1 < 1e-12:
-                continue
-            t1 = e1 / l1
-            n = np.cross(e1, e2)
-            area2 = float(np.linalg.norm(n))
-            if area2 < 1e-12:
-                continue
-            n /= area2
-            t2 = np.cross(n, t1)
-            x1 = l1
-            x2 = float(np.dot(e2, t1))
-            y2 = float(np.dot(e2, t2))
-            sc = 1.0 / math.sqrt(area2)
-            a0, b0 = (x2 - x1) * sc, y2 * sc
-            a1, b1 = (-x2) * sc, (-y2) * sc
-            a2, b2 = x1 * sc, 0.0
-            r_re = 2 * ti
-            r_im = 2 * ti + 1
-            for idx, a_c, b_c in ((int(i0), a0, b0), (int(i1), a1, b1), (int(i2), a2, b2)):
-                rows.extend((r_re, r_re, r_im, r_im))
-                cols.extend((idx, n_v + idx, idx, n_v + idx))
-                vals.extend((a_c, -b_c, b_c, a_c))
-
-        if not rows:
+        i0, i1, i2 = F[:, 0], F[:, 1], F[:, 2]
+        p0, p1, p2 = V[i0], V[i1], V[i2]
+        e1 = p1 - p0
+        e2 = p2 - p0
+        l1 = np.linalg.norm(e1, axis=1)
+        n_vec = np.cross(e1, e2)
+        area2 = np.linalg.norm(n_vec, axis=1)
+        valid_t = (l1 >= 1e-12) & (area2 >= 1e-12)
+        if not np.any(valid_t):
             return None
+
+        ti_v = np.flatnonzero(valid_t)
+        i0v = i0[ti_v].astype(np.int32, copy=False)
+        i1v = i1[ti_v].astype(np.int32, copy=False)
+        i2v = i2[ti_v].astype(np.int32, copy=False)
+        l1v = l1[ti_v]
+        area2v = area2[ti_v]
+        t1 = e1[ti_v] / l1v[:, None]
+        nv_u = n_vec[ti_v] / area2v[:, None]
+        t2 = np.cross(nv_u, t1)
+        e2v = e2[ti_v]
+        x1 = l1v
+        x2 = np.einsum("ij,ij->i", e2v, t1)
+        y2 = np.einsum("ij,ij->i", e2v, t2)
+        sc = 1.0 / np.sqrt(area2v)
+        a0, b0 = (x2 - x1) * sc, y2 * sc
+        a1, b1 = (-x2) * sc, (-y2) * sc
+        a2 = x1 * sc
+        b2 = np.zeros_like(a2)
+
+        r_re = (2 * ti_v).astype(np.int32)
+        r_im = r_re + 1
+        rows = np.concatenate([
+            r_re, r_re, r_im, r_im,
+            r_re, r_re, r_im, r_im,
+            r_re, r_re, r_im, r_im,
+        ])
+        cols = np.concatenate([
+            i0v, n_v + i0v, i0v, n_v + i0v,
+            i1v, n_v + i1v, i1v, n_v + i1v,
+            i2v, n_v + i2v, i2v, n_v + i2v,
+        ])
+        vals = np.concatenate([
+            a0, -b0, b0, a0,
+            a1, -b1, b1, a1,
+            a2, -b2, b2, a2,
+        ])
         M = sp.csc_matrix((vals, (rows, cols)), shape=(2 * n_f, 2 * n_v))
         pinned = {left_v: 0.0, n_v + left_v: 0.5, right_v: 1.0, n_v + right_v: 0.5}
         free = np.array([i for i in range(2 * n_v) if i not in pinned], dtype=np.int32)
@@ -644,42 +669,17 @@ def split_sheer_uniform_islands(
             out_shapes.append(s)
             continue
 
-        # Connected components over triangle graph (union-find)
-        n_v = len(s.vertices)
-        parent = list(range(n_v))
-
-        def _find(x: int) -> int:
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        for a, b, c in s.triangles:
-            ra, rb, rc = _find(int(a)), _find(int(b)), _find(int(c))
-            if rb != ra:
-                parent[rb] = ra
-            if rc != ra:
-                parent[rc] = ra
-
-        comp_tris: dict[int, list[int]] = {}
-        comp_verts: dict[int, set[int]] = {}
-        for ti, (a, b, c) in enumerate(s.triangles):
-            r = _find(int(a))
-            comp_tris.setdefault(r, []).append(ti)
-            sv = comp_verts.setdefault(r, set())
-            sv.add(int(a))
-            sv.add(int(b))
-            sv.add(int(c))
-
-        if len(comp_tris) < 2:
+        # Connected components over triangle graph via C-level csgraph
+        comp_tri_groups = _triangle_connected_components(len(s.vertices), s.triangles)
+        if len(comp_tri_groups) < 2:
             out_shapes.append(s)
             continue
 
         th, tw = rgba.shape[:2]
-        sheer_roots: list[int] = []
-        patterned_roots: list[int] = []
-        for r, vs in comp_verts.items():
-            vi_arr = np.fromiter(vs, dtype=np.int32)
+        sheer_groups: list[np.ndarray] = []
+        patterned_count = 0
+        for t_ids in comp_tri_groups:
+            vi_arr = np.unique(s.triangles[t_ids])
             uv_c = s.uvs[vi_arr]
             px = np.clip((np.mod(uv_c[:, 0], 1.0) * (tw - 1)).astype(np.int32), 0, tw - 1)
             py = np.clip((np.mod(uv_c[:, 1], 1.0) * (th - 1)).astype(np.int32), 0, th - 1)
@@ -687,20 +687,19 @@ def split_sheer_uniform_islands(
             rgb_std = float(samp[:, :3].astype(np.float32).std())
             rgb_mean = float(samp[:, :3].astype(np.float32).mean())
             a_min = int(samp[:, 3].min())
-            if len(vs) >= 300 and rgb_std < 8.0 and rgb_mean < 45.0 and a_min >= 64:
-                sheer_roots.append(r)
+            if len(vi_arr) >= 300 and rgb_std < 8.0 and rgb_mean < 45.0 and a_min >= 64:
+                sheer_groups.append(t_ids)
             elif rgb_std >= 15.0:
-                patterned_roots.append(r)
+                patterned_count += 1
 
-        if not sheer_roots or not patterned_roots:
+        if not sheer_groups or patterned_count == 0:
             out_shapes.append(s)
             continue
 
-        sheer_set = set(sheer_roots)
         n_t = len(s.triangles)
         sheer_tri_mask = np.zeros(n_t, dtype=bool)
-        for r in sheer_set:
-            sheer_tri_mask[comp_tris[r]] = True
+        for t_ids in sheer_groups:
+            sheer_tri_mask[t_ids] = True
         keep_tri_mask = ~sheer_tri_mask
         if not np.any(keep_tri_mask) or not np.any(sheer_tri_mask):
             out_shapes.append(s)

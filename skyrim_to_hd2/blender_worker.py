@@ -16,6 +16,7 @@ Runs inside Blender (`blender.exe --background --python blender_worker.py -- <jo
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -23,6 +24,7 @@ from pathlib import Path
 import struct
 import sys
 import time
+from typing import Any
 
 import bpy
 import mathutils
@@ -1404,6 +1406,649 @@ def _create_donor_body_object(
     return donor_obj
 
 
+@dataclass
+class _LoadedBaseScene:
+    extract_uids: list[int]
+    template_uids: dict[str, int]
+    loaded_objs_by_uid: dict[int, list[bpy.types.Object]]
+    armature_by_uid: dict[int, bpy.types.Object]
+    hd2_verts: np.ndarray
+    hd2_faces: np.ndarray
+    hd2_regs: np.ndarray
+    hd2_normals: np.ndarray
+    donor_by_reg: dict[int, bpy.types.Object]
+    donor_all: bpy.types.Object
+    initial_body_preview: dict[int, list[tuple[np.ndarray, np.ndarray]]]
+
+
+@dataclass
+class _FittedOutfitOutputs:
+    fitted_boot_v_all: np.ndarray | None
+    fitted_boot_f_all: np.ndarray | None
+    aligned_ref_foot_v: np.ndarray | None
+    raw_ref_foot_f: np.ndarray | None
+    fitted_leg_cover_v_all: np.ndarray | None
+    fitted_leg_cover_f_all: np.ndarray | None
+    fitted_preview_parts: list[tuple[str, np.ndarray, np.ndarray]]
+    group_reports: list[dict]
+
+
+def _extract_mesh_local_verts(obj: bpy.types.Object) -> np.ndarray:
+    """Fast C-API vertex position extraction in object local space."""
+    mesh = obj.data
+    n_v = len(mesh.vertices)
+    if n_v == 0:
+        return np.empty((0, 3), dtype=np.float32)
+    loc = np.empty(n_v * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", loc)
+    return loc.reshape(n_v, 3)
+
+
+def _extract_mesh_world_arrays(obj: bpy.types.Object) -> tuple[np.ndarray, np.ndarray]:
+    """Fast C-API extraction of world-space vertices and triangle indices via foreach_get."""
+    mesh = obj.data
+    n_v = len(mesh.vertices)
+    n_p = len(mesh.polygons)
+    if n_v == 0 or n_p == 0:
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
+
+    loc = _extract_mesh_local_verts(obj)
+    mw_np = np.array(obj.matrix_world, dtype=np.float64)
+    pts = (loc.astype(np.float64) @ mw_np[:3, :3].T + mw_np[:3, 3]).astype(np.float32)
+
+    loop_totals = np.empty(n_p, dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", loop_totals)
+    if np.all(loop_totals == 3):
+        tris = np.empty(n_p * 3, dtype=np.int32)
+        mesh.polygons.foreach_get("vertices", tris)
+        tris = tris.reshape(n_p, 3)
+    else:
+        tris_list = [list(p.vertices) for p in mesh.polygons if len(p.vertices) == 3]
+        tris = np.array(tris_list, dtype=np.int32) if tris_list else np.empty((0, 3), dtype=np.int32)
+    return pts, tris
+
+
+def _load_base_body_and_donors(job: dict, unit_dict: dict) -> _LoadedBaseScene:
+    """Load required base HD2 Units, extract canonical world-space body surface, and build weight donors."""
+    extract_uids: list[int] = [int(x, 16) if isinstance(x, str) else int(x) for x in job["extract_body_unit_ids"]]
+    template_uids = {k: (int(v, 16) if isinstance(v, str) else int(v)) for k, v in job["template_units"].items()}
+    foot_uids_early: list[int] = [int(x, 16) if isinstance(x, str) else int(x) for x in job.get("foot_bearing_unit_ids", [])]
+    needed_load_uids = list(dict.fromkeys(extract_uids + list(template_uids.values()) + foot_uids_early))
+
+    loaded_objs_by_uid: dict[int, list[bpy.types.Object]] = {}
+    armature_by_uid: dict[int, bpy.types.Object] = {}
+
+    for uid in needed_load_uids:
+        if uid not in unit_dict:
+            continue
+        before = set(bpy.data.objects)
+        unit_dict[uid].Load(False, True, True)
+        created = [o for o in bpy.data.objects if o not in before]
+        lod0_meshes = [o for o in created if o.type == "MESH" and o.get("BoneInfoIndex") == 0]
+        rigs = [o for o in created if o.type == "ARMATURE"]
+        loaded_objs_by_uid[uid] = lod0_meshes
+        if rigs:
+            armature_by_uid[uid] = rigs[0]
+
+    hd2_v_chunks: list[np.ndarray] = []
+    hd2_f_chunks: list[np.ndarray] = []
+    hd2_r_chunks: list[np.ndarray] = []
+    extract_mesh_objs: list[bpy.types.Object] = []
+    initial_body_preview: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
+    v_cursor = 0
+
+    for uid in extract_uids:
+        uid_chunks: list[tuple[np.ndarray, np.ndarray]] = []
+        for obj in loaded_objs_by_uid.get(uid, []):
+            extract_mesh_objs.append(obj)
+            pts, tris = _extract_mesh_world_arrays(obj)
+            if len(pts) == 0 or len(tris) == 0:
+                continue
+            regs = _classify_hd2_obj_vertex_regions(obj, pts)
+            hd2_v_chunks.append(pts)
+            hd2_f_chunks.append(tris + v_cursor)
+            hd2_r_chunks.append(regs)
+            uid_chunks.append((pts, tris))
+            v_cursor += len(pts)
+        if uid_chunks:
+            initial_body_preview[uid] = uid_chunks
+
+    if not hd2_v_chunks:
+        raise RuntimeError("No LOD0 body geometry was extracted from base HD2 mod patch.")
+
+    hd2_verts = np.vstack(hd2_v_chunks)
+    hd2_faces = np.vstack(hd2_f_chunks)
+    hd2_regs = np.concatenate(hd2_r_chunks)
+    hd2_normals = _compute_smooth_vertex_normals(hd2_verts, hd2_faces)
+
+    # Save extracted HD2 body snapshot for diagnostics / preview (uncompressed for fast scratch I/O)
+    extracted_npz = Path(job["work_dir"]) / "_extracted_hd2_body.npz"
+    np.savez(extracted_npz, verts=hd2_verts, faces=hd2_faces, normals=hd2_normals, regs=hd2_regs)
+
+    # Build only donor weight-transfer meshes actually referenced by outfit_groups
+    needed_donor_regs = {int(grp.get("dominant_region", -1)) for grp in job["outfit_groups"]}
+    donor_by_reg: dict[int, bpy.types.Object] = {}
+    need_all = -1 in needed_donor_regs or any(
+        r not in (REG_TORSO, REG_L_ARM, REG_R_ARM, REG_L_LEG, REG_R_LEG) for r in needed_donor_regs
+    )
+    donor_all = _create_donor_body_object("HD2_Donor_All", extract_mesh_objs, None) if need_all else None
+    reg_donor_defs = {
+        REG_TORSO: ("HD2_Donor_Torso", {REG_TORSO}),
+        REG_L_ARM: ("HD2_Donor_LArm", {REG_L_ARM, REG_TORSO}),
+        REG_R_ARM: ("HD2_Donor_RArm", {REG_R_ARM, REG_TORSO}),
+        REG_L_LEG: ("HD2_Donor_LLeg", {REG_L_LEG, REG_TORSO}),
+        REG_R_LEG: ("HD2_Donor_RLeg", {REG_R_LEG, REG_TORSO}),
+    }
+    for r_id, (d_name, d_set) in reg_donor_defs.items():
+        if r_id in needed_donor_regs:
+            donor_by_reg[r_id] = _create_donor_body_object(d_name, extract_mesh_objs, d_set)
+    if donor_all is None:
+        donor_all = (
+            next(iter(donor_by_reg.values()))
+            if donor_by_reg
+            else _create_donor_body_object("HD2_Donor_All", extract_mesh_objs, None)
+        )
+
+    return _LoadedBaseScene(
+        extract_uids=extract_uids,
+        template_uids=template_uids,
+        loaded_objs_by_uid=loaded_objs_by_uid,
+        armature_by_uid=armature_by_uid,
+        hd2_verts=hd2_verts,
+        hd2_faces=hd2_faces,
+        hd2_regs=hd2_regs,
+        hd2_normals=hd2_normals,
+        donor_by_reg=donor_by_reg,
+        donor_all=donor_all,
+        initial_body_preview=initial_body_preview,
+    )
+
+
+def _probe_helmet_landmarks_and_cache_preview(
+    job: dict,
+    unit_dict: dict,
+) -> tuple[float | None, float | None, float | None, list[tuple[np.ndarray, np.ndarray]]]:
+    """Load each Helmet Unit once to measure chin/nose/eye landmarks and cache LOD0 preview geometry."""
+    hd2_face_chin_z: float | None = None
+    hd2_face_nose_y: float | None = None
+    hd2_face_eye_bot_z: float | None = None
+    helmet_preview_chunks: list[tuple[np.ndarray, np.ndarray]] = []
+
+    helmet_uids_probe: list[int] = [int(x, 16) if isinstance(x, str) else int(x) for x in job.get("helmet_unit_ids", [])]
+    for h_uid in helmet_uids_probe:
+        if h_uid not in unit_dict:
+            continue
+        before_h = set(bpy.data.objects)
+        try:
+            unit_dict[h_uid].Load(False, True, True)
+            created_h = [o for o in bpy.data.objects if o not in before_h]
+            for obj_h in created_h:
+                if obj_h.type != "MESH" or obj_h.get("BoneInfoIndex") != 0:
+                    continue
+                pts_h, tris_h = _extract_mesh_world_arrays(obj_h)
+                if len(pts_h) == 0 or len(tris_h) == 0:
+                    continue
+                helmet_preview_chunks.append((pts_h, tris_h))
+
+                if hd2_face_chin_z is not None:
+                    continue
+
+                m_h = obj_h.data
+                n_poly = len(m_h.polygons)
+                by_mi: dict[int, np.ndarray] = {}
+                if len(tris_h) == n_poly:
+                    mat_indices = np.empty(n_poly, dtype=np.int32)
+                    m_h.polygons.foreach_get("material_index", mat_indices)
+                    for mi_val in np.unique(mat_indices):
+                        by_mi[int(mi_val)] = np.unique(tris_h[mat_indices == mi_val])
+                else:
+                    by_mi_sets: dict[int, set[int]] = {}
+                    for poly in m_h.polygons:
+                        s_vi = by_mi_sets.setdefault(int(poly.material_index), set())
+                        for vi in poly.vertices:
+                            s_vi.add(int(vi))
+                    for mi_val, vis_set in by_mi_sets.items():
+                        by_mi[mi_val] = np.array(sorted(vis_set), dtype=np.int32)
+
+                best_face_pts: np.ndarray | None = None
+                for vis_arr in by_mi.values():
+                    if len(vis_arr) < 500:
+                        continue
+                    sub_p = pts_h[vis_arr]
+                    z_mn, z_mx = float(sub_p[:, 2].min()), float(sub_p[:, 2].max())
+                    x_span = float(max(abs(sub_p[:, 0].min()), abs(sub_p[:, 0].max())))
+                    if 1.46 <= z_mn <= 1.72 and z_mx <= 1.98 and x_span <= 0.165:
+                        if best_face_pts is None or len(sub_p) > len(best_face_pts):
+                            best_face_pts = sub_p
+                if best_face_pts is not None:
+                    cz = float(np.percentile(best_face_pts[:, 2], 1))
+                    hd2_face_chin_z = cz
+                    nose_sl = best_face_pts[
+                        (np.abs(best_face_pts[:, 0]) < 0.030)
+                        & (best_face_pts[:, 2] >= cz + 0.030)
+                        & (best_face_pts[:, 2] <= cz + 0.110)
+                    ]
+                    if len(nose_sl) >= 4:
+                        hd2_face_nose_y = float(np.percentile(nose_sl[:, 1], 98))
+                    eye_cands: list[float] = []
+                    for vis_arr in by_mi.values():
+                        if not (40 <= len(vis_arr) <= 1500):
+                            continue
+                        sub_p = pts_h[vis_arr]
+                        z_mn, z_mx = float(sub_p[:, 2].min()), float(sub_p[:, 2].max())
+                        y_mn = float(sub_p[:, 1].min())
+                        x_span = float(max(abs(sub_p[:, 0].min()), abs(sub_p[:, 0].max())))
+                        if (cz + 0.055) <= z_mn <= (cz + 0.125) and (z_mx - z_mn) <= 0.065 and y_mn > 0.040 and x_span <= 0.085:
+                            eye_cands.append(z_mn)
+                    if eye_cands:
+                        hd2_face_eye_bot_z = float(min(eye_cands))
+        except Exception:
+            pass
+        finally:
+            for o_rm in [o for o in bpy.data.objects if o not in before_h]:
+                bpy.data.objects.remove(o_rm, do_unlink=True)
+
+    return hd2_face_chin_z, hd2_face_nose_y, hd2_face_eye_bot_z, helmet_preview_chunks
+
+
+def _fit_and_serialize_outfit_groups(
+    job: dict,
+    bundle: Any,
+    sdk: Any,
+    settings: Any,
+    unit_dict: dict,
+    base_scene: _LoadedBaseScene,
+    region_bvhs: dict,
+    sky_verts: np.ndarray,
+    sky_faces: np.ndarray,
+    sky_normals: np.ndarray,
+    sky_bvh: BVHTree,
+    sky_kds: dict[int, tuple[KDTree, np.ndarray, np.ndarray]],
+    hd2_face_chin_z: float | None,
+    hd2_face_nose_y: float | None,
+    hd2_face_eye_bot_z: float | None,
+    modified_units: dict[str, dict[str, str]],
+    out_unit_dir: Path,
+) -> _FittedOutfitOutputs:
+    """Fit each Skyrim outfit group onto HD2 base body, transfer skin weights, and serialize via HD2SDK-CE."""
+    has_boots = bool(job.get("has_boots", False))
+    boot_trim_z = 0.125 if has_boots else 0.0
+
+    raw_ref_foot_v = bundle["boot_foot_verts"].astype(np.float32) if "boot_foot_verts" in bundle else None
+    raw_ref_foot_f = bundle["boot_foot_faces"].astype(np.int32) if "boot_foot_faces" in bundle else None
+    aligned_ref_foot_v: np.ndarray | None = raw_ref_foot_v
+    fitted_boot_v_list: list[np.ndarray] = []
+    fitted_boot_f_list: list[np.ndarray] = []
+    fitted_boot_v_off = 0
+    fitted_leg_cover_v_list: list[np.ndarray] = []
+    fitted_leg_cover_f_list: list[np.ndarray] = []
+    fitted_leg_cover_v_off = 0
+
+    fit_strength = float(job.get("surface_fit_strength", 1.0))
+    clearance_m = float(job.get("clearance_mm", 3.2)) * 0.001
+
+    fitted_preview_parts: list[tuple[str, np.ndarray, np.ndarray]] = []
+    group_reports: list[dict] = []
+
+    for grp_idx, grp in enumerate(job["outfit_groups"]):
+        g_name = grp["name"]
+        prefix = f"g{grp_idx}_"
+        verts = bundle[prefix + "verts"].astype(np.float32)
+        faces = bundle[prefix + "faces"].astype(np.int32)
+        uvs = bundle[prefix + "uvs"].astype(np.float32)
+        regs = bundle[prefix + "regs"].astype(np.int32)
+        mat_idx = bundle[prefix + "mat_idx"].astype(np.int32)
+        head_w = (
+            bundle[prefix + "head_w"].astype(np.float32)
+            if (prefix + "head_w") in bundle
+            else np.zeros(len(verts), dtype=np.float32)
+        )
+        phys_tag = (
+            bundle[prefix + "phys_tag"].astype(np.int32)
+            if (prefix + "phys_tag") in bundle
+            else np.zeros(len(verts), dtype=np.int32)
+        )
+        is_boot_v = bundle[prefix + "is_boot_v"].astype(bool) if (prefix + "is_boot_v") in bundle else None
+        mat_ids_u64 = [int(x) for x in grp["mat_ids_u64"]]
+        is_boot = bool(grp.get("is_boot", False))
+        is_loose_garment = bool(grp.get("is_loose_garment", False))
+        dom_reg = int(grp.get("dominant_region", -1))
+
+        if is_boot:
+            verts, aligned_ref_foot_v = _align_boot_coaxially_to_hd2_legs(
+                verts, raw_ref_foot_v, base_scene.hd2_verts, base_scene.hd2_regs,
+                boot_vert_mask=is_boot_v,
+            )
+
+        fitted_v, n_pushed = _fit_outfit_mesh_to_hd2_body(
+            verts=verts,
+            faces=faces,
+            regs=regs,
+            sky_verts=sky_verts,
+            sky_faces=sky_faces,
+            sky_normals=sky_normals,
+            sky_bvh=sky_bvh,
+            sky_kds=sky_kds,
+            region_bvhs=region_bvhs,
+            hd2_verts=base_scene.hd2_verts,
+            hd2_normals=base_scene.hd2_normals,
+            fit_strength=fit_strength,
+            clearance_m=clearance_m,
+            is_boot=is_boot,
+            boot_trim_z=boot_trim_z,
+            head_w=head_w,
+            phys_tag=phys_tag,
+            is_loose_garment=is_loose_garment,
+            hd2_face_chin_z=hd2_face_chin_z,
+            hd2_face_nose_y=hd2_face_nose_y,
+            hd2_face_eye_bot_z=hd2_face_eye_bot_z,
+            is_boot_v=is_boot_v,
+        )
+        if is_boot:
+            if is_boot_v is not None:
+                bm_f = is_boot_v[faces[:, 0]] & is_boot_v[faces[:, 1]] & is_boot_v[faces[:, 2]]
+                if np.any(bm_f):
+                    fitted_boot_v_list.append(fitted_v.copy())
+                    fitted_boot_f_list.append(faces[bm_f].copy() + fitted_boot_v_off)
+                    fitted_boot_v_off += len(fitted_v)
+            else:
+                fitted_boot_v_list.append(fitted_v.copy())
+                fitted_boot_f_list.append(faces.copy() + fitted_boot_v_off)
+                fitted_boot_v_off += len(fitted_v)
+
+        leg_cov_v_m = (
+            (fitted_v[:, 2] < 0.55)
+            & (phys_tag != 4)
+            & (phys_tag != 7)
+            & ((regs == REG_L_LEG) | (regs == REG_R_LEG))
+        )
+        leg_cov_f_m = leg_cov_v_m[faces[:, 0]] & leg_cov_v_m[faces[:, 1]] & leg_cov_v_m[faces[:, 2]]
+        if np.any(leg_cov_f_m):
+            fitted_leg_cover_v_list.append(fitted_v.copy())
+            fitted_leg_cover_f_list.append(faces[leg_cov_f_m].copy() + fitted_leg_cover_v_off)
+            fitted_leg_cover_v_off += len(fitted_v)
+
+        fitted_n = _compute_smooth_vertex_normals(fitted_v, faces)
+        fitted_preview_parts.append((g_name, fitted_v, faces))
+
+        bl_mats = []
+        for mid in mat_ids_u64:
+            m_str = str(mid)
+            mat_b = bpy.data.materials.get(m_str)
+            if mat_b is None:
+                mat_b = bpy.data.materials.new(m_str)
+                mat_b.name = m_str
+            bl_mats.append(mat_b)
+
+        for target_spec in grp["targets"]:
+            target_uid = int(target_spec["unit_id"], 16) if isinstance(target_spec["unit_id"], str) else int(target_spec["unit_id"])
+            variant_key = target_spec["template_key"]
+            tmpl_uid = base_scene.template_uids.get(variant_key) or next(iter(base_scene.template_uids.values()))
+
+            tmpl_ent = unit_dict[tmpl_uid]
+            tmpl_obj = base_scene.loaded_objs_by_uid[tmpl_uid][0]
+            tmpl_rig = base_scene.armature_by_uid.get(tmpl_uid)
+            mw_tmpl = tmpl_obj.matrix_world
+            mw_inv = mw_tmpl.inverted()
+            rot_inv = mw_tmpl.to_3x3().inverted().normalized()
+
+            orig_spare = unit_dict[target_uid]
+            if not orig_spare.IsLoaded:
+                orig_spare.Load(True, False, True)
+            cust_bytes = bytearray(orig_spare.LoadedData.UnreversedCustomizationData)
+
+            mw_inv_np = np.array(mw_inv, dtype=np.float64)
+            rot_inv_np = np.array(rot_inv, dtype=np.float64)
+            loc_pts = (fitted_v.astype(np.float64) @ mw_inv_np[:3, :3].T + mw_inv_np[:3, 3]).astype(np.float32)
+            loc_nrms_64 = fitted_n.astype(np.float64) @ rot_inv_np.T
+            ln_n = np.linalg.norm(loc_nrms_64, axis=1, keepdims=True)
+            loc_nrms = np.where(ln_n > 1e-9, loc_nrms_64 / np.maximum(ln_n, 1e-9), 0.0).astype(np.float32)
+
+            m_name = f"Outfit_{g_name}_{target_uid:x}"
+            bl_mesh = bpy.data.meshes.new(m_name + "_data")
+            bl_mesh.from_pydata(loc_pts.tolist(), [], faces.tolist())
+            bl_mesh.update()
+
+            for mat_b in bl_mats:
+                bl_mesh.materials.append(mat_b)
+            bl_mesh.polygons.foreach_set("material_index", mat_idx.astype(np.int32))
+            bl_mesh.polygons.foreach_set("use_smooth", np.ones(len(faces), dtype=bool))
+
+            bl_mesh.shade_smooth()
+            bl_mesh.normals_split_custom_set_from_vertices(loc_nrms.tolist())
+
+            bl_u = uvs[:, 0].astype(np.float32)
+            bl_v = (1.0 - uvs[:, 1]).astype(np.float32)
+            n_loops = len(bl_mesh.loops)
+            loop_vi = np.empty(n_loops, dtype=np.int32)
+            bl_mesh.loops.foreach_get("vertex_index", loop_vi)
+            uv_flat = np.empty(n_loops * 2, dtype=np.float32)
+            uv_flat[0::2] = bl_u[loop_vi]
+            uv_flat[1::2] = bl_v[loop_vi]
+            for uv_i in range(3):
+                uv_layer = bl_mesh.uv_layers.new(name=f"UVMap_{uv_i}")
+                uv_layer.data.foreach_set("uv", uv_flat)
+            bl_mesh.uv_layers.active = bl_mesh.uv_layers[0]
+
+            col_layer = bl_mesh.vertex_colors.new()
+            col_layer.data.foreach_set("color", np.ones(len(col_layer.data) * 4, dtype=np.float32))
+
+            out_obj = bpy.data.objects.new(m_name, bl_mesh)
+            bpy.context.collection.objects.link(out_obj)
+            out_obj.matrix_world = mw_tmpl.copy()
+
+            donor = base_scene.donor_by_reg.get(dom_reg, base_scene.donor_all)
+            for dg in donor.vertex_groups:
+                out_obj.vertex_groups.new(name=dg.name)
+
+            bpy.ops.object.select_all(action='DESELECT')
+            out_obj.select_set(True)
+            bpy.context.view_layer.objects.active = out_obj
+            dt_mod = out_obj.modifiers.new(name="HD2_WeightTransfer", type='DATA_TRANSFER')
+            dt_mod.object = donor
+            dt_mod.use_object_transform = True
+            dt_mod.use_vert_data = True
+            dt_mod.data_types_verts = {'VGROUP_WEIGHTS'}
+            dt_mod.vert_mapping = 'POLYINTERP_NEAREST'
+            bpy.ops.object.modifier_apply(modifier=dt_mod.name)
+
+            rigid_head_vis = np.flatnonzero(head_w >= 0.85).tolist()
+            blend_head_vis = np.flatnonzero((head_w > 0.05) & (head_w < 0.85)).tolist()
+            tape_vis = np.flatnonzero(((phys_tag == 3) | (phys_tag == 6)) & (head_w <= 0.05)).tolist()
+            tail_vis = np.flatnonzero(((phys_tag == 4) | (phys_tag == 7)) & (head_w <= 0.05)).tolist()
+            override_all_vis = rigid_head_vis + blend_head_vis + tape_vis + tail_vis
+            if override_all_vis:
+                for vg in out_obj.vertex_groups:
+                    vg.remove(override_all_vis)
+
+                def _ensure_vg(vname: str):
+                    g = out_obj.vertex_groups.get(vname)
+                    if g is None:
+                        g = out_obj.vertex_groups.new(name=vname)
+                    return g
+
+                if rigid_head_vis:
+                    _ensure_vg("head").add(rigid_head_vis, 1.0, 'REPLACE')
+                if blend_head_vis:
+                    vg_head = _ensure_vg("head")
+                    vg_chest = _ensure_vg("chest")
+                    for vi in blend_head_vis:
+                        hw_i = float(np.clip(head_w[vi], 0.0, 1.0))
+                        vg_head.add([vi], hw_i, 'REPLACE')
+                        vg_chest.add([vi], 1.0 - hw_i, 'REPLACE')
+                if tape_vis:
+                    _ensure_vg("chest").add(tape_vis, 1.0, 'REPLACE')
+                if tail_vis:
+                    _ensure_vg("hips").add(tail_vis, 1.0, 'REPLACE')
+
+            bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+            try:
+                bpy.ops.object.vertex_group_clean(group_select_mode='ALL', limit=0.002)
+                bpy.ops.object.vertex_group_limit_total(group_select_mode='ALL', limit=4)
+                bpy.ops.object.vertex_group_normalize_all(lock_active=False)
+            except Exception:
+                pass
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+            if tmpl_rig is not None:
+                arm_mod = out_obj.modifiers.new(name="Armature", type='ARMATURE')
+                arm_mod.object = tmpl_rig
+
+            out_obj["MeshInfoIndex"] = int(tmpl_obj["MeshInfoIndex"])
+            out_obj["BoneInfoIndex"] = 0
+            out_obj["Z_ObjectID"] = str(tmpl_uid)
+            out_obj["Z_SwapID"] = str(target_uid)
+            out_obj["HD2_FAST_MESH"] = 1
+
+            dest_ent = sdk.Global_TocManager.AddEntryToPatchID(tmpl_ent, target_uid, copy_loaded=False)
+            dest_ent.Load(True, False, True)
+            dest_ent.LoadedData.UnreversedCustomizationData = cust_bytes
+            dest_ent.LoadedData.CustomizationInfoOffset = 1 if len(cust_bytes) > 0 else 0
+
+            bpy.ops.object.select_all(action='DESELECT')
+            out_obj.select_set(True)
+            bpy.context.view_layer.objects.active = out_obj
+            model = sdk.GetObjectsMeshData(sdk.Global_TocManager, sdk.Global_BoneNames)
+            opts = settings.get_settings_dict()
+            opts["AutoLods"] = True
+            for m_idx, m_data in model[str(target_uid)].items():
+                dest_ent.LoadedData.RawMeshes[m_idx] = m_data
+            dest_ent.Save(BlenderOpts=opts)
+
+            updated_toc = _update_unit_culling_bounds(bytes(dest_ent.TocData), loc_pts, margin=0.45)
+
+            hex_id = f"0x{target_uid:016x}"
+            t_file = out_unit_dir / f"{hex_id}.toc.bin"
+            g_file = out_unit_dir / f"{hex_id}.gpu.bin"
+            t_file.write_bytes(updated_toc)
+            g_file.write_bytes(bytes(dest_ent.GpuData))
+            modified_units[hex_id] = {"toc": str(t_file), "gpu": str(g_file), "role": f"outfit:{g_name}"}
+
+            bpy.data.objects.remove(out_obj, do_unlink=True)
+
+        group_reports.append({
+            "name": g_name,
+            "vertices": int(len(fitted_v)),
+            "triangles": int(len(faces)),
+            "anti_clip_pushed_vertices": int(n_pushed),
+            "targets": [t["unit_id"] for t in grp["targets"]],
+        })
+
+    return _FittedOutfitOutputs(
+        fitted_boot_v_all=np.vstack(fitted_boot_v_list) if fitted_boot_v_list else None,
+        fitted_boot_f_all=np.vstack(fitted_boot_f_list) if fitted_boot_f_list else None,
+        aligned_ref_foot_v=aligned_ref_foot_v,
+        raw_ref_foot_f=raw_ref_foot_f,
+        fitted_leg_cover_v_all=np.vstack(fitted_leg_cover_v_list) if fitted_leg_cover_v_list else None,
+        fitted_leg_cover_f_all=np.vstack(fitted_leg_cover_f_list) if fitted_leg_cover_f_list else None,
+        fitted_preview_parts=fitted_preview_parts,
+        group_reports=group_reports,
+    )
+
+
+def _pose_feet_and_save_preview(
+    job: dict,
+    sdk: Any,
+    settings: Any,
+    unit_dict: dict,
+    base_scene: _LoadedBaseScene,
+    fitted_outputs: _FittedOutfitOutputs,
+    helmet_preview_chunks: list[tuple[np.ndarray, np.ndarray]],
+    modified_units: dict[str, dict[str, str]],
+    out_unit_dir: Path,
+) -> tuple[Path, int]:
+    """Pose bare feet into boots when enabled and write combined world-space preview NPZ."""
+    trimmed_leg_faces_total = 0
+    trimmed_body_preview: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+    has_boots = bool(job.get("has_boots", False))
+    if (
+        has_boots
+        and job.get("trim_feet_for_boots", True)
+        and fitted_outputs.fitted_boot_v_all is not None
+        and fitted_outputs.fitted_boot_f_all is not None
+    ):
+        foot_uids = [int(x, 16) if isinstance(x, str) else int(x) for x in job.get("foot_bearing_unit_ids", [])]
+        for f_uid in foot_uids:
+            objs = base_scene.loaded_objs_by_uid.get(f_uid, [])
+            if not objs:
+                continue
+            obj = objs[0]
+            n_def = _pose_hd2_bare_feet_into_boots(
+                obj=obj,
+                boot_verts=fitted_outputs.fitted_boot_v_all,
+                boot_faces=fitted_outputs.fitted_boot_f_all,
+                ref_foot_verts=fitted_outputs.aligned_ref_foot_v,
+                ref_foot_faces=fitted_outputs.raw_ref_foot_f,
+                leg_cover_verts=fitted_outputs.fitted_leg_cover_v_all,
+                leg_cover_faces=fitted_outputs.fitted_leg_cover_f_all,
+            )
+            if n_def > 0:
+                ent = unit_dict[f_uid]
+                bpy.ops.object.select_all(action='DESELECT')
+                obj.select_set(True)
+                bpy.context.view_layer.objects.active = obj
+                model = sdk.GetObjectsMeshData(sdk.Global_TocManager, sdk.Global_BoneNames)
+                opts = settings.get_settings_dict()
+                opts["AutoLods"] = True
+                for m_idx, m_data in model[str(f_uid)].items():
+                    ent.LoadedData.RawMeshes[m_idx] = m_data
+                ent.Save(BlenderOpts=opts)
+
+                loc_after = _extract_mesh_local_verts(obj)
+                updated_leg_toc = _update_unit_culling_bounds(bytes(ent.TocData), loc_after, margin=0.35)
+
+                hex_id = f"0x{f_uid:016x}"
+                t_file = out_unit_dir / f"{hex_id}.toc.bin"
+                g_file = out_unit_dir / f"{hex_id}.gpu.bin"
+                t_file.write_bytes(updated_leg_toc)
+                g_file.write_bytes(bytes(ent.GpuData))
+                modified_units[hex_id] = {"toc": str(t_file), "gpu": str(g_file), "role": "posed_heeled_leg"}
+
+                if f_uid in base_scene.extract_uids:
+                    pts_after, tris_after = _extract_mesh_world_arrays(obj)
+                    trimmed_body_preview[f_uid] = (pts_after, tris_after)
+
+    preview_body_v: list[np.ndarray] = []
+    preview_body_f: list[np.ndarray] = []
+    p_cur = 0
+    for uid in base_scene.extract_uids:
+        if uid in trimmed_body_preview:
+            pv, pf = trimmed_body_preview[uid]
+            preview_body_v.append(pv)
+            preview_body_f.append(pf + p_cur)
+            p_cur += len(pv)
+        else:
+            for pv, pf in base_scene.initial_body_preview.get(uid, []):
+                preview_body_v.append(pv)
+                preview_body_f.append(pf + p_cur)
+                p_cur += len(pv)
+
+    # Reuse Helmet LOD0 geometry cached during the single landmark probe pass
+    for pv, pf in helmet_preview_chunks:
+        preview_body_v.append(pv)
+        preview_body_f.append(pf + p_cur)
+        p_cur += len(pv)
+
+    save_dict: dict[str, np.ndarray] = {}
+    if preview_body_v:
+        save_dict["body_verts"] = np.vstack(preview_body_v)
+        save_dict["body_faces"] = np.vstack(preview_body_f)
+    if fitted_outputs.fitted_preview_parts:
+        ov_all = []
+        of_all = []
+        oc = 0
+        for _nm, fv, ff in fitted_outputs.fitted_preview_parts:
+            ov_all.append(fv)
+            of_all.append(ff + oc)
+            oc += len(fv)
+        save_dict["outfit_verts"] = np.vstack(ov_all)
+        save_dict["outfit_faces"] = np.vstack(of_all)
+    preview_npz = Path(job["work_dir"]) / "_blender_fitted_preview.npz"
+    np.savez(preview_npz, **save_dict)
+    return preview_npz, trimmed_leg_faces_total
+
+
 def main() -> None:
     t0 = time.time()
     argv = sys.argv
@@ -1438,560 +2083,84 @@ def main() -> None:
 
     unit_dict = patch.TocDict.get(sdk.UnitID, {})
 
-    # 1. Load only visual body Units actually needed for extraction, templates, or bare-foot posing!
-    extract_uids: list[int] = [int(x, 16) if isinstance(x, str) else int(x) for x in job["extract_body_unit_ids"]]
-    all_visual_body_uids: list[int] = [int(x, 16) if isinstance(x, str) else int(x) for x in job["all_visual_body_unit_ids"]]
-    template_uids = {k: (int(v, 16) if isinstance(v, str) else int(v)) for k, v in job["template_units"].items()}
-    foot_uids_early: list[int] = [int(x, 16) if isinstance(x, str) else int(x) for x in job.get("foot_bearing_unit_ids", [])]
-    needed_load_uids = list(dict.fromkeys(extract_uids + list(template_uids.values()) + foot_uids_early))
+    # 1. Load base HD2 body units, extract surface, and build region weight donors
+    base_scene = _load_base_body_and_donors(job, unit_dict)
 
-    loaded_objs_by_uid: dict[int, list[bpy.types.Object]] = {}
-    armature_by_uid: dict[int, bpy.types.Object] = {}
+    # 2. Single-pass Helmet Unit probe for face landmarks + cached preview meshes
+    hd2_face_chin_z, hd2_face_nose_y, hd2_face_eye_bot_z, helmet_preview_chunks = (
+        _probe_helmet_landmarks_and_cache_preview(job, unit_dict)
+    )
 
-    for uid in needed_load_uids:
-        if uid not in unit_dict:
-            continue
-        before = set(bpy.data.objects)
-        ent = unit_dict[uid]
-        ent.Load(False, True, True)
-        created = [o for o in bpy.data.objects if o not in before]
-        lod0_meshes = [o for o in created if o.type == "MESH" and o.get("BoneInfoIndex") == 0]
-        rigs = [o for o in created if o.type == "ARMATURE"]
-        loaded_objs_by_uid[uid] = lod0_meshes
-        if rigs:
-            armature_by_uid[uid] = rigs[0]
+    # 3. Build region BVHs & Sky_Ref_Body -> HD2_Body smooth cage delta
+    region_bvhs = _build_region_bvhs(
+        base_scene.hd2_verts, base_scene.hd2_faces, base_scene.hd2_normals, base_scene.hd2_regs
+    )
 
-    # Collect world-space HD2 body surface from the non-overlapping canonical body set (`extract_uids`)
-    hd2_v_chunks = []
-    hd2_f_chunks = []
-    hd2_r_chunks = []
-    extract_mesh_objs: list[bpy.types.Object] = []
-    v_cursor = 0
-
-    for uid in extract_uids:
-        for obj in loaded_objs_by_uid.get(uid, []):
-            extract_mesh_objs.append(obj)
-            mw = obj.matrix_world
-            mesh = obj.data
-            pts = np.array([list(mw @ v.co) for v in mesh.vertices], dtype=np.float32)
-            tris = np.array([list(p.vertices) for p in mesh.polygons if len(p.vertices) == 3], dtype=np.int32)
-            if len(pts) == 0 or len(tris) == 0:
-                continue
-            regs = _classify_hd2_obj_vertex_regions(obj, pts)
-            hd2_v_chunks.append(pts)
-            hd2_f_chunks.append(tris + v_cursor)
-            hd2_r_chunks.append(regs)
-            v_cursor += len(pts)
-
-    if not hd2_v_chunks:
-        raise RuntimeError("No LOD0 body geometry was extracted from base HD2 mod patch.")
-
-    hd2_verts = np.vstack(hd2_v_chunks)
-    hd2_faces = np.vstack(hd2_f_chunks)
-    hd2_regs = np.concatenate(hd2_r_chunks)
-    hd2_normals = _compute_smooth_vertex_normals(hd2_verts, hd2_faces)
-
-    # Measure actual HD2 Helmet face chin/nose/eye landmarks (read-only) so face-level masks align cleanly
-    hd2_face_chin_z: float | None = None
-    hd2_face_nose_y: float | None = None
-    hd2_face_eye_bot_z: float | None = None
-    helmet_uids_probe: list[int] = [int(x, 16) if isinstance(x, str) else int(x) for x in job.get("helmet_unit_ids", [])]
-    for h_uid in helmet_uids_probe:
-        if h_uid not in unit_dict:
-            continue
-        before_h = set(bpy.data.objects)
-        try:
-            unit_dict[h_uid].Load(False, True, True)
-            created_h = [o for o in bpy.data.objects if o not in before_h]
-            for obj_h in created_h:
-                if obj_h.type != "MESH" or obj_h.get("BoneInfoIndex") != 0:
-                    continue
-                mw_h = obj_h.matrix_world
-                m_h = obj_h.data
-                pts_h = np.array([list(mw_h @ v.co) for v in m_h.vertices], dtype=np.float32)
-                if len(pts_h) == 0:
-                    continue
-                # Inspect per-material-index vertex clouds to isolate face skin & eyes from full-length hair
-                by_mi: dict[int, set[int]] = {}
-                for poly in m_h.polygons:
-                    s_vi = by_mi.setdefault(int(poly.material_index), set())
-                    for vi in poly.vertices:
-                        s_vi.add(int(vi))
-                best_face_pts: np.ndarray | None = None
-                for _mi_k, vis_set in by_mi.items():
-                    if len(vis_set) < 500:
-                        continue
-                    sub_p = pts_h[sorted(vis_set)]
-                    z_mn, z_mx = float(sub_p[:, 2].min()), float(sub_p[:, 2].max())
-                    x_span = float(max(abs(sub_p[:, 0].min()), abs(sub_p[:, 0].max())))
-                    if 1.46 <= z_mn <= 1.72 and z_mx <= 1.98 and x_span <= 0.165:
-                        if best_face_pts is None or len(sub_p) > len(best_face_pts):
-                            best_face_pts = sub_p
-                if best_face_pts is not None:
-                    cz = float(np.percentile(best_face_pts[:, 2], 1))
-                    hd2_face_chin_z = cz
-                    nose_sl = best_face_pts[
-                        (np.abs(best_face_pts[:, 0]) < 0.030)
-                        & (best_face_pts[:, 2] >= cz + 0.030)
-                        & (best_face_pts[:, 2] <= cz + 0.110)
-                    ]
-                    if len(nose_sl) >= 4:
-                        hd2_face_nose_y = float(np.percentile(nose_sl[:, 1], 98))
-                    # Detect symmetric front eye submeshes (iris/cornea/eyeball) so masks never cover eyes
-                    eye_cands: list[float] = []
-                    for _mi_k, vis_set in by_mi.items():
-                        if not (40 <= len(vis_set) <= 1500):
-                            continue
-                        sub_p = pts_h[sorted(vis_set)]
-                        z_mn, z_mx = float(sub_p[:, 2].min()), float(sub_p[:, 2].max())
-                        y_mn = float(sub_p[:, 1].min())
-                        x_span = float(max(abs(sub_p[:, 0].min()), abs(sub_p[:, 0].max())))
-                        if (cz + 0.055) <= z_mn <= (cz + 0.125) and (z_mx - z_mn) <= 0.065 and y_mn > 0.040 and x_span <= 0.085:
-                            eye_cands.append(z_mn)
-                    if eye_cands:
-                        hd2_face_eye_bot_z = float(min(eye_cands))
-                    break
-        except Exception:
-            pass
-        finally:
-            for o_rm in [o for o in bpy.data.objects if o not in before_h]:
-                bpy.data.objects.remove(o_rm, do_unlink=True)
-        if hd2_face_chin_z is not None:
-            break
-
-    # Save extracted HD2 body snapshot for diagnostics / preview
-    extracted_npz = Path(job["work_dir"]) / "_extracted_hd2_body.npz"
-    np.savez_compressed(extracted_npz, verts=hd2_verts, faces=hd2_faces, normals=hd2_normals, regs=hd2_regs)
-
-    # Build only donor weight-transfer meshes actually referenced by outfit_groups!
-    needed_donor_regs = {int(grp.get("dominant_region", -1)) for grp in job["outfit_groups"]}
-    donor_by_reg: dict[int, bpy.types.Object] = {}
-    donor_all = _create_donor_body_object("HD2_Donor_All", extract_mesh_objs, None) if (-1 in needed_donor_regs or any(r not in (REG_TORSO, REG_L_ARM, REG_R_ARM, REG_L_LEG, REG_R_LEG) for r in needed_donor_regs)) else None
-    reg_donor_defs = {
-        REG_TORSO: ("HD2_Donor_Torso", {REG_TORSO}),
-        REG_L_ARM: ("HD2_Donor_LArm", {REG_L_ARM, REG_TORSO}),
-        REG_R_ARM: ("HD2_Donor_RArm", {REG_R_ARM, REG_TORSO}),
-        REG_L_LEG: ("HD2_Donor_LLeg", {REG_L_LEG, REG_TORSO}),
-        REG_R_LEG: ("HD2_Donor_RLeg", {REG_R_LEG, REG_TORSO}),
-    }
-    for r_id, (d_name, d_set) in reg_donor_defs.items():
-        if r_id in needed_donor_regs:
-            donor_by_reg[r_id] = _create_donor_body_object(d_name, extract_mesh_objs, d_set)
-    if donor_all is None:
-        donor_all = next(iter(donor_by_reg.values())) if donor_by_reg else _create_donor_body_object("HD2_Donor_All", extract_mesh_objs, None)
-
-    # 2. Build region BVHs & Sky_Ref_Body -> HD2_Body smooth cage delta
-    region_bvhs = _build_region_bvhs(hd2_verts, hd2_faces, hd2_normals, hd2_regs)
-
-    bundle = np.load(job["input_bundle_npz"], allow_pickle=False)
-    sky_verts = bundle["sky_verts"].astype(np.float32)
-    sky_faces = bundle["sky_faces"].astype(np.int32)
-    sky_regs = bundle["sky_regs"].astype(np.int32)
-
-    sky_delta, sky_bvh, sky_normals = _compute_sky_to_hd2_cage_delta(sky_verts, sky_faces, sky_regs, region_bvhs)
-    sky_kds: dict[int, tuple[KDTree, np.ndarray, np.ndarray]] = {}
-    for r in (-1, REG_TORSO, REG_L_ARM, REG_R_ARM, REG_L_LEG, REG_R_LEG):
-        mask = np.ones(len(sky_verts), dtype=bool) if r == -1 else (sky_regs == r)
-        sv = sky_verts[mask]
-        sd = sky_delta[mask]
-        if len(sv) == 0:
-            continue
-        kd = KDTree(len(sv))
-        for idx_k, pt in enumerate(sv):
-            kd.insert((float(pt[0]), float(pt[1]), float(pt[2])), idx_k)
-        kd.balance()
-        sky_kds[r] = (kd, sv, sd)
-
-    # 3. Prepare output unit staging & optional high-heel foot reference (`feetShape`)
-    has_boots = bool(job.get("has_boots", False))
-    boot_trim_z = 0.125 if has_boots else 0.0
-
-    raw_ref_foot_v = bundle["boot_foot_verts"].astype(np.float32) if "boot_foot_verts" in bundle else None
-    raw_ref_foot_f = bundle["boot_foot_faces"].astype(np.int32) if "boot_foot_faces" in bundle else None
-    aligned_ref_foot_v: np.ndarray | None = raw_ref_foot_v
-    fitted_boot_v_list: list[np.ndarray] = []
-    fitted_boot_f_list: list[np.ndarray] = []
-    fitted_boot_v_off = 0
-    fitted_leg_cover_v_list: list[np.ndarray] = []
-    fitted_leg_cover_f_list: list[np.ndarray] = []
-    fitted_leg_cover_v_off = 0
-
-    modified_units: dict[str, dict[str, str]] = {}
     out_unit_dir = Path(job["work_dir"]) / "blender_units"
     out_unit_dir.mkdir(parents=True, exist_ok=True)
+    modified_units: dict[str, dict[str, str]] = {}
 
-    trimmed_leg_faces_total = 0
-    trimmed_body_preview: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    with np.load(job["input_bundle_npz"], allow_pickle=False) as bundle:
+        sky_verts = bundle["sky_verts"].astype(np.float32)
+        sky_faces = bundle["sky_faces"].astype(np.int32)
+        sky_regs = bundle["sky_regs"].astype(np.int32)
 
-    # 4. Fit, weight-transfer, and serialize each Skyrim outfit group into spare HD2 Unit slots!
-    fit_strength = float(job.get("surface_fit_strength", 1.0))
-    clearance_m = float(job.get("clearance_mm", 3.2)) * 0.001
+        sky_delta, sky_bvh, sky_normals = _compute_sky_to_hd2_cage_delta(sky_verts, sky_faces, sky_regs, region_bvhs)
+        sky_kds: dict[int, tuple[KDTree, np.ndarray, np.ndarray]] = {}
+        for r in (-1, REG_TORSO, REG_L_ARM, REG_R_ARM, REG_L_LEG, REG_R_LEG):
+            mask = np.ones(len(sky_verts), dtype=bool) if r == -1 else (sky_regs == r)
+            sv = sky_verts[mask]
+            sd = sky_delta[mask]
+            if len(sv) == 0:
+                continue
+            kd = KDTree(len(sv))
+            for idx_k, pt in enumerate(sv):
+                kd.insert((float(pt[0]), float(pt[1]), float(pt[2])), idx_k)
+            kd.balance()
+            sky_kds[r] = (kd, sv, sd)
 
-    fitted_preview_parts: list[tuple[str, np.ndarray, np.ndarray]] = []
-    group_reports: list[dict] = []
-
-    for grp_idx, grp in enumerate(job["outfit_groups"]):
-        g_name = grp["name"]
-        prefix = f"g{grp_idx}_"
-        verts = bundle[prefix + "verts"].astype(np.float32)
-        faces = bundle[prefix + "faces"].astype(np.int32)
-        uvs = bundle[prefix + "uvs"].astype(np.float32)
-        regs = bundle[prefix + "regs"].astype(np.int32)
-        mat_idx = bundle[prefix + "mat_idx"].astype(np.int32)
-        head_w = bundle[prefix + "head_w"].astype(np.float32) if (prefix + "head_w") in bundle else np.zeros(len(verts), dtype=np.float32)
-        phys_tag = bundle[prefix + "phys_tag"].astype(np.int32) if (prefix + "phys_tag") in bundle else np.zeros(len(verts), dtype=np.int32)
-        is_boot_v = bundle[prefix + "is_boot_v"].astype(bool) if (prefix + "is_boot_v") in bundle else None
-        mat_ids_u64 = [int(x) for x in grp["mat_ids_u64"]]
-        is_boot = bool(grp.get("is_boot", False))
-        is_loose_garment = bool(grp.get("is_loose_garment", False))
-        dom_reg = int(grp.get("dominant_region", -1))
-
-        if is_boot:
-            verts, aligned_ref_foot_v = _align_boot_coaxially_to_hd2_legs(
-                verts, raw_ref_foot_v, hd2_verts, hd2_regs,
-                boot_vert_mask=is_boot_v,
-            )
-
-        # Fit outfit geometry onto extracted HD2 base body
-        fitted_v, n_pushed = _fit_outfit_mesh_to_hd2_body(
-            verts=verts,
-            faces=faces,
-            regs=regs,
+        # 4. Fit, weight-transfer, and serialize each Skyrim outfit group into spare HD2 Unit slots
+        fitted_outputs = _fit_and_serialize_outfit_groups(
+            job=job,
+            bundle=bundle,
+            sdk=sdk,
+            settings=settings,
+            unit_dict=unit_dict,
+            base_scene=base_scene,
+            region_bvhs=region_bvhs,
             sky_verts=sky_verts,
             sky_faces=sky_faces,
             sky_normals=sky_normals,
             sky_bvh=sky_bvh,
             sky_kds=sky_kds,
-            region_bvhs=region_bvhs,
-            hd2_verts=hd2_verts,
-            hd2_normals=hd2_normals,
-            fit_strength=fit_strength,
-            clearance_m=clearance_m,
-            is_boot=is_boot,
-            boot_trim_z=boot_trim_z,
-            head_w=head_w,
-            phys_tag=phys_tag,
-            is_loose_garment=is_loose_garment,
             hd2_face_chin_z=hd2_face_chin_z,
             hd2_face_nose_y=hd2_face_nose_y,
             hd2_face_eye_bot_z=hd2_face_eye_bot_z,
-            is_boot_v=is_boot_v,
+            modified_units=modified_units,
+            out_unit_dir=out_unit_dir,
         )
-        if is_boot:
-            if is_boot_v is not None:
-                bm_f = is_boot_v[faces[:, 0]] & is_boot_v[faces[:, 1]] & is_boot_v[faces[:, 2]]
-                if np.any(bm_f):
-                    fitted_boot_v_list.append(fitted_v.copy())
-                    fitted_boot_f_list.append(faces[bm_f].copy() + fitted_boot_v_off)
-                    fitted_boot_v_off += len(fitted_v)
-            else:
-                fitted_boot_v_list.append(fitted_v.copy())
-                fitted_boot_f_list.append(faces.copy() + fitted_boot_v_off)
-                fitted_boot_v_off += len(fitted_v)
-        # Collect non-tail leg garments below thigh (e.g. stockings) so closed-boot shin blend stays inside them
-        leg_cov_v_m = (
-            (fitted_v[:, 2] < 0.55)
-            & (phys_tag != 4)
-            & (phys_tag != 7)
-            & ((regs == REG_L_LEG) | (regs == REG_R_LEG))
-        )
-        leg_cov_f_m = leg_cov_v_m[faces[:, 0]] & leg_cov_v_m[faces[:, 1]] & leg_cov_v_m[faces[:, 2]]
-        if np.any(leg_cov_f_m):
-            fitted_leg_cover_v_list.append(fitted_v.copy())
-            fitted_leg_cover_f_list.append(faces[leg_cov_f_m].copy() + fitted_leg_cover_v_off)
-            fitted_leg_cover_v_off += len(fitted_v)
-        fitted_n = _compute_smooth_vertex_normals(fitted_v, faces)
-        fitted_preview_parts.append((g_name, fitted_v, faces))
 
-        # Ensure Blender materials exist for every 64-bit Stingray MaterialID used by this group
-        bl_mats = []
-        for mid in mat_ids_u64:
-            m_str = str(mid)
-            mat_b = bpy.data.materials.get(m_str)
-            if mat_b is None:
-                mat_b = bpy.data.materials.new(m_str)
-                mat_b.name = m_str
-            bl_mats.append(mat_b)
-
-        # Serialize into each target spare Unit ID (e.g. Slim + Stocky pair, or Any singleton)
-        for target_spec in grp["targets"]:
-            target_uid = int(target_spec["unit_id"], 16) if isinstance(target_spec["unit_id"], str) else int(target_spec["unit_id"])
-            variant_key = target_spec["template_key"]
-            tmpl_uid = template_uids.get(variant_key) or next(iter(template_uids.values()))
-
-            tmpl_ent = unit_dict[tmpl_uid]
-            tmpl_objs = loaded_objs_by_uid[tmpl_uid]
-            tmpl_obj = tmpl_objs[0]
-            tmpl_rig = armature_by_uid.get(tmpl_uid)
-            mw_tmpl = tmpl_obj.matrix_world
-            mw_inv = mw_tmpl.inverted()
-            rot_inv = mw_tmpl.to_3x3().inverted().normalized()
-
-            # Read target spare Unit's original CustomizationInfo so HD2 binds the exact armor slot/bodyType
-            orig_spare = unit_dict[target_uid]
-            if not orig_spare.IsLoaded:
-                orig_spare.Load(True, False, True)
-            cust_bytes = bytearray(orig_spare.LoadedData.UnreversedCustomizationData)
-
-            # Convert world-space fitted vertices & normals into template MeshInfo's DEV_Transform local frame
-            mw_inv_np = np.array(mw_inv, dtype=np.float64)
-            rot_inv_np = np.array(rot_inv, dtype=np.float64)
-            loc_pts = (fitted_v.astype(np.float64) @ mw_inv_np[:3, :3].T + mw_inv_np[:3, 3]).astype(np.float32)
-            loc_nrms_64 = fitted_n.astype(np.float64) @ rot_inv_np.T
-            ln_n = np.linalg.norm(loc_nrms_64, axis=1, keepdims=True)
-            loc_nrms = np.where(ln_n > 1e-9, loc_nrms_64 / np.maximum(ln_n, 1e-9), 0.0).astype(np.float32)
-
-            m_name = f"Outfit_{g_name}_{target_uid:x}"
-            bl_mesh = bpy.data.meshes.new(m_name + "_data")
-            bl_mesh.from_pydata(loc_pts.tolist(), [], faces.tolist())
-            bl_mesh.update()
-
-            for mat_b in bl_mats:
-                bl_mesh.materials.append(mat_b)
-            bl_mesh.polygons.foreach_set("material_index", mat_idx.astype(np.int32))
-            bl_mesh.polygons.foreach_set("use_smooth", np.ones(len(faces), dtype=bool))
-
-            # Set smooth custom normals
-            bl_mesh.shade_smooth()
-            bl_mesh.normals_split_custom_set_from_vertices(loc_nrms.tolist())
-
-            # Create 3 UV layers matching HD2 stream layout (`(u, 1 - v_nif)` for HD2SDK-CE export)
-            bl_u = uvs[:, 0].astype(np.float32)
-            bl_v = (1.0 - uvs[:, 1]).astype(np.float32)
-            n_loops = len(bl_mesh.loops)
-            loop_vi = np.empty(n_loops, dtype=np.int32)
-            bl_mesh.loops.foreach_get("vertex_index", loop_vi)
-            uv_flat = np.empty(n_loops * 2, dtype=np.float32)
-            uv_flat[0::2] = bl_u[loop_vi]
-            uv_flat[1::2] = bl_v[loop_vi]
-            for uv_i in range(3):
-                uv_layer = bl_mesh.uv_layers.new(name=f"UVMap_{uv_i}")
-                uv_layer.data.foreach_set("uv", uv_flat)
-            bl_mesh.uv_layers.active = bl_mesh.uv_layers[0]
-
-            # Create white vertex color layer matching HD2 `color#0:rgba_r8g8b8a8`
-            col_layer = bl_mesh.vertex_colors.new()
-            col_layer.data.foreach_set("color", np.ones(len(col_layer.data) * 4, dtype=np.float32))
-
-            out_obj = bpy.data.objects.new(m_name, bl_mesh)
-            bpy.context.collection.objects.link(out_obj)
-            out_obj.matrix_world = mw_tmpl.copy()
-
-            # Transfer exact HD2 skin weights via Blender DATA_TRANSFER modifier in world space!
-            donor = donor_by_reg.get(dom_reg, donor_all) if dom_reg in donor_by_reg else donor_all
-            # Pre-create all donor vertex groups on out_obj
-            for dg in donor.vertex_groups:
-                out_obj.vertex_groups.new(name=dg.name)
-
-            bpy.ops.object.select_all(action='DESELECT')
-            out_obj.select_set(True)
-            bpy.context.view_layer.objects.active = out_obj
-            dt_mod = out_obj.modifiers.new(name="HD2_WeightTransfer", type='DATA_TRANSFER')
-            dt_mod.object = donor
-            dt_mod.use_object_transform = True
-            dt_mod.use_vert_data = True
-            dt_mod.data_types_verts = {'VGROUP_WEIGHTS'}
-            dt_mod.vert_mapping = 'POLYINTERP_NEAREST'
-            bpy.ops.object.modifier_apply(modifier=dt_mod.name)
-
-            # Preserve exact Skyrim anatomical bone attachment on head-bound accessories (masks/ears/tubes),
-            # free-hanging front jacket straps/tapes (chest, NOT thighs!), rigid breast devices (chest, NOT spine/shoulder!),
-            # and tails / pelvic attachments (hips, NOT thighs/sockets)!
-            rigid_head_vis = np.flatnonzero(head_w >= 0.85).tolist()
-            blend_head_vis = np.flatnonzero((head_w > 0.05) & (head_w < 0.85)).tolist()
-            tape_vis = np.flatnonzero(((phys_tag == 3) | (phys_tag == 6)) & (head_w <= 0.05)).tolist()
-            tail_vis = np.flatnonzero(((phys_tag == 4) | (phys_tag == 7)) & (head_w <= 0.05)).tolist()
-            override_all_vis = rigid_head_vis + blend_head_vis + tape_vis + tail_vis
-            if override_all_vis:
-                for vg in out_obj.vertex_groups:
-                    vg.remove(override_all_vis)
-
-                def _ensure_vg(vname: str):
-                    g = out_obj.vertex_groups.get(vname)
-                    if g is None:
-                        g = out_obj.vertex_groups.new(name=vname)
-                    return g
-
-                if rigid_head_vis:
-                    _ensure_vg("head").add(rigid_head_vis, 1.0, 'REPLACE')
-                if blend_head_vis:
-                    vg_head = _ensure_vg("head")
-                    vg_chest = _ensure_vg("chest")
-                    for vi in blend_head_vis:
-                        hw_i = float(np.clip(head_w[vi], 0.0, 1.0))
-                        vg_head.add([vi], hw_i, 'REPLACE')
-                        vg_chest.add([vi], 1.0 - hw_i, 'REPLACE')
-                if tape_vis:
-                    _ensure_vg("chest").add(tape_vis, 1.0, 'REPLACE')
-                if tail_vis:
-                    _ensure_vg("hips").add(tail_vis, 1.0, 'REPLACE')
-
-            # Normalize and clamp to 4 bone influences per vertex
-            bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
-            try:
-                bpy.ops.object.vertex_group_clean(group_select_mode='ALL', limit=0.002)
-                bpy.ops.object.vertex_group_limit_total(group_select_mode='ALL', limit=4)
-                bpy.ops.object.vertex_group_normalize_all(lock_active=False)
-            except Exception:
-                pass
-            bpy.ops.object.mode_set(mode='OBJECT')
-
-            # Attach Armature modifier & HD2SDK-CE properties from template object
-            if tmpl_rig is not None:
-                arm_mod = out_obj.modifiers.new(name="Armature", type='ARMATURE')
-                arm_mod.object = tmpl_rig
-
-            out_obj["MeshInfoIndex"] = int(tmpl_obj["MeshInfoIndex"])
-            out_obj["BoneInfoIndex"] = 0
-            out_obj["Z_ObjectID"] = str(tmpl_uid)
-            out_obj["Z_SwapID"] = str(target_uid)
-            out_obj["HD2_FAST_MESH"] = 1
-
-            # Serialize via HD2SDK-CommunityEdition into target_uid!
-            dest_ent = sdk.Global_TocManager.AddEntryToPatchID(tmpl_ent, target_uid, copy_loaded=False)
-            dest_ent.Load(True, False, True)
-            dest_ent.LoadedData.UnreversedCustomizationData = cust_bytes
-            dest_ent.LoadedData.CustomizationInfoOffset = 1 if len(cust_bytes) > 0 else 0
-
-            bpy.ops.object.select_all(action='DESELECT')
-            out_obj.select_set(True)
-            bpy.context.view_layer.objects.active = out_obj
-            model = sdk.GetObjectsMeshData(sdk.Global_TocManager, sdk.Global_BoneNames)
-            opts = settings.get_settings_dict()
-            opts["AutoLods"] = True
-            for m_idx, m_data in model[str(target_uid)].items():
-                dest_ent.LoadedData.RawMeshes[m_idx] = m_data
-            dest_ent.Save(BlenderOpts=opts)
-
-            # Expand MeshInfo culling bounds so large coats/dresses/boots never frustum-cull
-            updated_toc = _update_unit_culling_bounds(bytes(dest_ent.TocData), loc_pts, margin=0.45)
-
-            hex_id = f"0x{target_uid:016x}"
-            t_file = out_unit_dir / f"{hex_id}.toc.bin"
-            g_file = out_unit_dir / f"{hex_id}.gpu.bin"
-            t_file.write_bytes(updated_toc)
-            g_file.write_bytes(bytes(dest_ent.GpuData))
-            modified_units[hex_id] = {"toc": str(t_file), "gpu": str(g_file), "role": f"outfit:{g_name}"}
-
-            bpy.data.objects.remove(out_obj, do_unlink=True)
-
-        group_reports.append({
-            "name": g_name,
-            "vertices": int(len(fitted_v)),
-            "triangles": int(len(faces)),
-            "anti_clip_pushed_vertices": int(n_pushed),
-            "targets": [t["unit_id"] for t in grp["targets"]],
-        })
-
-    # 5. Pose & conform base mod's native bare feet into high-heel/cutout boots WITHOUT deleting foot triangles!
-    fitted_boot_v_all = np.vstack(fitted_boot_v_list) if fitted_boot_v_list else None
-    fitted_boot_f_all = np.vstack(fitted_boot_f_list) if fitted_boot_f_list else None
-    fitted_leg_cover_v_all = np.vstack(fitted_leg_cover_v_list) if fitted_leg_cover_v_list else None
-    fitted_leg_cover_f_all = np.vstack(fitted_leg_cover_f_list) if fitted_leg_cover_f_list else None
-    if has_boots and job.get("trim_feet_for_boots", True) and fitted_boot_v_all is not None and fitted_boot_f_all is not None:
-        foot_uids = [int(x, 16) if isinstance(x, str) else int(x) for x in job.get("foot_bearing_unit_ids", [])]
-        for f_uid in foot_uids:
-            objs = loaded_objs_by_uid.get(f_uid, [])
-            if not objs:
-                continue
-            obj = objs[0]
-            mw = obj.matrix_world
-            n_def = _pose_hd2_bare_feet_into_boots(
-                obj=obj,
-                boot_verts=fitted_boot_v_all,
-                boot_faces=fitted_boot_f_all,
-                ref_foot_verts=aligned_ref_foot_v,
-                ref_foot_faces=raw_ref_foot_f,
-                leg_cover_verts=fitted_leg_cover_v_all,
-                leg_cover_faces=fitted_leg_cover_f_all,
-            )
-            if n_def > 0:
-                ent = unit_dict[f_uid]
-                bpy.ops.object.select_all(action='DESELECT')
-                obj.select_set(True)
-                bpy.context.view_layer.objects.active = obj
-                model = sdk.GetObjectsMeshData(sdk.Global_TocManager, sdk.Global_BoneNames)
-                opts = settings.get_settings_dict()
-                opts["AutoLods"] = True
-                for m_idx, m_data in model[str(f_uid)].items():
-                    ent.LoadedData.RawMeshes[m_idx] = m_data
-                ent.Save(BlenderOpts=opts)
-
-                loc_after = np.array([list(v.co) for v in obj.data.vertices], dtype=np.float32)
-                updated_leg_toc = _update_unit_culling_bounds(bytes(ent.TocData), loc_after, margin=0.35)
-
-                hex_id = f"0x{f_uid:016x}"
-                t_file = out_unit_dir / f"{hex_id}.toc.bin"
-                g_file = out_unit_dir / f"{hex_id}.gpu.bin"
-                t_file.write_bytes(updated_leg_toc)
-                g_file.write_bytes(bytes(ent.GpuData))
-                modified_units[hex_id] = {"toc": str(t_file), "gpu": str(g_file), "role": "posed_heeled_leg"}
-
-                if f_uid in extract_uids:
-                    pts_after = np.array([list(mw @ v.co) for v in obj.data.vertices], dtype=np.float32)
-                    tris_after = np.array([list(p.vertices) for p in obj.data.polygons if len(p.vertices) == 3], dtype=np.int32)
-                    trimmed_body_preview[f_uid] = (pts_after, tris_after)
-
-    # Save combined world-space preview bundle (post-trim HD2 body + head + fitted Skyrim outfit)
-    preview_body_v = []
-    preview_body_f = []
-    p_cur = 0
-    for uid in extract_uids:
-        if uid in trimmed_body_preview:
-            pv, pf = trimmed_body_preview[uid]
-            preview_body_v.append(pv)
-            preview_body_f.append(pf + p_cur)
-            p_cur += len(pv)
-        else:
-            for obj in loaded_objs_by_uid.get(uid, []):
-                mw = obj.matrix_world
-                pv = np.array([list(mw @ v.co) for v in obj.data.vertices], dtype=np.float32)
-                pf = np.array([list(p.vertices) for p in obj.data.polygons if len(p.vertices) == 3], dtype=np.int32)
-                if len(pv) and len(pf):
-                    preview_body_v.append(pv)
-                    preview_body_f.append(pf + p_cur)
-                    p_cur += len(pv)
-
-    # Also extract Helmet/Head LOD0 mesh for full-character preview!
-    for h_uid_raw in job.get("helmet_unit_ids", []):
-        h_uid = int(h_uid_raw, 16) if isinstance(h_uid_raw, str) else int(h_uid_raw)
-        if h_uid in unit_dict:
-            before = set(bpy.data.objects)
-            unit_dict[h_uid].Load(False, True, True)
-            for obj in [o for o in bpy.data.objects if o not in before and o.type == "MESH" and o.get("BoneInfoIndex") == 0]:
-                mw = obj.matrix_world
-                pv = np.array([list(mw @ v.co) for v in obj.data.vertices], dtype=np.float32)
-                pf = np.array([list(p.vertices) for p in obj.data.polygons if len(p.vertices) == 3], dtype=np.int32)
-                if len(pv) and len(pf):
-                    preview_body_v.append(pv)
-                    preview_body_f.append(pf + p_cur)
-                    p_cur += len(pv)
-
-    save_dict: dict[str, np.ndarray] = {}
-    if preview_body_v:
-        save_dict["body_verts"] = np.vstack(preview_body_v)
-        save_dict["body_faces"] = np.vstack(preview_body_f)
-    if fitted_preview_parts:
-        ov_all = []
-        of_all = []
-        oc = 0
-        for _nm, fv, ff in fitted_preview_parts:
-            ov_all.append(fv)
-            of_all.append(ff + oc)
-            oc += len(fv)
-        save_dict["outfit_verts"] = np.vstack(ov_all)
-        save_dict["outfit_faces"] = np.vstack(of_all)
-    preview_npz = Path(job["work_dir"]) / "_blender_fitted_preview.npz"
-    np.savez_compressed(preview_npz, **save_dict)
+    # 5. Pose bare feet into boots and write combined world-space preview NPZ
+    preview_npz, trimmed_leg_faces_total = _pose_feet_and_save_preview(
+        job=job,
+        sdk=sdk,
+        settings=settings,
+        unit_dict=unit_dict,
+        base_scene=base_scene,
+        fitted_outputs=fitted_outputs,
+        helmet_preview_chunks=helmet_preview_chunks,
+        modified_units=modified_units,
+        out_unit_dir=out_unit_dir,
+    )
 
     result = {
         "ok": True,
         "elapsed_sec": round(time.time() - t0, 2),
-        "extracted_body_vertices": int(len(hd2_verts)),
-        "extracted_body_triangles": int(len(hd2_faces)),
+        "extracted_body_vertices": int(len(base_scene.hd2_verts)),
+        "extracted_body_triangles": int(len(base_scene.hd2_faces)),
         "trimmed_leg_faces": int(trimmed_leg_faces_total),
         "modified_units": modified_units,
-        "outfit_groups": group_reports,
+        "outfit_groups": fitted_outputs.group_reports,
         "preview_npz": str(preview_npz),
     }
     Path(job["output_result_json"]).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

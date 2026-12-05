@@ -138,6 +138,27 @@ class _OverlayStage:
     merged_emissive_mult: float = 0.0
     diag: list[str] = field(default_factory=list)
 
+
+@dataclass
+class _NormalStage:
+    """Output of stage 7 (tangent-space normal map preparation / MSN->TSN bake)."""
+
+    bump_stem: str | None = None
+    norm_clean_for_translucent: np.ndarray | None = None
+    diag: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _EmissiveStage:
+    """Output of stage 8 (dedicated glow map, uniform self-illum, or merged overlay accents)."""
+
+    glow_stem: str | None = None
+    use_uniform_selfillum: bool = False
+    emissive_color_out: tuple[float, float, float] | None = None
+    emissive_intensity_out: float = 0.0
+    diag: list[str] = field(default_factory=list)
+
+
 @dataclass
 class CompiledMaterial:
     name: str  # VMT stem (e.g., "outfit_jacket_01")
@@ -605,23 +626,30 @@ def _build_hex_micro_weave_textures(size: int = 1024, cols: int = 42) -> tuple[n
 
 
 def _dilate_visible_rgb(rgb: np.ndarray, vis_mask: np.ndarray, passes: int = 3) -> np.ndarray:
-    """Flood visible RGB colors outward into transparent pixels so BC7/mips never bleed black halos."""
+    """Flood visible RGB colors outward into transparent pixels so BC7/mips never bleed black halos.
+
+    Uses non-wrapping neighbor slice shifts to avoid full-frame np.roll allocations and opposite-border bleed.
+    """
     out = rgb.copy()
     if not np.any(vis_mask):
         out[:] = 240
         return out
     fallback = np.clip(np.round(out[vis_mask].astype(np.float32).mean(axis=0)), 140, 255).astype(np.uint8)
     cur_m = vis_mask.copy()
+    shifts = (
+        ((slice(1, None), slice(None)), (slice(None, -1), slice(None))),
+        ((slice(None, -1), slice(None)), (slice(1, None), slice(None))),
+        ((slice(None), slice(1, None)), (slice(None), slice(None, -1))),
+        ((slice(None), slice(None, -1)), (slice(None), slice(1, None))),
+    )
     for _ in range(passes):
         dil_rgb = out.copy()
         dil_m = cur_m.copy()
-        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            sm = np.roll(cur_m, (dy, dx), axis=(0, 1))
-            sr = np.roll(out, (dy, dx), axis=(0, 1))
-            fill = (~dil_m) & sm
+        for dst_sl, src_sl in shifts:
+            fill = (~dil_m[dst_sl]) & cur_m[src_sl]
             if np.any(fill):
-                dil_rgb[fill] = sr[fill]
-                dil_m[fill] = True
+                dil_rgb[dst_sl][fill] = out[src_sl][fill]
+                dil_m[dst_sl][fill] = True
         out = dil_rgb
         cur_m = dil_m
     out[~cur_m] = fallback
@@ -1086,60 +1114,20 @@ class MaterialCompiler:
         lines.append("}")
         return "\n".join(lines) + "\n"
 
-    def compile_shape_material(
+    def _build_material_dedup_key(
         self,
-        shape: NifShape,
-        role_prefix: str,
-        dedup_extra: object = None,
-    ) -> CompiledMaterial:
-        diag: list[str] = []
-        textures: dict[str, bytes] = {}
-        sh = shape.shader
+        sh: NifShader,
+        diffuse_stage: _DiffuseStage,
+        alpha_stage: _AlphaStage,
+        *,
+        is_msn: bool,
+        is_anime_erin_face: bool,
+        norm_path_resolved: Path | None,
+        glow_path_resolved: Path | None,
+        dedup_extra: object,
+    ) -> tuple[tuple[object, ...], bool]:
+        """Build deduplication cache key and determine whether this shape can safely reuse a cached material."""
         mcfg = self.cfg.materials
-
-        # 1-5. Resolve/decode diffuse, bake FaceGen facetint, then hair/skin/vertex-color tints
-        diffuse_stage = self._resolve_diffuse_and_tints(shape, role_prefix, sh)
-        diff_rgba = diffuse_stage.diff_rgba
-        diff_path = diffuse_stage.diff_path
-        is_eye_shape = diffuse_stage.is_eye_shape
-        is_lash_shape = diffuse_stage.is_lash_shape
-        is_face = diffuse_stage.is_face
-        skin_tint_key = diffuse_stage.skin_tint_key
-        hair_tint_key = diffuse_stage.hair_tint_key
-        vc_tint_key = diffuse_stage.vc_tint_key
-        diag.extend(diffuse_stage.diag)
-        # 6. Determine alpha mode cleanly from BOTH NiAlphaProperty AND actual alpha pixels!
-        alpha_stage = self._resolve_alpha_mode(
-            shape, role_prefix, sh, diff_rgba,
-            is_eye_shape=is_eye_shape,
-            is_lash_shape=is_lash_shape,
-            is_face=is_face,
-        )
-        diff_rgba = alpha_stage.diff_rgba
-        diag.extend(alpha_stage.diag)
-        orig_alpha_u8 = alpha_stage.orig_alpha_u8
-        is_brow_shape = alpha_stage.is_brow_shape
-        is_hairline_cap = alpha_stage.is_hairline_cap
-        is_special_alpha = alpha_stage.is_special_alpha
-        wants_alpha = alpha_stage.wants_alpha
-        is_semi_transparent = alpha_stage.is_semi_transparent
-        alpha_ref = alpha_stage.alpha_ref
-        low_frac = alpha_stage.low_frac
-        samp_min_a = alpha_stage.samp_min_a
-        samp_p50_a = alpha_stage.samp_p50_a
-        samp_rgb_mean = alpha_stage.samp_rgb_mean
-        samp_rgb_std = alpha_stage.samp_rgb_std
-        # Check compiled-material deduplication cache before running overlays, VTF packing, and normal stats!
-        norm_rel = sh.normal_path
-        is_msn = sh.is_model_space_normal or ("_msn." in norm_rel.lower())
-        is_anime_erin_face = is_face and (
-            "erin" in shape.name.lower()
-            or "erin" in (norm_rel or "").lower()
-            or "erin" in (sh.diffuse_path or "").lower()
-            or self.use_erin_skin
-        )
-        norm_path_resolved = self.vfs.resolve(norm_rel) if norm_rel else None
-        glow_path_resolved = self.vfs.resolve(sh.glow_or_sk_path) if sh.glow_or_sk_path else None
         overlays_key = tuple(
             (
                 str(ov.get("diffuse_path") or "").lower(),
@@ -1151,8 +1139,8 @@ class MaterialCompiler:
             )
             for ov in sh.emissive_overlays
         )
-        dedup_key = (
-            str(diff_path.resolve()).lower() if diff_path else None,
+        dedup_key: tuple[object, ...] = (
+            str(diffuse_stage.diff_path.resolve()).lower() if diffuse_stage.diff_path else None,
             str(norm_path_resolved.resolve()).lower() if norm_path_resolved else None,
             str(glow_path_resolved.resolve()).lower() if glow_path_resolved else None,
             sh.shader_type,
@@ -1162,121 +1150,122 @@ class MaterialCompiler:
             round(float(sh.alpha), 3),
             bool(sh.is_double_sided),
             bool(is_msn),
-            bool(is_face),
+            bool(diffuse_stage.is_face),
             bool(is_anime_erin_face),
-            bool(is_eye_shape),
-            bool(is_lash_shape),
-            bool(is_brow_shape),
-            bool(is_hairline_cap),
-            skin_tint_key,
-            hair_tint_key,
-            vc_tint_key,
-            bool(wants_alpha),
-            bool(is_semi_transparent),
-            round(float(alpha_ref), 4),
-            int(samp_min_a),
-            round(float(samp_p50_a), 1),
-            tuple(round(x, 3) for x in samp_rgb_mean) if samp_rgb_mean is not None else None,
-            round(float(samp_rgb_std), 2),
+            bool(diffuse_stage.is_eye_shape),
+            bool(diffuse_stage.is_lash_shape),
+            bool(alpha_stage.is_brow_shape),
+            bool(alpha_stage.is_hairline_cap),
+            diffuse_stage.skin_tint_key,
+            diffuse_stage.hair_tint_key,
+            diffuse_stage.vc_tint_key,
+            bool(alpha_stage.wants_alpha),
+            bool(alpha_stage.is_semi_transparent),
+            round(float(alpha_stage.alpha_ref), 4),
+            int(alpha_stage.samp_min_a),
+            round(float(alpha_stage.samp_p50_a), 1),
+            tuple(round(x, 3) for x in alpha_stage.samp_rgb_mean) if alpha_stage.samp_rgb_mean is not None else None,
+            round(float(alpha_stage.samp_rgb_std), 2),
             round(float(sh.emissive_mult), 3),
             tuple(round(float(c), 3) for c in sh.emissive_color),
             overlays_key,
             dedup_extra,
         )
-        # Never dedup MSN-to-TSN face meshes because per-shape vertex normals bake into TSN
-        can_dedup = not (is_msn and is_face and not is_anime_erin_face and mcfg.include_normal_maps and mcfg.convert_msn_to_tsn)
-        if can_dedup:
-            cached_cm = self._compiled_cache.get(dedup_key)
-            if cached_cm is not None:
-                return cached_cm
-
-        mat_name = self._unique_name(f"{role_prefix}_{shape.name}")
-
-        is_translucent_net = shape.name.endswith("__net") or any(
-            isinstance(ov, dict) and ov.get("kind") == "translucent_net" for ov in (sh.emissive_overlays or [])
+        can_dedup = not (
+            is_msn
+            and diffuse_stage.is_face
+            and not is_anime_erin_face
+            and mcfg.include_normal_maps
+            and mcfg.convert_msn_to_tsn
         )
-        is_sheer_weave_cup = shape.name.endswith("__sheer")
-        # 6B. Composite merged coplanar decal / emissive overlays (deduplicated from Z-fighting shells!)
-        overlay_stage = self._composite_coplanar_overlays(
-            sh, diff_rgba,
-            is_eye_shape=is_eye_shape,
-            wants_alpha=wants_alpha,
-            is_translucent_net=is_translucent_net,
-        )
-        diff_rgba = overlay_stage.diff_rgba
-        diag.extend(overlay_stage.diag)
-        merged_glow_mask = overlay_stage.merged_glow_mask
-        merged_emissive_rgb = overlay_stage.merged_emissive_rgb
-        merged_emissive_mult = overlay_stage.merged_emissive_mult
-        # For split uniform dark sheer-bodysuit islands (`__sheer`, e.g. `EFR_MainSuit.t__sheer`),
-        # HD2's glass-visor `translucent.material` makes near-black fabric 100% invisible! Synthesize
-        # a completely smooth, pattern-free glossy jet-black wet-latex `advanced.material` (low roughness
-        # + dual-lobe Clearcoat specular, zero hexagons) matching the smooth glossy latex bodysuit silhouette!
-        synth_weave_norm: np.ndarray | None = None
-        if is_sheer_weave_cup:
-            diff_rgba = np.full((64, 64, 4), [10, 11, 13, 255], dtype=np.uint8)
-            synth_weave_norm = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
-            wants_alpha = False
-            diag.append("synthesized smooth glossy black latex PBR for uniform sheer cup (zero pattern)")
+        return dedup_key, can_dedup
 
-        # Preview average color (weighted by visible pixels)
-        vis = diff_rgba[:, :, 3] > 32
-        if np.any(vis):
-            pcol = tuple(int(x) for x in diff_rgba[vis, :3].mean(axis=0))
-        else:
-            pcol = (180, 180, 180)
+    def _resolve_normal_map(
+        self,
+        shape: NifShape,
+        mat_name: str,
+        textures: dict[str, bytes],
+        *,
+        norm_rel: str,
+        norm_path_resolved: Path | None,
+        is_msn: bool,
+        is_face: bool,
+        is_anime_erin_face: bool,
+        is_lash_shape: bool,
+        is_eye_shape: bool,
+        synth_weave_norm: np.ndarray | None,
+    ) -> _NormalStage:
+        """Stage 7: resolve tangent-space normal map or convert face MSN to high-pass TSN."""
+        mcfg = self.cfg.materials
+        stage = _NormalStage()
+        diag = stage.diag
 
-        # Pack diffuse VTF
-        diff_stem = f"{mat_name}_d"
-        textures[diff_stem] = encode_vtf_rgba8888(diff_rgba)
-
-        # 7. Tangent-space normal map (skip _msn on anime Erin faces so shading uses clean smooth vertex normals!)
-        bump_stem: str | None = None
-        norm_clean_for_translucent: np.ndarray | None = None
         if synth_weave_norm is not None and mcfg.include_normal_maps:
-            bump_stem = f"{mat_name}_n"
-            norm_clean_for_translucent = synth_weave_norm
-            textures[bump_stem] = encode_vtf_rgba8888(synth_weave_norm)
+            stage.bump_stem = f"{mat_name}_n"
+            stage.norm_clean_for_translucent = synth_weave_norm
+            textures[stage.bump_stem] = encode_vtf_rgba8888(synth_weave_norm)
         elif mcfg.include_normal_maps and norm_rel and not is_msn and not (is_lash_shape or is_eye_shape):
-            norm_path = norm_path_resolved
-            if norm_path is not None:
+            if norm_path_resolved is not None:
                 try:
-                    norm_clean, rej = self._get_prepared_normal(norm_path, mcfg.max_texture_size, mcfg.flip_normal_green)
+                    norm_clean, rej = self._get_prepared_normal(
+                        norm_path_resolved, mcfg.max_texture_size, mcfg.flip_normal_green
+                    )
                     if norm_clean is not None:
-                        bump_stem = f"{mat_name}_n"
-                        norm_clean_for_translucent = norm_clean
-                        textures[bump_stem] = encode_vtf_rgba8888(norm_clean)
+                        stage.bump_stem = f"{mat_name}_n"
+                        stage.norm_clean_for_translucent = norm_clean
+                        textures[stage.bump_stem] = encode_vtf_rgba8888(norm_clean)
                     elif rej:
-                        diag.append(f"normal skipped ({norm_path.name}): {rej}")
+                        diag.append(f"normal skipped ({norm_path_resolved.name}): {rej}")
                 except Exception as exc:
-                    diag.append(f"normal decode failed ({norm_path.name}: {exc})")
-        elif is_msn and is_face and not is_anime_erin_face and mcfg.include_normal_maps and mcfg.convert_msn_to_tsn and norm_rel:
-            norm_path = norm_path_resolved
-            if norm_path is not None:
+                    diag.append(f"normal decode failed ({norm_path_resolved.name}: {exc})")
+        elif (
+            is_msn
+            and is_face
+            and not is_anime_erin_face
+            and mcfg.include_normal_maps
+            and mcfg.convert_msn_to_tsn
+            and norm_rel
+        ):
+            if norm_path_resolved is not None:
                 try:
-                    msn_rgba = self.decoder.decode(norm_path, linear=True)
+                    msn_rgba = self.decoder.decode(norm_path_resolved, linear=True)
                     tsn_rgba = _convert_face_msn_to_highpass_tsn(
                         msn_rgba, shape, target_size=min(mcfg.max_texture_size, 1024), flip_green=mcfg.flip_normal_green
                     )
                     if tsn_rgba is not None:
                         norm_clean, rej = _prepare_tangent_normal(tsn_rgba, flip_green=False)
                         if norm_clean is not None:
-                            bump_stem = f"{mat_name}_n"
-                            textures[bump_stem] = encode_vtf_rgba8888(norm_clean)
-                            diag.append(f"baked high-pass tangent normal from {norm_path.name}")
+                            stage.bump_stem = f"{mat_name}_n"
+                            textures[stage.bump_stem] = encode_vtf_rgba8888(norm_clean)
+                            diag.append(f"baked high-pass tangent normal from {norm_path_resolved.name}")
                         elif rej:
                             diag.append(f"converted face TSN skipped: {rej}")
                 except Exception as exc:
-                    diag.append(f"MSN->TSN conversion skipped ({norm_path.name}: {exc})")
+                    diag.append(f"MSN->TSN conversion skipped ({norm_path_resolved.name}: {exc})")
         elif is_msn:
-            diag.append(f"skipped model-space normal ({Path(norm_rel).name if norm_rel else 'MSN'}) for smooth anime/skin shading")
+            diag.append(
+                f"skipped model-space normal ({Path(norm_rel).name if norm_rel else 'MSN'}) for smooth anime/skin shading"
+            )
+        return stage
 
-        # 8. Optional glow / emissive map (_g.dds), uniform emissive tubes, or merged coplanar glow accents!
-        glow_stem: str | None = None
-        use_uniform_selfillum = False
-        emissive_color_out: tuple[float, float, float] | None = None
-        emissive_intensity_out: float = 0.0
+    def _resolve_emissive_stage(
+        self,
+        sh: NifShader,
+        mat_name: str,
+        textures: dict[str, bytes],
+        *,
+        glow_path_resolved: Path | None,
+        is_eye_shape: bool,
+        wants_alpha: bool,
+        pcol: tuple[int, int, int],
+        overlay_stage: _OverlayStage,
+    ) -> _EmissiveStage:
+        """Stage 8: resolve glow/emissive maps, uniform emissive cores, or merged overlay accents."""
+        mcfg = self.cfg.materials
+        stage = _EmissiveStage()
+        diag = stage.diag
         low_glow = (sh.glow_or_sk_path or "").lower()
+
         if (
             not is_eye_shape
             and not wants_alpha
@@ -1284,23 +1273,26 @@ class MaterialCompiler:
             and sh.glow_or_sk_path
             and not any(k in low_glow for k in ("_sk.", "envmask", "environmentmask", "cubemap"))
         ):
-            glow_path = self.vfs.resolve(sh.glow_or_sk_path)
-            if glow_path is not None:
+            if glow_path_resolved is not None:
                 try:
-                    glow_rgba = self.decoder.decode(glow_path, linear=False)
+                    glow_rgba = self.decoder.decode(glow_path_resolved, linear=False)
                     glow_rgba = _resize_rgba(glow_rgba, min(mcfg.max_texture_size, 1024))
                     if float(glow_rgba[:, :, :3].max()) > 20:
-                        glow_stem = f"{mat_name}_g"
-                        textures[glow_stem] = encode_vtf_rgba8888(glow_rgba)
+                        stage.glow_stem = f"{mat_name}_g"
+                        textures[stage.glow_stem] = encode_vtf_rgba8888(glow_rgba)
                         ec = np.array(sh.emissive_color, dtype=np.float32)
                         if float(ec.max()) <= 0.05:
                             nz_g = glow_rgba[:, :, :3].max(axis=2) > 20
-                            ec = (glow_rgba[nz_g, :3].astype(np.float32).mean(axis=0) / 255.0) if np.any(nz_g) else np.ones(3, dtype=np.float32)
+                            ec = (
+                                (glow_rgba[nz_g, :3].astype(np.float32).mean(axis=0) / 255.0)
+                                if np.any(nz_g)
+                                else np.ones(3, dtype=np.float32)
+                            )
                         pk = float(ec.max())
                         if pk > 1e-4:
                             ec /= pk
-                        emissive_color_out = (float(ec[0]), float(ec[1]), float(ec[2]))
-                        emissive_intensity_out = float(np.clip(sh.emissive_mult * 2.5, 1.8, 4.5))
+                        stage.emissive_color_out = (float(ec[0]), float(ec[1]), float(ec[2]))
+                        stage.emissive_intensity_out = float(np.clip(sh.emissive_mult * 2.5, 1.8, 4.5))
                 except Exception:
                     pass
         elif (
@@ -1310,48 +1302,53 @@ class MaterialCompiler:
             and max(sh.emissive_color) > 0.15
             and not sh.glow_or_sk_path
         ):
-            # Whole-surface glowing tube/neon core (e.g. EvilFall `*.l` using `Light B.dds` + emissive_color)
-            use_uniform_selfillum = True
+            stage.use_uniform_selfillum = True
             diff_rgb_01 = np.array(pcol, dtype=np.float32) / 255.0
             em_vec = np.array(sh.emissive_color, dtype=np.float32)
             tinted = diff_rgb_01 * em_vec if float(diff_rgb_01.max()) > 0.08 else em_vec
             pk = float(tinted.max())
             if pk > 1e-4:
                 tinted /= pk
-            emissive_color_out = (float(tinted[0]), float(tinted[1]), float(tinted[2]))
-            emissive_intensity_out = float(np.clip(sh.emissive_mult * 2.5, 1.8, 4.0))
+            stage.emissive_color_out = (float(tinted[0]), float(tinted[1]), float(tinted[2]))
+            stage.emissive_intensity_out = float(np.clip(sh.emissive_mult * 2.5, 1.8, 4.0))
             diag.append(
-                f"uniform HD2 emissive enabled color={tuple(round(c, 2) for c in emissive_color_out)} "
-                f"intensity={emissive_intensity_out:.1f}"
+                f"uniform HD2 emissive enabled color={tuple(round(c, 2) for c in stage.emissive_color_out)} "
+                f"intensity={stage.emissive_intensity_out:.1f}"
             )
-        elif merged_glow_mask is not None and not wants_alpha and not is_eye_shape:
-            # Sparse emissive accents merged from coplanar glow overlay shell (e.g. `.mg` / `.tg`
-            # belly & glove honeycomb glow): keep subdued (0.40..0.75) below HDR white-out bloom!
-            g_u8 = np.clip(np.round(merged_glow_mask * 255.0), 0, 255).astype(np.uint8)
+        elif overlay_stage.merged_glow_mask is not None and not wants_alpha and not is_eye_shape:
+            g_u8 = np.clip(np.round(overlay_stage.merged_glow_mask * 255.0), 0, 255).astype(np.uint8)
             g_rgba = np.stack([g_u8, g_u8, g_u8, np.full_like(g_u8, 255)], axis=-1)
             g_rgba = _resize_rgba(g_rgba, min(mcfg.max_texture_size, 1024))
-            glow_stem = f"{mat_name}_g"
-            textures[glow_stem] = encode_vtf_rgba8888(g_rgba)
-            emissive_color_out = merged_emissive_rgb or (0.2, 0.85, 1.0)
-            emissive_intensity_out = float(np.clip(max(merged_emissive_mult, 1.0) * 0.16, 0.40, 0.75))
+            stage.glow_stem = f"{mat_name}_g"
+            textures[stage.glow_stem] = encode_vtf_rgba8888(g_rgba)
+            stage.emissive_color_out = overlay_stage.merged_emissive_rgb or (0.2, 0.85, 1.0)
+            stage.emissive_intensity_out = float(np.clip(max(overlay_stage.merged_emissive_mult, 1.0) * 0.16, 0.40, 0.75))
             diag.append(
-                f"merged overlay HD2 emissive enabled color={tuple(round(c, 2) for c in emissive_color_out)} "
-                f"intensity={emissive_intensity_out:.2f}"
+                f"merged overlay HD2 emissive enabled color={tuple(round(c, 2) for c in stage.emissive_color_out)} "
+                f"intensity={stage.emissive_intensity_out:.2f}"
             )
+        return stage
 
-        # 8B. Custom HD2 shader upgrades:
-        #   0) Smooth glossy black latex (`__sheer`, e.g. `EFR_MainSuit.t__sheer`) -> custom
-        #      `advanced.material` with low roughness (`0.15`) + dual-lobe Clearcoat specular, zero hexagons!
-        #   1) Companion patterned mesh-net shells (`__net`, e.g. `EFR_Jacket.j__net`) -> 2048px crisp
-        #      depth-writing full-RGB `alphaclip.material` preserving fine cyan-blue hexagonal mesh lines
-        #      & solid opaque patches over the translucent PVC base!
-        #   2) Continuous semi-transparent PVC/glass (`samp_p50_a <= 185`) -> `translucent.material`
-        #      with balanced smoky-frosted PVC sheen visible cleanly through the honeycomb holes!
-        #   3) Ultra-sparse binary cutout decals (`low_frac >= 0.94`, e.g. `EFR_Jacket.j2`/`g2`) ->
-        #      full-RGB depth-writing zero-dirt `alphaclip.material` sitting cleanly above the jacket!
-        translucent_spec: dict[str, object] | None = None
+    def _build_custom_hd2_shader_spec(
+        self,
+        sh: NifShader,
+        diff_rgba: np.ndarray,
+        diff_path: Path | None,
+        alpha_stage: _AlphaStage,
+        norm_clean_for_translucent: np.ndarray | None,
+        *,
+        is_face: bool,
+        is_sheer_weave_cup: bool,
+        is_translucent_net: bool,
+        wants_alpha: bool,
+        pcol: tuple[int, int, int],
+    ) -> tuple[dict[str, object] | None, bool, list[str]]:
+        """Stage 8B: build custom HD2 shader override (`glossy_latex`, `alphaclip`, or `translucent`)."""
+        mcfg = self.cfg.materials
+        diag: list[str] = []
+
         if is_sheer_weave_cup and not is_face and sh.shader_type != 5:
-            translucent_spec = {
+            spec: dict[str, object] = {
                 "kind": "glossy_latex",
                 "base_color_rgb": (10, 11, 13),
                 "roughness_u8": 38,
@@ -1359,13 +1356,10 @@ class MaterialCompiler:
                 "clearcoat_intensity": 0.85,
                 "clearcoat_roughness": 0.10,
             }
-            emissive_color_out = None
-            emissive_intensity_out = 0.0
-            glow_stem = None
-            use_uniform_selfillum = False
             diag.append("HD2 custom glossy_latex advanced.material queued (rough=0.15, clearcoat=0.85, zero pattern)")
-        elif is_translucent_net and not is_face and sh.shader_type != 5:
-            # Decode full-res diffuse (up to 2048px) so thin 2px honeycomb lines stay razor-sharp!
+            return spec, True, diag
+
+        if is_translucent_net and not is_face and sh.shader_type != 5:
             raw_net_rgba = diff_rgba
             if diff_path is not None:
                 try:
@@ -1379,99 +1373,101 @@ class MaterialCompiler:
             mx_src = raw_net_rgba[:, :, :3].max(axis=2)
             vis_m = (mx_src >= 22) | (a_src >= 200)
             is_fine_line = (mx_src >= 22) & (a_src < 200)
-            # Gently lift dark-teal/cyan honeycomb lines so they pop cleanly as crisp blue mesh
             rgb_boost = rgb_src.copy()
-            rgb_boost[is_fine_line] = np.clip(rgb_boost[is_fine_line] * 1.85 + np.array([8.0, 30.0, 34.0], dtype=np.float32), 0.0, 255.0)
+            rgb_boost[is_fine_line] = np.clip(
+                rgb_boost[is_fine_line] * 1.85 + np.array([8.0, 30.0, 34.0], dtype=np.float32), 0.0, 255.0
+            )
             rgb_u8 = _dilate_visible_rgb(np.clip(np.round(rgb_boost), 0, 255).astype(np.uint8), vis_m, passes=3)
             a_bin = np.where(vis_m, 255, 0).astype(np.uint8)
             if (tw2, th2) != (tw, th):
-                rgb_res = np.array(Image.fromarray(rgb_u8, mode="RGB").resize((tw2, th2), Image.Resampling.LANCZOS), dtype=np.uint8)
-                a_res = np.array(Image.fromarray(a_bin, mode="L").resize((tw2, th2), Image.Resampling.BILINEAR), dtype=np.uint8)
-                # Use 64 threshold after downscale so thin 2px honeycomb lines remain 100% continuous
+                rgb_res = np.array(
+                    Image.fromarray(rgb_u8, mode="RGB").resize((tw2, th2), Image.Resampling.LANCZOS), dtype=np.uint8
+                )
+                a_res = np.array(
+                    Image.fromarray(a_bin, mode="L").resize((tw2, th2), Image.Resampling.BILINEAR), dtype=np.uint8
+                )
                 a_res = np.where(a_res >= 64, 255, 0).astype(np.uint8)
             else:
-                rgb_res = rgb_u8
-                a_res = a_bin
+                rgb_res, a_res = rgb_u8, a_bin
 
             base_col_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
             base_col_rgba[:, :, :3] = rgb_res
             base_col_rgba[:, :, 3] = 255
 
             opac_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
-            opac_rgba[:, :, 0] = a_res
-            opac_rgba[:, :, 1] = a_res
-            opac_rgba[:, :, 2] = a_res
-            opac_rgba[:, :, 3] = a_res
+            opac_rgba[:, :, :] = a_res[:, :, None]
 
-            # Use the garment's real tangent normal map (with satin roughness ~0.32) so wrinkles match PVC base
             if norm_clean_for_translucent is not None:
                 nh, nw = norm_clean_for_translucent.shape[:2]
                 ntw, nth = _pow2_fit(nw, nh, 1024)
                 n_arr = (
-                    np.array(Image.fromarray(norm_clean_for_translucent, mode="RGBA").resize((ntw, nth), Image.Resampling.LANCZOS), dtype=np.uint8)
+                    np.array(
+                        Image.fromarray(norm_clean_for_translucent, mode="RGBA").resize((ntw, nth), Image.Resampling.LANCZOS),
+                        dtype=np.uint8,
+                    )
                     if (ntw, nth) != (nw, nh)
                     else norm_clean_for_translucent.copy()
                 )
-                n_arr[:, :, 3] = 82  # Satin PVC-mesh roughness (~0.32)
+                n_arr[:, :, 3] = 82
             else:
                 n_arr = np.full((64, 64, 4), [128, 128, 255, 82], dtype=np.uint8)
 
-            translucent_spec = {
+            spec = {
                 "kind": "alphaclip",
                 "base_color_rgba": base_col_rgba,
                 "opacity_mask_rgba": opac_rgba,
                 "normal_rough_rgba": n_arr,
                 "opacity_threshold": 0.5,
             }
-            emissive_color_out = None
-            emissive_intensity_out = 0.0
-            glow_stem = None
-            use_uniform_selfillum = False
             diag.append(
                 f"HD2 patterned mesh-net shell upgraded to {tw2}x{th2} full-RGB alphaclip "
                 f"(cov={float((a_res >= 128).mean()) * 100:.1f}%, Dirt=0)"
             )
-        elif (
+            return spec, True, diag
+
+        if (
             sh.has_alpha_blend
             and not sh.has_alpha_test
             and not wants_alpha
-            and not is_special_alpha
+            and not alpha_stage.is_special_alpha
             and not is_face
             and not is_sheer_weave_cup
             and sh.shader_type != 5
-            and samp_min_a >= 64
-            and samp_p50_a <= 185.0
+            and alpha_stage.samp_min_a >= 64
+            and alpha_stage.samp_p50_a <= 185.0
         ):
+            orig_alpha_u8 = alpha_stage.orig_alpha_u8
             t_max = min(mcfg.max_texture_size, 1024)
-            a_img = Image.fromarray(orig_alpha_u8, mode="L")
             th, tw = orig_alpha_u8.shape[:2]
             tw2, th2 = _pow2_fit(tw, th, t_max)
-            if (tw2, th2) != (tw, th):
-                a_res = np.array(a_img.resize((tw2, th2), Image.Resampling.LANCZOS), dtype=np.uint8)
-            else:
-                a_res = orig_alpha_u8
+            a_res = (
+                np.array(Image.fromarray(orig_alpha_u8, mode="L").resize((tw2, th2), Image.Resampling.LANCZOS), dtype=np.uint8)
+                if (tw2, th2) != (tw, th)
+                else orig_alpha_u8
+            )
             nro = np.empty((th2, tw2, 4), dtype=np.uint8)
             if norm_clean_for_translucent is not None:
                 nh, nw = norm_clean_for_translucent.shape[:2]
-                if (nw, nh) != (tw2, th2):
-                    n_res = np.array(
+                n_res = (
+                    np.array(
                         Image.fromarray(norm_clean_for_translucent, mode="RGBA").resize((tw2, th2), Image.Resampling.LANCZOS),
                         dtype=np.uint8,
                     )
-                else:
-                    n_res = norm_clean_for_translucent
+                    if (nw, nh) != (tw2, th2)
+                    else norm_clean_for_translucent
+                )
                 nro[:, :, 0] = n_res[:, :, 0]
                 nro[:, :, 1] = n_res[:, :, 1]
             else:
                 nro[:, :, 0] = 128
                 nro[:, :, 1] = 128
-            nro[:, :, 2] = 64  # Glossy-satin smoky PVC film roughness (~0.25)
+            nro[:, :, 2] = 64
             nro[:, :, 3] = a_res
 
-            raw_rgb = samp_rgb_mean if samp_rgb_mean is not None else (pcol[0] / 255.0, pcol[1] / 255.0, pcol[2] / 255.0)
+            raw_rgb = alpha_stage.samp_rgb_mean if alpha_stage.samp_rgb_mean is not None else (
+                pcol[0] / 255.0, pcol[1] / 255.0, pcol[2] / 255.0
+            )
             rgb_arr = np.array(raw_rgb, dtype=np.float32)
-            # Keep smoky cool slate/charcoal tint visible inside HD2's translucent glass shader
-            # (near-zero BaseColor vanishes; 0.045..0.075 renders crisp cool smoked translucent vinyl!)
             tint_lin = np.power(np.clip(rgb_arr, 0.0, 1.0), 1.5)
             if float(rgb_arr.max()) < 0.32:
                 luma = float(0.299 * tint_lin[0] + 0.587 * tint_lin[1] + 0.114 * tint_lin[2])
@@ -1479,18 +1475,17 @@ class MaterialCompiler:
                 if float(tint_lin.max()) < 0.055:
                     tint_lin = np.array([0.042, 0.058, 0.064], dtype=np.float32)
             elif float(tint_lin.max()) > 0.55:
-                # Subdue neon-bright cyan translucent accents (e.g. `EFR_Glove.t`) so they don't glare
                 tint_lin = tint_lin * 0.50
             base_col = (
                 float(np.clip(tint_lin[0], 0.030, 1.0)),
                 float(np.clip(tint_lin[1], 0.036, 1.0)),
                 float(np.clip(tint_lin[2], 0.040, 1.0)),
             )
-            med_a_01 = max(samp_p50_a / 255.0, 0.25)
+            med_a_01 = max(alpha_stage.samp_p50_a / 255.0, 0.25)
             opacity_base = float(np.clip(0.38 / med_a_01, 0.42, 0.72))
             rough_base = 0.22
             spec_base = 0.30
-            translucent_spec = {
+            spec = {
                 "kind": "translucent",
                 "base_color_rgb": base_col,
                 "opacity_base": opacity_base,
@@ -1498,60 +1493,55 @@ class MaterialCompiler:
                 "specular_base": spec_base,
                 "normal_rough_opacity_rgba": nro,
             }
-            emissive_color_out = None
-            emissive_intensity_out = 0.0
-            glow_stem = None
-            use_uniform_selfillum = False
             diag.append(
-                f"HD2 translucent shader queued (smoky_pvc, p50_a={samp_p50_a:.0f}, "
+                f"HD2 translucent shader queued (smoky_pvc, p50_a={alpha_stage.samp_p50_a:.0f}, "
                 f"opacity_base={opacity_base:.2f}, rough={rough_base:.2f}, spec={spec_base:.2f}, "
                 f"base_color={tuple(round(c, 3) for c in base_col)})"
             )
-        elif (
+            return spec, True, diag
+
+        if (
             sh.has_alpha_test
             and not sh.has_alpha_blend
             and wants_alpha
-            and not is_special_alpha
+            and not alpha_stage.is_special_alpha
             and not is_face
             and sh.shader_type != 5
-            and low_frac >= 0.94
+            and alpha_stage.low_frac >= 0.94
         ):
-            # Ultra-sparse alpha-test cutout decals (>94% transparent, e.g. printed jacket lettering `j2`/`g2`):
-            # Synthesize a true depth-writing, full-RGB, zero-dirt `alphaclip.material` with dilated visible RGB!
+            orig_alpha_u8 = alpha_stage.orig_alpha_u8
             t_max = min(mcfg.max_texture_size, 1024)
             th, tw = orig_alpha_u8.shape[:2]
             tw2, th2 = _pow2_fit(tw, th, t_max)
             a_thr = max(sh.alpha_threshold, 64)
             vis_m = orig_alpha_u8 >= a_thr
             rgb_work = _dilate_visible_rgb(diff_rgba[:, :, :3], vis_m, passes=3)
-
             a_bin = np.where(vis_m, 255, 0).astype(np.uint8)
             if (tw2, th2) != (tw, th):
-                rgb_res = np.array(Image.fromarray(rgb_work, mode="RGB").resize((tw2, th2), Image.Resampling.LANCZOS), dtype=np.uint8)
-                a_res = np.array(Image.fromarray(a_bin, mode="L").resize((tw2, th2), Image.Resampling.BILINEAR), dtype=np.uint8)
+                rgb_res = np.array(
+                    Image.fromarray(rgb_work, mode="RGB").resize((tw2, th2), Image.Resampling.LANCZOS), dtype=np.uint8
+                )
+                a_res = np.array(
+                    Image.fromarray(a_bin, mode="L").resize((tw2, th2), Image.Resampling.BILINEAR), dtype=np.uint8
+                )
                 a_res = np.where(a_res >= 96, 255, 0).astype(np.uint8)
             else:
-                rgb_res = rgb_work
-                a_res = a_bin
+                rgb_res, a_res = rgb_work, a_bin
 
             base_col_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
             base_col_rgba[:, :, :3] = rgb_res
             base_col_rgba[:, :, 3] = 255
 
             opac_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
-            opac_rgba[:, :, 0] = a_res
-            opac_rgba[:, :, 1] = a_res
-            opac_rgba[:, :, 2] = a_res
-            opac_rgba[:, :, 3] = a_res
+            opac_rgba[:, :, :] = a_res[:, :, None]
 
-            # Small 64x64 flat satin normal/roughness map (128,128,255, roughness=110 ~0.43)
             flat_nrm_rgba = np.empty((64, 64, 4), dtype=np.uint8)
             flat_nrm_rgba[:, :, 0] = 128
             flat_nrm_rgba[:, :, 1] = 128
             flat_nrm_rgba[:, :, 2] = 255
             flat_nrm_rgba[:, :, 3] = 110
 
-            translucent_spec = {
+            spec = {
                 "kind": "alphaclip",
                 "base_color_rgba": base_col_rgba,
                 "opacity_mask_rgba": opac_rgba,
@@ -1560,17 +1550,140 @@ class MaterialCompiler:
             }
             diag.append(
                 f"HD2 sparse cutout decal upgraded to full-RGB depth-writing alphaclip "
-                f"(cov={(1.0 - low_frac) * 100:.2f}%, Dirt=0)"
+                f"(cov={(1.0 - alpha_stage.low_frac) * 100:.2f}%, Dirt=0)"
             )
+            return spec, False, diag
 
-        # 9. Build VMT text tailored to HD2ModManager's SourceMaterialConverter & VmtDocument!
+        return None, False, diag
+
+    def compile_shape_material(
+        self,
+        shape: NifShape,
+        role_prefix: str,
+        dedup_extra: object = None,
+    ) -> CompiledMaterial:
+        diag: list[str] = []
+        textures: dict[str, bytes] = {}
+        sh = shape.shader
+
+        # 1-5. Resolve/decode diffuse, bake FaceGen facetint, then hair/skin/vertex-color tints
+        diffuse_stage = self._resolve_diffuse_and_tints(shape, role_prefix, sh)
+        diff_rgba = diffuse_stage.diff_rgba
+        diag.extend(diffuse_stage.diag)
+
+        # 6. Determine alpha mode cleanly from BOTH NiAlphaProperty AND actual alpha pixels
+        alpha_stage = self._resolve_alpha_mode(
+            shape, role_prefix, sh, diff_rgba,
+            is_eye_shape=diffuse_stage.is_eye_shape,
+            is_lash_shape=diffuse_stage.is_lash_shape,
+            is_face=diffuse_stage.is_face,
+        )
+        diff_rgba = alpha_stage.diff_rgba
+        diag.extend(alpha_stage.diag)
+        wants_alpha = alpha_stage.wants_alpha
+
+        # Deduplication cache check before running overlays, VTF packing, and normal stats
+        norm_rel = sh.normal_path
+        is_msn = sh.is_model_space_normal or ("_msn." in norm_rel.lower())
+        is_anime_erin_face = diffuse_stage.is_face and (
+            "erin" in shape.name.lower()
+            or "erin" in (norm_rel or "").lower()
+            or "erin" in (sh.diffuse_path or "").lower()
+            or self.use_erin_skin
+        )
+        norm_path_resolved = self.vfs.resolve(norm_rel) if norm_rel else None
+        glow_path_resolved = self.vfs.resolve(sh.glow_or_sk_path) if sh.glow_or_sk_path else None
+        dedup_key, can_dedup = self._build_material_dedup_key(
+            sh,
+            diffuse_stage,
+            alpha_stage,
+            is_msn=is_msn,
+            is_anime_erin_face=is_anime_erin_face,
+            norm_path_resolved=norm_path_resolved,
+            glow_path_resolved=glow_path_resolved,
+            dedup_extra=dedup_extra,
+        )
+        if can_dedup:
+            cached_cm = self._compiled_cache.get(dedup_key)
+            if cached_cm is not None:
+                return cached_cm
+
+        mat_name = self._unique_name(f"{role_prefix}_{shape.name}")
+        is_translucent_net = shape.name.endswith("__net") or any(
+            isinstance(ov, dict) and ov.get("kind") == "translucent_net" for ov in (sh.emissive_overlays or [])
+        )
+        is_sheer_weave_cup = shape.name.endswith("__sheer")
+
+        # 6B. Composite merged coplanar decal / emissive overlays
+        overlay_stage = self._composite_coplanar_overlays(
+            sh, diff_rgba,
+            is_eye_shape=diffuse_stage.is_eye_shape,
+            wants_alpha=wants_alpha,
+            is_translucent_net=is_translucent_net,
+        )
+        diff_rgba = overlay_stage.diff_rgba
+        diag.extend(overlay_stage.diag)
+
+        synth_weave_norm: np.ndarray | None = None
+        if is_sheer_weave_cup:
+            diff_rgba = np.full((64, 64, 4), [10, 11, 13, 255], dtype=np.uint8)
+            synth_weave_norm = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
+            wants_alpha = False
+            diag.append("synthesized smooth glossy black latex PBR for uniform sheer cup (zero pattern)")
+
+        vis = diff_rgba[:, :, 3] > 32
+        pcol = tuple(int(x) for x in diff_rgba[vis, :3].mean(axis=0)) if np.any(vis) else (180, 180, 180)
+        diff_stem = f"{mat_name}_d"
+        textures[diff_stem] = encode_vtf_rgba8888(diff_rgba)
+
+        # 7. Tangent-space normal map (or face MSN->TSN)
+        normal_stage = self._resolve_normal_map(
+            shape, mat_name, textures,
+            norm_rel=norm_rel,
+            norm_path_resolved=norm_path_resolved,
+            is_msn=is_msn,
+            is_face=diffuse_stage.is_face,
+            is_anime_erin_face=is_anime_erin_face,
+            is_lash_shape=diffuse_stage.is_lash_shape,
+            is_eye_shape=diffuse_stage.is_eye_shape,
+            synth_weave_norm=synth_weave_norm,
+        )
+        diag.extend(normal_stage.diag)
+
+        # 8. Emissive / glow map / merged coplanar glow accents
+        emissive_stage = self._resolve_emissive_stage(
+            sh, mat_name, textures,
+            glow_path_resolved=glow_path_resolved,
+            is_eye_shape=diffuse_stage.is_eye_shape,
+            wants_alpha=wants_alpha,
+            pcol=pcol,
+            overlay_stage=overlay_stage,
+        )
+        diag.extend(emissive_stage.diag)
+
+        # 8B. Custom HD2 shader upgrades (glossy latex, patterned mesh net, translucent PVC, sparse cutout decals)
+        translucent_spec, clears_emissive, custom_diag = self._build_custom_hd2_shader_spec(
+            sh, diff_rgba, diffuse_stage.diff_path, alpha_stage, normal_stage.norm_clean_for_translucent,
+            is_face=diffuse_stage.is_face,
+            is_sheer_weave_cup=is_sheer_weave_cup,
+            is_translucent_net=is_translucent_net,
+            wants_alpha=wants_alpha,
+            pcol=pcol,
+        )
+        diag.extend(custom_diag)
+        glow_stem = None if clears_emissive else emissive_stage.glow_stem
+        use_uniform_selfillum = False if clears_emissive else emissive_stage.use_uniform_selfillum
+        emissive_color_out = None if clears_emissive else emissive_stage.emissive_color_out
+        emissive_intensity_out = 0.0 if clears_emissive else emissive_stage.emissive_intensity_out
+
+        # 9. Build VMT text
         vmt_text = self._build_vmt_text(
             diff_stem=diff_stem,
-            bump_stem=bump_stem,
+            bump_stem=normal_stage.bump_stem,
             glow_stem=glow_stem,
             wants_alpha=wants_alpha,
-            alpha_ref=alpha_ref,
-            is_semi_transparent=is_semi_transparent,
+            alpha_ref=alpha_stage.alpha_ref,
+            is_semi_transparent=alpha_stage.is_semi_transparent,
             is_double_sided=sh.is_double_sided,
             use_uniform_selfillum=use_uniform_selfillum,
         )

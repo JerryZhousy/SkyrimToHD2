@@ -158,6 +158,12 @@ def _render_panel(
     # 2. Small/medium triangles (2 <= area_bb <= 256): chunked vectorized barycentric scan
     med = np.flatnonzero((area_bb >= 2) & (area_bb <= 256))
     if len(med) > 0:
+        x0_f = x0.astype(np.float32)
+        y0_f = y0.astype(np.float32)
+        x1_f = x1.astype(np.float32)
+        y1_f = y1.astype(np.float32)
+        x2_f = x2.astype(np.float32)
+        y2_f = y2.astype(np.float32)
         chunk = 16384
         for s_idx in range(0, len(med), chunk):
             sub = med[s_idx : s_idx + chunk]
@@ -171,9 +177,9 @@ def _render_panel(
 
             sx = px_s.astype(np.float32) + np.float32(0.5)
             sy = py_s.astype(np.float32) + np.float32(0.5)
-            ax, ay = x0[rep_t].astype(np.float32), y0[rep_t].astype(np.float32)
-            bx, by = x1[rep_t].astype(np.float32), y1[rep_t].astype(np.float32)
-            cx_, cy_ = x2[rep_t].astype(np.float32), y2[rep_t].astype(np.float32)
+            ax, ay = x0_f[rep_t], y0_f[rep_t]
+            bx, by = x1_f[rep_t], y1_f[rep_t]
+            cx_, cy_ = x2_f[rep_t], y2_f[rep_t]
             denom = (by - cy_) * (ax - cx_) + (cx_ - bx) * (ay - cy_)
             ok_d = np.abs(denom) > 1e-6
             safe_d = np.where(ok_d, denom, np.float32(1.0))
@@ -182,29 +188,44 @@ def _render_panel(
             w2 = np.float32(1.0) - w0 - w1
             inside = ok_d & (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
             if np.any(inside):
+                rt_in = rep_t[inside]
                 pidx = py_s[inside] * width + px_s[inside]
-                zv = w0[inside] * z0[rep_t[inside]] + w1[inside] * z1[rep_t[inside]] + w2[inside] * z2[rep_t[inside]]
-                _emit(pidx, zv, rep_t[inside])
+                zv = w0[inside] * z0[rt_in] + w1[inside] * z1[rt_in] + w2[inside] * z2[rt_in]
+                _emit(pidx, zv, rt_in)
 
-    # 3. Large triangles (area_bb > 256): exact per-triangle NumPy bounding-box scan
+    # 3. Large triangles (area_bb > 256): separable float32 barycentric scan with direct 2D Z-buffer max
     big = np.flatnonzero(area_bb > 256)
-    for ti in big:
-        ax, ay, bx, by, cx_, cy_ = x0[ti], y0[ti], x1[ti], y1[ti], x2[ti], y2[ti]
-        denom = (by - cy_) * (ax - cx_) + (cx_ - bx) * (ay - cy_)
-        if abs(denom) < 1e-8:
-            continue
-        xs = np.arange(ix0[ti], ix1[ti] + 1, dtype=np.float64)[None, :] + 0.5
-        ys = np.arange(iy0[ti], iy1[ti] + 1, dtype=np.float64)[:, None] + 0.5
-        inv_d = 1.0 / denom
-        w0 = ((by - cy_) * (xs - cx_) + (cx_ - bx) * (ys - cy_)) * inv_d
-        w1 = ((cy_ - ay) * (xs - cx_) + (ax - cx_) * (ys - cy_)) * inv_d
-        w2 = 1.0 - w0 - w1
-        m = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
-        if np.any(m):
-            iy_g, ix_g = np.nonzero(m)
-            pidx = (iy0[ti] + iy_g) * width + (ix0[ti] + ix_g)
-            zv = w0[m] * z0[ti] + w1[m] * z1[ti] + w2[m] * z2[ti]
-            _emit(pidx, zv, np.full(len(pidx), ti, dtype=np.int64))
+    if len(big) > 0:
+        packed_2d = packed.reshape(height, width)
+        inv_zspan_scale = np.float64(4294967290.0 / zspan)
+        for ti in big:
+            ax, ay = float(x0[ti]), float(y0[ti])
+            bx, by = float(x1[ti]), float(y1[ti])
+            cx_, cy_ = float(x2[ti]), float(y2[ti])
+            denom = (by - cy_) * (ax - cx_) + (cx_ - bx) * (ay - cy_)
+            if abs(denom) < 1e-8:
+                continue
+            x_start, x_end = int(ix0[ti]), int(ix1[ti]) + 1
+            y_start, y_end = int(iy0[ti]), int(iy1[ti]) + 1
+            xs = np.arange(x_start, x_end, dtype=np.float32) + np.float32(0.5)
+            ys = np.arange(y_start, y_end, dtype=np.float32) + np.float32(0.5)
+            inv_d = 1.0 / denom
+            dx_c = xs - np.float32(cx_)
+            dy_c = ys - np.float32(cy_)
+            w0 = (np.float32((by - cy_) * inv_d) * dx_c)[None, :] + (np.float32((cx_ - bx) * inv_d) * dy_c)[:, None]
+            w1 = (np.float32((cy_ - ay) * inv_d) * dx_c)[None, :] + (np.float32((ax - cx_) * inv_d) * dy_c)[:, None]
+            w2 = np.float32(1.0) - w0 - w1
+            m = (w0 >= np.float32(-1e-4)) & (w1 >= np.float32(-1e-4)) & (w2 >= np.float32(-1e-4))
+            if np.any(m):
+                zv = w0 * np.float32(z0[ti]) + w1 * np.float32(z1[ti]) + w2 * np.float32(z2[ti])
+                zu = np.clip(
+                    np.rint((zv.astype(np.float64) - zmin) * inv_zspan_scale) + 1.0,
+                    1.0,
+                    4294967294.0,
+                ).astype(np.uint64)
+                keys = np.where(m, (zu << np.uint64(32)) | np.uint64(int(ti)), np.uint64(0))
+                sub_pack = packed_2d[y_start:y_end, x_start:x_end]
+                np.maximum(sub_pack, keys, out=sub_pack)
 
     fb = np.full((height * width, 3), (28, 32, 40), dtype=np.uint8)
     hit = packed > 0

@@ -7,6 +7,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import re
+from typing import Callable
 import numpy as np
 
 from .config import RigConfig
@@ -492,8 +494,9 @@ def smooth_armpit_weight_cliffs(
     t_w = np.sum(np.where(valid & torso_b[safe_bi], bw, 0.0), axis=1)
 
     # Weld vertices across UV seams (0.05 Skyrim units ~ 0.7 mm) so UV seam partners smooth identically
-    q = np.round(shape.vertices * 20.0).astype(np.int64)
-    _, inv = np.unique(q, axis=0, return_inverse=True)
+    q = np.ascontiguousarray(np.round(shape.vertices * 20.0), dtype=np.int64)
+    q_view = q.view(np.dtype((np.void, q.dtype.itemsize * 3))).ravel()
+    _, inv = np.unique(q_view, return_inverse=True)
     nu = int(inv.max()) + 1
     u_l = np.zeros(nu, dtype=np.float64)
     u_r = np.zeros(nu, dtype=np.float64)
@@ -795,39 +798,14 @@ class RetargetedPart:
     source_shape: NifShape | None = None
 
 
-def build_source_rig_and_retarget(
-    shapes: list[tuple[NifShape, str, bool]],  # (shape, material_key, toggleable)
+def _select_topological_jiggle_bones(
+    shapes: list[tuple[NifShape, str, bool]],
     skel: SkyrimSkeleton,
     cfg: RigConfig,
-    extra_bone_world: dict[str, np.ndarray] | None = None,
-    extra_bone_parents: dict[str, str | None] | None = None,
-) -> tuple[list[SourceBoneSpec], list[RetargetedPart], dict[str, str]]:
-    """Repose all assembled Skyrim shapes from Skyrim A-pose -> ValveBiped T-pose,
-    map weights to ValveBiped + optional HDT-SMP jigglebones, and convert to Source space.
-    """
-    scale = cfg.uniform_scale if cfg.uniform_scale > 0 else SKYRIM_TO_SOURCE_INCHES
-    deforms = compute_tpose_deforms(skel, cfg)
-
-    # Propagate Skyrim deform matrices down to every child bone in skeleton (including SMP hair/skirt/sleeve chains!)
-    full_deforms: dict[str, np.ndarray] = {}
-
-    def get_deform(bname: str) -> np.ndarray:
-        if bname in full_deforms:
-            return full_deforms[bname]
-        if bname in deforms:
-            full_deforms[bname] = deforms[bname]
-            return deforms[bname]
-        p = skel.parent_names.get(bname)
-        if p is None and extra_bone_parents:
-            p = extra_bone_parents.get(bname)
-        if p is not None:
-            dm = get_deform(p)
-        else:
-            dm = np.eye(4, dtype=np.float64)
-        full_deforms[bname] = dm
-        return dm
-
-    # 1. Discover weighted extra jigglebone candidates across all shapes
+    extra_bone_world: dict[str, np.ndarray] | None,
+    extra_bone_parents: dict[str, str | None] | None,
+) -> tuple[list[str], dict[str, np.ndarray]]:
+    """Discover weighted HDT-SMP jigglebone candidates and sort them topologically."""
     jiggle_vert_counts: dict[str, int] = {}
     jiggle_positions: dict[str, np.ndarray] = {}
     for shape, _mkey, _tog in shapes:
@@ -835,7 +813,8 @@ def build_source_rig_and_retarget(
             if not _is_jiggle_candidate(bname):
                 continue
             mask = (shape.bone_indices == bi) & (shape.bone_weights > 0.05)
-            cnt = int(np.any(mask, axis=1).sum())
+            v_mask = np.any(mask, axis=1)
+            cnt = int(v_mask.sum())
             if cnt > 0:
                 jiggle_vert_counts[bname] = jiggle_vert_counts.get(bname, 0) + cnt
                 if bname not in jiggle_positions:
@@ -845,21 +824,13 @@ def build_source_rig_and_retarget(
                         if float(np.linalg.norm(cand)) > 1.0:
                             p_sk = cand
                     if p_sk is None or float(np.linalg.norm(p_sk)) < 1.0:
-                        # Estimate bone pivot from weighted vertex centroid
-                        v_mask = np.any(mask, axis=1)
                         p_sk = shape.vertices[v_mask].mean(axis=0)
                     jiggle_positions[bname] = p_sk
 
     selected_jiggle: list[str] = []
     if cfg.export_jigglebones and cfg.jiggle_max_bones > 0 and jiggle_vert_counts:
-        # Keep top N jiggle bones by weighted vertex count, plus their intermediate non-Valve ancestors
         ranked = sorted(jiggle_vert_counts.keys(), key=lambda b: jiggle_vert_counts[b], reverse=True)
-        chosen_set: set[str] = set()
-        for bn in ranked:
-            if len(chosen_set) >= cfg.jiggle_max_bones:
-                break
-            chosen_set.add(bn)
-        # Topological sort of chosen jiggle bones (parent before child)
+        chosen_set: set[str] = set(ranked[:cfg.jiggle_max_bones])
         remaining = set(chosen_set)
         while remaining:
             progressed = False
@@ -870,13 +841,56 @@ def build_source_rig_and_retarget(
                     remaining.remove(bn)
                     progressed = True
             if not progressed:
-                # Cycle fallback
                 bn = sorted(remaining)[0]
                 selected_jiggle.append(bn)
                 remaining.remove(bn)
 
-    # 2. Build ValveBiped bone positions in posed Skyrim space -> Source space (inches)
-    # Reverse lookup primary Skyrim bone for each ValveBiped bone
+    return selected_jiggle, jiggle_positions
+
+
+def _warp_arm_point(pt: np.ndarray, prm: dict[str, float]) -> np.ndarray:
+    """Apply smooth piecewise-linear Ramune arm proportion warp to a single 3D point."""
+    sg = prm["sgn"]
+    ax = float(sg * pt[0])
+    xa, xso, xeo, xho = prm["x_anchor"], prm["x_sh_old"], prm["x_el_old"], prm["x_ha_old"]
+    xsn, xen, xhn = prm["x_sh_new"], prm["x_el_new"], prm["x_ha_new"]
+    if ax <= xa:
+        ax_n = ax
+        ft = 0.0
+    elif ax <= xso:
+        u = (ax - xa) / max(xso - xa, 1e-6)
+        ax_n = xa + u * (xsn - xa)
+        ft = u * u * (3.0 - 2.0 * u)
+    elif ax <= xeo:
+        u = (ax - xso) / max(xeo - xso, 1e-6)
+        ax_n = xsn + u * (xen - xsn)
+        ft = 1.0
+    elif ax <= xho:
+        u = (ax - xeo) / max(xho - xeo, 1e-6)
+        ax_n = xen + u * (xhn - xen)
+        ft = 1.0
+    else:
+        ax_n = ax + (xhn - xho)
+        ft = 1.0
+    return np.array([sg * ax_n, pt[1] + prm["dy"] * ft, pt[2] + prm["dz"] * ft], dtype=np.float64)
+
+
+def _build_valve_and_jiggle_bone_specs(
+    skel: SkyrimSkeleton,
+    cfg: RigConfig,
+    scale: float,
+    get_deform: Callable[[str], np.ndarray],
+    selected_jiggle: list[str],
+    jiggle_positions: dict[str, np.ndarray],
+    extra_bone_parents: dict[str, str | None] | None,
+) -> tuple[
+    list[SourceBoneSpec],
+    dict[str, int],
+    dict[str, int],
+    dict[str, np.ndarray],
+    dict[str, dict[str, float]],
+]:
+    """Build canonical ValveBiped + optional jiggle SourceBoneSpec hierarchy in Source space."""
     valve_to_skyrim_primary: dict[str, str] = {
         "ValveBiped.Bip01_Pelvis": "NPC Pelvis [Pelv]",
         "ValveBiped.Bip01_Spine": "NPC Spine [Spn0]",
@@ -925,10 +939,7 @@ def build_source_rig_and_retarget(
     nk = posed_valve_pos_src["ValveBiped.Bip01_Neck1"]
     posed_valve_pos_src["ValveBiped.Bip01_Spine4"] = s2 + 0.65 * (nk - s2)
 
-    # Optional: align Source T-pose shoulder & upper/forearm ratios to Ramune/L4D2 gold standard!
-    # In Skyrim, L_UpperArm sits 53% wider (nx=0.113 vs 0.074), 2.5 in further back (y=+2.94 vs +0.50),
-    # 23% longer (0.200 vs 0.163), while Forearm is 15% shorter (0.140 vs 0.164) — causing vpk2patch's
-    # ArmScratchPose to accordion-crush upper jacket sleeves and over-stretch forearms!
+    # Optional: align Source T-pose shoulder & upper/forearm ratios to Ramune/L4D2 gold standard
     arm_warp_params: dict[str, dict[str, float]] = {}
     if cfg.repose_to_tpose and cfg.align_arms_to_ramune:
         hz = float(posed_valve_pos_src["ValveBiped.Bip01_Head1"][2])
@@ -948,7 +959,6 @@ def build_source_rig_and_retarget(
             y_sh_old = float(p_ua[1])
             z_sh_old = float(p_ua[2])
 
-            # Gold-standard Ramune proportions (nx=0.080, UpperArm=0.165, Forearm=0.162, nz=0.905)
             x_sh_new = 0.080 * span
             x_el_new = x_sh_new + 0.165 * span
             x_ha_new = x_el_new + 0.162 * span
@@ -968,33 +978,6 @@ def build_source_rig_and_retarget(
                 "dz": z_sh_new - z_sh_old,
             }
 
-            def _warp_arm_pt(pt: np.ndarray, prm: dict[str, float]) -> np.ndarray:
-                sg = prm["sgn"]
-                ax = float(sg * pt[0])
-                xa, xso, xeo, xho = prm["x_anchor"], prm["x_sh_old"], prm["x_el_old"], prm["x_ha_old"]
-                xsn, xen, xhn = prm["x_sh_new"], prm["x_el_new"], prm["x_ha_new"]
-                if ax <= xa:
-                    ax_n = ax
-                    ft = 0.0
-                elif ax <= xso:
-                    u = (ax - xa) / max(xso - xa, 1e-6)
-                    ax_n = xa + u * (xsn - xa)
-                    ft = u * u * (3.0 - 2.0 * u)
-                elif ax <= xeo:
-                    u = (ax - xso) / max(xeo - xso, 1e-6)
-                    ax_n = xsn + u * (xen - xsn)
-                    ft = 1.0
-                elif ax <= xho:
-                    u = (ax - xeo) / max(xho - xeo, 1e-6)
-                    ax_n = xen + u * (xhn - xen)
-                    ft = 1.0
-                else:
-                    # Rigid shift past wrist -> hand & fingers keep exact undistorted shape!
-                    ax_n = ax + (xhn - xho)
-                    ft = 1.0
-                return np.array([sg * ax_n, pt[1] + prm["dy"] * ft, pt[2] + prm["dz"] * ft], dtype=np.float64)
-
-            # Warp UpperArm, Forearm, Hand, and all 15 finger joints cleanly
             arm_bone_keys = [
                 f"ValveBiped.Bip01_{side}_UpperArm",
                 f"ValveBiped.Bip01_{side}_Forearm",
@@ -1006,14 +989,12 @@ def build_source_rig_and_retarget(
                     arm_bone_keys.append(f"ValveBiped.Bip01_{side}_Finger{fi}{suf}")
             for bk in arm_bone_keys:
                 if bk in posed_valve_pos_src:
-                    posed_valve_pos_src[bk] = _warp_arm_pt(posed_valve_pos_src[bk], arm_warp_params[side])
+                    posed_valve_pos_src[bk] = _warp_arm_point(posed_valve_pos_src[bk], arm_warp_params[side])
 
-            # Co-planar Clavicle right at half shoulder width (matching Ramune!)
             posed_valve_pos_src[f"ValveBiped.Bip01_{side}_Clavicle"] = np.array(
                 [sgn * 0.50 * x_sh_new, y_sh_new, z_sh_new], dtype=np.float64
             )
 
-    # Build child map for ValveBiped to orient bone +X toward primary child
     vb_child_hint: dict[str, str] = {
         "ValveBiped.Bip01_Pelvis": "ValveBiped.Bip01_Spine",
         "ValveBiped.Bip01_Spine": "ValveBiped.Bip01_Spine1",
@@ -1054,20 +1035,22 @@ def build_source_rig_and_retarget(
             axis_x = orig - posed_valve_pos_src[parent_name]
         else:
             axis_x = np.array([0.0, 0.0, 1.0])
-        hint_z = np.array([0.0, 0.0, 1.0]) if ("Arm" in vb_name or "Hand" in vb_name or "Finger" in vb_name or "Clavicle" in vb_name) else np.array([0.0, -1.0, 0.0])
+        hint_z = (
+            np.array([0.0, 0.0, 1.0])
+            if ("Arm" in vb_name or "Hand" in vb_name or "Finger" in vb_name or "Clavicle" in vb_name)
+            else np.array([0.0, -1.0, 0.0])
+        )
         wbind = _make_bone_world_mat(orig, axis_x, hint_z)
         bone_name_to_idx[vb_name] = len(bone_specs)
         bone_specs.append(SourceBoneSpec(name=vb_name, parent_idx=p_idx, world_bind=wbind, is_jiggle=False))
 
-    # Append selected jiggle bones cleanly (Sanitized ASCII names for SourceModelReader.IsPlausibleBoneName!)
-    # Also chain sequentially numbered sibling SMP bones (e.g. Ponytail_1 -> Ponytail_2 -> Ponytail_4 -> Ponytail_5)
-    # when the source NIF flattened them directly under their anchor bone!
-    import re
+    # Append selected jiggle bones cleanly and chain sequentially numbered flattened sibling SMP bones
+    selected_jiggle_set = set(selected_jiggle)
     inferred_parent: dict[str, str] = {}
     sib_groups: dict[tuple[str, str], list[tuple[int, str]]] = {}
     for jb_raw in selected_jiggle:
         p_raw = skel.parent_names.get(jb_raw) or (extra_bone_parents.get(jb_raw) if extra_bone_parents else None)
-        if p_raw in selected_jiggle:
+        if p_raw in selected_jiggle_set:
             continue
         m = re.match(r"^(.*?)[_\-.]?(\d+)$", jb_raw)
         if m:
@@ -1079,7 +1062,6 @@ def build_source_rig_and_retarget(
             for k in range(1, len(items)):
                 inferred_parent[items[k][1]] = items[k - 1][1]
 
-    # Re-sort selected_jiggle topologically respecting inferred sequential chain parents
     ordered_jiggle: list[str] = []
     rem_j = set(selected_jiggle)
     while rem_j:
@@ -1127,159 +1109,235 @@ def build_source_rig_and_retarget(
             jiggle_yaw_limit=cfg.jiggle_yaw_limit,
         ))
 
-    # 3. Repose each shape via DQS (or LBS) on Skyrim skeleton, then remap weights to SourceBoneSpec (top-3 weights)
-    bone_map_report: dict[str, str] = {}
-    out_parts: list[RetargetedPart] = []
+    return bone_specs, bone_name_to_idx, jiggle_src_map, posed_valve_pos_src, arm_warp_params
 
-    for shape, mkey, toggleable in shapes:
-        n_v = len(shape.vertices)
-        # Step 3a: Repose vertices & normals in Skyrim space using full Skyrim bone deform matrices (WITH twist bones!)
-        if shape.bone_names:
-            shape_deforms = np.array([get_deform(bn) for bn in shape.bone_names], dtype=np.float64)
-            if cfg.use_dqs:
-                v_posed, n_posed = _dqs_skin(shape.vertices, shape.normals, shape.bone_indices, shape.bone_weights, shape_deforms)
-            else:
-                v_posed, n_posed = _lbs_skin(shape.vertices, shape.normals, shape.bone_indices, shape.bone_weights, shape_deforms)
+
+def _build_arm_lut_by_side(
+    arm_warp_params: dict[str, dict[str, float]],
+    bone_name_to_idx: dict[str, int],
+) -> dict[str, np.ndarray]:
+    """Precompute 256-entry boolean lookup tables for arm bone membership per side."""
+    luts: dict[str, np.ndarray] = {}
+    for side in arm_warp_params:
+        lut = np.zeros(256, dtype=bool)
+        for base in ("Clavicle", "UpperArm", "Forearm", "Hand"):
+            idx = bone_name_to_idx[f"ValveBiped.Bip01_{side}_{base}"]
+            if 0 <= idx < 256:
+                lut[idx] = True
+        for fi in range(5):
+            for ji in range(3):
+                suf = "" if ji == 0 else str(ji)
+                idx = bone_name_to_idx[f"ValveBiped.Bip01_{side}_Finger{fi}{suf}"]
+                if 0 <= idx < 256:
+                    lut[idx] = True
+        luts[side] = lut
+    return luts
+
+
+def _retarget_single_shape_to_source(
+    shape: NifShape,
+    mkey: str,
+    toggleable: bool,
+    skel: SkyrimSkeleton,
+    cfg: RigConfig,
+    scale: float,
+    get_deform: Callable[[str], np.ndarray],
+    bone_specs: list[SourceBoneSpec],
+    bone_name_to_idx: dict[str, int],
+    jiggle_src_map: dict[str, int],
+    posed_valve_pos_src: dict[str, np.ndarray],
+    arm_warp_params: dict[str, dict[str, float]],
+    arm_lut_by_side: dict[str, np.ndarray],
+    extra_bone_parents: dict[str, str | None] | None,
+    bone_map_report: dict[str, str],
+) -> RetargetedPart:
+    """Repose a single Skyrim NifShape, remap its weights to top-3 Source bones, and apply arm warp."""
+    n_v = len(shape.vertices)
+    if shape.bone_names:
+        shape_deforms = np.array([get_deform(bn) for bn in shape.bone_names], dtype=np.float64)
+        if cfg.use_dqs:
+            v_posed, n_posed = _dqs_skin(shape.vertices, shape.normals, shape.bone_indices, shape.bone_weights, shape_deforms)
         else:
-            v_posed = shape.vertices.copy()
-            n_posed = shape.normals.copy()
+            v_posed, n_posed = _lbs_skin(shape.vertices, shape.normals, shape.bone_indices, shape.bone_weights, shape_deforms)
+    else:
+        v_posed = shape.vertices.copy()
+        n_posed = shape.normals.copy()
 
-        # Step 3b: Convert Skyrim space (+X right, +Y front, +Z up) -> Source L4D2 space (+X left, -Y front, +Z up, inches)
-        v_src = np.empty_like(v_posed)
-        v_src[:, 0] = -v_posed[:, 0] * scale
-        v_src[:, 1] = -v_posed[:, 1] * scale
-        v_src[:, 2] = v_posed[:, 2] * scale
+    # Convert Skyrim space (+X right, +Y front, +Z up) -> Source L4D2 space (+X left, -Y front, +Z up, inches)
+    v_src = np.empty_like(v_posed)
+    v_src[:, 0] = -v_posed[:, 0] * scale
+    v_src[:, 1] = -v_posed[:, 1] * scale
+    v_src[:, 2] = v_posed[:, 2] * scale
 
-        n_src = np.empty_like(n_posed)
-        n_src[:, 0] = -n_posed[:, 0]
-        n_src[:, 1] = -n_posed[:, 1]
-        n_src[:, 2] = n_posed[:, 2]
+    n_src = np.empty_like(n_posed)
+    n_src[:, 0] = -n_posed[:, 0]
+    n_src[:, 1] = -n_posed[:, 1]
+    n_src[:, 2] = n_posed[:, 2]
 
-        # Step 3c: Map shape local bone indices -> SourceBoneSpec indices, merging duplicate targets (e.g. twist bones!)
-        local_to_src: list[int] = []
-        for bn in shape.bone_names:
-            if bn in jiggle_src_map:
-                s_idx = jiggle_src_map[bn]
-                bone_map_report[bn] = f"{bone_specs[s_idx].name} [jiggle]"
-            else:
-                vb = skel.find_valve_ancestor(bn, extra_bone_parents)
-                s_idx = bone_name_to_idx[vb]
-                bone_map_report[bn] = vb
-            local_to_src.append(s_idx)
+    local_to_src: list[int] = []
+    for bn in shape.bone_names:
+        if bn in jiggle_src_map:
+            s_idx = jiggle_src_map[bn]
+            bone_map_report[bn] = f"{bone_specs[s_idx].name} [jiggle]"
+        else:
+            vb = skel.find_valve_ancestor(bn, extra_bone_parents)
+            s_idx = bone_name_to_idx[vb]
+            bone_map_report[bn] = vb
+        local_to_src.append(s_idx)
 
-        out_bi = np.zeros((n_v, 3), dtype=np.uint8)
-        out_bw = np.zeros((n_v, 3), dtype=np.float32)
+    out_bi = np.zeros((n_v, 3), dtype=np.uint8)
+    out_bw = np.zeros((n_v, 3), dtype=np.float32)
 
-        if local_to_src:
-            map_arr = np.array(local_to_src, dtype=np.int32)
-            raw_bi = shape.bone_indices
-            raw_bw = shape.bone_weights
-            # Vectorized merge of up to 4 influences into top-3 Source bones
-            mapped_bi = np.where((raw_bi >= 0) & (raw_bi < len(map_arr)), map_arr[np.clip(raw_bi, 0, len(map_arr) - 1)], -1)
-            mapped_bw = np.where(mapped_bi >= 0, raw_bw, 0.0)
-            # Collapse duplicate bone ids across the 4 slots (e.g. Forearm + ForearmTwist1 -> both map to L_Forearm)
-            for s1 in range(4):
-                for s2 in range(s1 + 1, 4):
-                    dup = (mapped_bi[:, s1] >= 0) & (mapped_bi[:, s1] == mapped_bi[:, s2])
-                    if np.any(dup):
-                        mapped_bw[dup, s1] += mapped_bw[dup, s2]
-                        mapped_bw[dup, s2] = 0.0
-                        mapped_bi[dup, s2] = -1
-            # Sort descending by weight and keep top 3 (Source VVD stores 3 weights per vertex)
-            order = np.argsort(-mapped_bw, axis=1)[:, :3]
-            rows = np.arange(n_v)[:, None]
-            top_bi = mapped_bi[rows, order]
-            top_bw = mapped_bw[rows, order]
+    if local_to_src:
+        map_arr = np.array(local_to_src, dtype=np.int32)
+        raw_bi = shape.bone_indices
+        raw_bw = shape.bone_weights
+        mapped_bi = np.where((raw_bi >= 0) & (raw_bi < len(map_arr)), map_arr[np.clip(raw_bi, 0, len(map_arr) - 1)], -1)
+        mapped_bw = np.where(mapped_bi >= 0, raw_bw, 0.0)
+        for s1 in range(4):
+            for s2 in range(s1 + 1, 4):
+                dup = (mapped_bi[:, s1] >= 0) & (mapped_bi[:, s1] == mapped_bi[:, s2])
+                if np.any(dup):
+                    mapped_bw[dup, s1] += mapped_bw[dup, s2]
+                    mapped_bw[dup, s2] = 0.0
+                    mapped_bi[dup, s2] = -1
+        order = np.argsort(-mapped_bw, axis=1)[:, :3]
+        rows = np.arange(n_v)[:, None]
+        top_bi = mapped_bi[rows, order]
+        top_bw = mapped_bw[rows, order]
+        wsum = top_bw.sum(axis=1, keepdims=True)
+        unw = wsum[:, 0] < 1e-6
+        if np.any(unw):
+            head_idx = bone_name_to_idx["ValveBiped.Bip01_Head1"]
+            pelvis_idx = bone_name_to_idx["ValveBiped.Bip01_Pelvis"]
+            head_z = posed_valve_pos_src["ValveBiped.Bip01_Neck1"][2]
+            fb = np.where(v_src[unw, 2] >= head_z - 1.5, head_idx, pelvis_idx)
+            top_bi[unw, 0] = fb
+            top_bw[unw, 0] = 1.0
+            top_bi[unw, 1:] = 0
+            top_bw[unw, 1:] = 0.0
             wsum = top_bw.sum(axis=1, keepdims=True)
-            # Fallback unweighted vertices -> Pelvis (or Head if high Z)
-            unw = wsum[:, 0] < 1e-6
-            if np.any(unw):
-                head_idx = bone_name_to_idx["ValveBiped.Bip01_Head1"]
-                pelvis_idx = bone_name_to_idx["ValveBiped.Bip01_Pelvis"]
-                head_z = posed_valve_pos_src["ValveBiped.Bip01_Neck1"][2]
-                fb = np.where(v_src[unw, 2] >= head_z - 1.5, head_idx, pelvis_idx)
-                top_bi[unw, 0] = fb
-                top_bw[unw, 0] = 1.0
-                top_bi[unw, 1:] = 0
-                top_bw[unw, 1:] = 0.0
-                wsum = top_bw.sum(axis=1, keepdims=True)
-            top_bw = top_bw / np.maximum(wsum, 1e-6)
-            out_bi = np.clip(np.where(top_bw > 1e-6, top_bi, 0), 0, 255).astype(np.uint8)
-            out_bw = top_bw.astype(np.float32)
-        else:
-            out_bi[:, 0] = bone_name_to_idx["ValveBiped.Bip01_Pelvis"]
-            out_bw[:, 0] = 1.0
+        top_bw = top_bw / np.maximum(wsum, 1e-6)
+        out_bi = np.clip(np.where(top_bw > 1e-6, top_bi, 0), 0, 255).astype(np.uint8)
+        out_bw = top_bw.astype(np.float32)
+    else:
+        out_bi[:, 0] = bone_name_to_idx["ValveBiped.Bip01_Pelvis"]
+        out_bw[:, 0] = 1.0
 
-        # Apply the exact same smooth Ramune arm proportion warp to arm-weighted vertices!
-        if arm_warp_params:
-            for side, prm in arm_warp_params.items():
-                arm_ids = {
-                    bone_name_to_idx[f"ValveBiped.Bip01_{side}_Clavicle"],
-                    bone_name_to_idx[f"ValveBiped.Bip01_{side}_UpperArm"],
-                    bone_name_to_idx[f"ValveBiped.Bip01_{side}_Forearm"],
-                    bone_name_to_idx[f"ValveBiped.Bip01_{side}_Hand"],
-                }
-                for fi in range(5):
-                    for ji in range(3):
-                        suf = "" if ji == 0 else str(ji)
-                        arm_ids.add(bone_name_to_idx[f"ValveBiped.Bip01_{side}_Finger{fi}{suf}"])
-                arm_w = np.zeros(n_v, dtype=np.float64)
-                for sl in range(3):
-                    is_arm = np.isin(out_bi[:, sl], list(arm_ids))
-                    arm_w += np.where(is_arm, out_bw[:, sl], 0.0)
-                mask = arm_w > 1e-4
-                if not np.any(mask):
-                    continue
-                sg = prm["sgn"]
-                xa, xso, xeo, xho = prm["x_anchor"], prm["x_sh_old"], prm["x_el_old"], prm["x_ha_old"]
-                xsn, xen, xhn = prm["x_sh_new"], prm["x_el_new"], prm["x_ha_new"]
-                ax = sg * v_src[mask, 0]
-                ax_n = np.empty_like(ax)
-                ft = np.zeros_like(ax)
+    if arm_warp_params:
+        for side, prm in arm_warp_params.items():
+            arm_lut = arm_lut_by_side[side]
+            arm_w = np.sum(np.where(arm_lut[out_bi], out_bw, 0.0), axis=1, dtype=np.float64)
+            mask = arm_w > 1e-4
+            if not np.any(mask):
+                continue
+            sg = prm["sgn"]
+            xa, xso, xeo, xho = prm["x_anchor"], prm["x_sh_old"], prm["x_el_old"], prm["x_ha_old"]
+            xsn, xen, xhn = prm["x_sh_new"], prm["x_el_new"], prm["x_ha_new"]
+            ax = sg * v_src[mask, 0]
+            ax_n = np.empty_like(ax)
+            ft = np.zeros_like(ax)
 
-                m0 = ax <= xa
-                m1 = (ax > xa) & (ax <= xso)
-                m2 = (ax > xso) & (ax <= xeo)
-                m3 = (ax > xeo) & (ax <= xho)
-                m4 = ax > xho
+            m0 = ax <= xa
+            m1 = (ax > xa) & (ax <= xso)
+            m2 = (ax > xso) & (ax <= xeo)
+            m3 = (ax > xeo) & (ax <= xho)
+            m4 = ax > xho
 
-                ax_n[m0] = ax[m0]
-                if np.any(m1):
-                    u = (ax[m1] - xa) / max(xso - xa, 1e-6)
-                    ax_n[m1] = xa + u * (xsn - xa)
-                    ft[m1] = u * u * (3.0 - 2.0 * u)
-                if np.any(m2):
-                    u = (ax[m2] - xso) / max(xeo - xso, 1e-6)
-                    ax_n[m2] = xsn + u * (xen - xsn)
-                    ft[m2] = 1.0
-                if np.any(m3):
-                    u = (ax[m3] - xeo) / max(xho - xeo, 1e-6)
-                    ax_n[m3] = xen + u * (xhn - xen)
-                    ft[m3] = 1.0
-                if np.any(m4):
-                    ax_n[m4] = ax[m4] + (xhn - xho)
-                    ft[m4] = 1.0
+            ax_n[m0] = ax[m0]
+            if np.any(m1):
+                u = (ax[m1] - xa) / max(xso - xa, 1e-6)
+                ax_n[m1] = xa + u * (xsn - xa)
+                ft[m1] = u * u * (3.0 - 2.0 * u)
+            if np.any(m2):
+                u = (ax[m2] - xso) / max(xeo - xso, 1e-6)
+                ax_n[m2] = xsn + u * (xen - xsn)
+                ft[m2] = 1.0
+            if np.any(m3):
+                u = (ax[m3] - xeo) / max(xho - xeo, 1e-6)
+                ax_n[m3] = xen + u * (xhn - xen)
+                ft[m3] = 1.0
+            if np.any(m4):
+                ax_n[m4] = ax[m4] + (xhn - xho)
+                ft[m4] = 1.0
 
-                w_blend = np.clip(arm_w[mask], 0.0, 1.0)
-                dx = (sg * ax_n - v_src[mask, 0]) * w_blend
-                dy = (prm["dy"] * ft) * w_blend
-                dz = (prm["dz"] * ft) * w_blend
-                v_src[mask, 0] += dx
-                v_src[mask, 1] += dy
-                v_src[mask, 2] += dz
+            w_blend = np.clip(arm_w[mask], 0.0, 1.0)
+            v_src[mask, 0] += (sg * ax_n - v_src[mask, 0]) * w_blend
+            v_src[mask, 1] += (prm["dy"] * ft) * w_blend
+            v_src[mask, 2] += (prm["dz"] * ft) * w_blend
 
-        # Source uses standard triangle winding; 180° Z rotation preserves handedness (det = +1)!
-        out_parts.append(RetargetedPart(
-            name=shape.name,
-            material_key=mkey,
-            vertices=v_src,
-            normals=n_src,
-            uvs=shape.uvs.copy(),
-            triangles=shape.triangles.copy(),
-            bone_indices=out_bi,
-            bone_weights=out_bw,
-            toggleable=toggleable,
-            source_shape=shape,
-        ))
+    return RetargetedPart(
+        name=shape.name,
+        material_key=mkey,
+        vertices=v_src,
+        normals=n_src,
+        uvs=shape.uvs.copy(),
+        triangles=shape.triangles.copy(),
+        bone_indices=out_bi,
+        bone_weights=out_bw,
+        toggleable=toggleable,
+        source_shape=shape,
+    )
 
+
+def build_source_rig_and_retarget(
+    shapes: list[tuple[NifShape, str, bool]],  # (shape, material_key, toggleable)
+    skel: SkyrimSkeleton,
+    cfg: RigConfig,
+    extra_bone_world: dict[str, np.ndarray] | None = None,
+    extra_bone_parents: dict[str, str | None] | None = None,
+) -> tuple[list[SourceBoneSpec], list[RetargetedPart], dict[str, str]]:
+    """Repose all assembled Skyrim shapes from Skyrim A-pose -> ValveBiped T-pose,
+    map weights to ValveBiped + optional HDT-SMP jigglebones, and convert to Source space.
+    """
+    scale = cfg.uniform_scale if cfg.uniform_scale > 0 else SKYRIM_TO_SOURCE_INCHES
+    deforms = compute_tpose_deforms(skel, cfg)
+
+    # Propagate Skyrim deform matrices down to every child bone in skeleton (including SMP hair/skirt/sleeve chains)
+    full_deforms: dict[str, np.ndarray] = {}
+
+    def get_deform(bname: str) -> np.ndarray:
+        if bname in full_deforms:
+            return full_deforms[bname]
+        if bname in deforms:
+            full_deforms[bname] = deforms[bname]
+            return deforms[bname]
+        p = skel.parent_names.get(bname)
+        if p is None and extra_bone_parents:
+            p = extra_bone_parents.get(bname)
+        dm = get_deform(p) if p is not None else np.eye(4, dtype=np.float64)
+        full_deforms[bname] = dm
+        return dm
+
+    selected_jiggle, jiggle_positions = _select_topological_jiggle_bones(
+        shapes, skel, cfg, extra_bone_world, extra_bone_parents
+    )
+    bone_specs, bone_name_to_idx, jiggle_src_map, posed_valve_pos_src, arm_warp_params = (
+        _build_valve_and_jiggle_bone_specs(
+            skel, cfg, scale, get_deform, selected_jiggle, jiggle_positions, extra_bone_parents
+        )
+    )
+    arm_lut_by_side = _build_arm_lut_by_side(arm_warp_params, bone_name_to_idx)
+
+    bone_map_report: dict[str, str] = {}
+    out_parts = [
+        _retarget_single_shape_to_source(
+            shape,
+            mkey,
+            toggleable,
+            skel,
+            cfg,
+            scale,
+            get_deform,
+            bone_specs,
+            bone_name_to_idx,
+            jiggle_src_map,
+            posed_valve_pos_src,
+            arm_warp_params,
+            arm_lut_by_side,
+            extra_bone_parents,
+            bone_map_report,
+        )
+        for shape, mkey, toggleable in shapes
+    ]
     return bone_specs, out_parts, bone_map_report

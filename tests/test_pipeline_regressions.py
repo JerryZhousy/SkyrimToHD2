@@ -1562,5 +1562,142 @@ class TestConfigAndCli(unittest.TestCase):
         self.assertEqual([p[0] for p in buckets[1]], ["Top_1", "Pants_1", "Boots_1"])
 
 
+class TestRefactorAndVectorizationRegressions(unittest.TestCase):
+    def test_dilate_visible_rgb_does_not_wrap_across_borders(self) -> None:
+        from skyrim_to_hd2.materials import _dilate_visible_rgb
+
+        rgb = np.zeros((8, 8, 3), dtype=np.uint8)
+        vis = np.zeros((8, 8), dtype=bool)
+        # Single bright red pixel on the right-bottom corner; opposite borders must receive
+        # the clamped fallback color (255, 140, 140), NOT the wrapped (255, 10, 20) pixel.
+        rgb[7, 7] = [255, 10, 20]
+        vis[7, 7] = True
+        out = _dilate_visible_rgb(rgb, vis, passes=3)
+        self.assertEqual(tuple(int(x) for x in out[7, 6]), (255, 10, 20))
+        self.assertEqual(tuple(int(x) for x in out[6, 7]), (255, 10, 20))
+        self.assertEqual(tuple(int(x) for x in out[7, 0]), (255, 140, 140))
+        self.assertEqual(tuple(int(x) for x in out[0, 7]), (255, 140, 140))
+
+    def test_strips_to_triangles_parity_and_degenerate_filtering(self) -> None:
+        from skyrim_to_hd2.nif_reader import _strips_to_triangles
+
+        # Strip indices [0,1,2,2,3,4]: i=0 (even)->(0,1,2), i=1,2 degenerate, i=3 (odd)->(2,4,3)
+        tris = _strips_to_triangles([[0, 1, 2, 2, 3, 4], [5, 6]])
+        self.assertEqual(tris.tolist(), [[0, 1, 2], [2, 4, 3]])
+
+    def test_triangle_connected_components_csgraph(self) -> None:
+        from skyrim_to_hd2.body_cull import _triangle_connected_components
+
+        # 2x2 grid (tris 0..7, vertices 0..8) + separate island triangle (tri 8, vertices 9..11)
+        grid_tris = [
+            [0, 1, 4], [0, 4, 3],
+            [1, 2, 5], [1, 5, 4],
+            [3, 4, 7], [3, 7, 6],
+            [4, 5, 8], [4, 8, 7],
+            [9, 10, 11],
+        ]
+        tris = np.array(grid_tris, dtype=np.int32)
+        comps = _triangle_connected_components(12, tris)
+        comp_sets = sorted((set(int(t) for t in c) for c in comps), key=len)
+        self.assertEqual(comp_sets, [{8}, set(range(8))])
+
+    def test_preview_large_triangle_rasterization_exact_depth(self) -> None:
+        from skyrim_to_hd2.preview import _render_panel
+
+        # Two large overlapping triangles (area_bb >> 256 px^2) in HD2 space (+Y front):
+        # red triangle in front (y=+0.4), blue triangle behind (y=-0.4)
+        verts = np.array([
+            [-0.4, 0.4, 0.0], [0.4, 0.4, 0.0], [0.0, 0.4, 0.8],
+            [-0.5, -0.4, 0.0], [0.5, -0.4, 0.0], [0.0, -0.4, 0.9],
+        ], dtype=np.float64)
+        tris = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+        colors = np.array([[220, 40, 40], [40, 60, 220]], dtype=np.uint8)
+        img = _render_panel(verts, tris, colors, view="front", width=160, height=160, coord_mode="hd2")
+        arr = np.asarray(img)
+        # Center of overlap must show front red triangle (R > B)
+        cy, cx = 85, 80
+        self.assertGreater(int(arr[cy, cx, 0]), int(arr[cy, cx, 2]) + 40)
+
+    def test_build_source_rig_and_retarget_stage_helpers_and_arm_lut(self) -> None:
+        from skyrim_to_hd2.config import RigConfig
+        from skyrim_to_hd2.nif_reader import NifFile, NifShader, NifShape
+        from skyrim_to_hd2.skeleton import VALVE_BONES, SkyrimSkeleton, build_source_rig_and_retarget
+
+        def _mat(x: float, y: float, z: float) -> np.ndarray:
+            m = np.eye(4, dtype=np.float64)
+            m[:3, 3] = [x, y, z]
+            return m
+
+        world_mats = {
+            "NPC Pelvis [Pelv]": _mat(0.0, 0.0, 70.0),
+            "NPC Spine [Spn0]": _mat(0.0, 0.0, 80.0),
+            "NPC Spine1 [Spn1]": _mat(0.0, 0.0, 92.0),
+            "NPC Spine2 [Spn2]": _mat(0.0, 0.0, 104.0),
+            "NPC Neck [Neck]": _mat(0.0, 0.0, 118.0),
+            "NPC Head [Head]": _mat(0.0, 0.0, 126.0),
+            "NPC L Clavicle [LClv]": _mat(-6.0, 0.0, 112.0),
+            "NPC L UpperArm [LUar]": _mat(-14.0, 0.0, 112.0),
+            "NPC L Forearm [LLar]": _mat(-24.0, 0.0, 92.0),
+            "NPC L Hand [LHnd]": _mat(-32.0, 0.0, 74.0),
+            "NPC R Clavicle [RClv]": _mat(6.0, 0.0, 112.0),
+            "NPC R UpperArm [RUar]": _mat(14.0, 0.0, 112.0),
+            "NPC R Forearm [RLar]": _mat(24.0, 0.0, 92.0),
+            "NPC R Hand [RHnd]": _mat(32.0, 0.0, 74.0),
+            "NPC L Thigh [LThg]": _mat(-7.0, 0.0, 66.0),
+            "NPC L Calf [LClf]": _mat(-7.0, 0.0, 36.0),
+            "NPC L Foot [Lft ]": _mat(-7.0, 0.0, 6.0),
+            "NPC L Toe0 [LToe]": _mat(-7.0, 6.0, 2.0),
+            "NPC R Thigh [RThg]": _mat(7.0, 0.0, 66.0),
+            "NPC R Calf [RClf]": _mat(7.0, 0.0, 36.0),
+            "NPC R Foot [Rft ]": _mat(7.0, 0.0, 6.0),
+            "NPC R Toe0 [RToe]": _mat(7.0, 6.0, 2.0),
+            "HairTail_1": _mat(0.0, -8.0, 120.0),
+            "HairTail_2": _mat(0.0, -10.0, 110.0),
+        }
+        parents = {
+            "NPC Spine [Spn0]": "NPC Pelvis [Pelv]",
+            "NPC Spine1 [Spn1]": "NPC Spine [Spn0]",
+            "NPC Spine2 [Spn2]": "NPC Spine1 [Spn1]",
+            "NPC Neck [Neck]": "NPC Spine2 [Spn2]",
+            "NPC Head [Head]": "NPC Neck [Neck]",
+            "HairTail_1": "NPC Head [Head]",
+            "HairTail_2": "NPC Head [Head]",
+        }
+        dummy_nif = NifFile(
+            path=Path("dummy.nif"),
+            user_ver=12,
+            stream_ver=100,
+            nodes={},
+            nodes_by_name={},
+            shapes=[],
+        )
+        skel = SkyrimSkeleton(nif=dummy_nif, world_mats=world_mats, parent_names=parents)
+
+        verts = np.array([
+            [-16.0, 0.0, 108.0],
+            [-22.0, 0.0, 95.0],
+            [0.0, -9.0, 115.0],
+            [0.0, -11.0, 106.0],
+        ], dtype=np.float64)
+        nrms = np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float64), (4, 1))
+        uvs = np.zeros((4, 2), dtype=np.float64)
+        tris = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int32)
+        bnames = ["NPC L UpperArm [LUar]", "NPC L Forearm [LLar]", "HairTail_1", "HairTail_2"]
+        bi = np.array([[0, 1, -1, -1], [1, -1, -1, -1], [2, -1, -1, -1], [3, -1, -1, -1]], dtype=np.int32)
+        bw = np.array([[0.6, 0.4, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+        shape = NifShape("TestSleeveAndHair", "test.nif", verts, nrms, uvs, tris, None, bnames, bi, bw, NifShader())
+
+        cfg = RigConfig(repose_to_tpose=True, align_arms_to_ramune=True, export_jigglebones=True, jiggle_max_bones=8)
+        bone_specs, parts, bone_map = build_source_rig_and_retarget([(shape, "mat0", False)], skel, cfg)
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(len(bone_specs), len(VALVE_BONES) + 2)
+        # Flattened HairTail_2 should infer HairTail_1 as its chain parent
+        spec_by_name = {b.name: (i, b) for i, b in enumerate(bone_specs)}
+        self.assertEqual(spec_by_name["HairTail_2"][1].parent_idx, spec_by_name["HairTail_1"][0])
+        # Weights sum to 1.0 for every vertex
+        self.assertTrue(np.allclose(parts[0].bone_weights.sum(axis=1), 1.0, atol=1e-5))
+        self.assertIn("HairTail_1", bone_map)
+
+
 if __name__ == "__main__":
     unittest.main()
