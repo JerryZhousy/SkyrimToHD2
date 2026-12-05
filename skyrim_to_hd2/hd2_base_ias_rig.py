@@ -54,6 +54,7 @@ class BaseModIasCustomRig:
     z_ground_shift: float
     posture_strength: float
     has_boots: bool
+    breast_weight: float = 0.80
     diagnostics: list[str] = field(default_factory=list)
 
 
@@ -198,7 +199,13 @@ def build_base_mod_ias_custom_rig(
         hips_p = canonical_world_col["hips"][:3, 3]
         head_p = canonical_world_col["head"][:3, 3]
 
-        def add_chain(parent_canon: str, base_name: str, joint_positions: list[np.ndarray], tip_offset: np.ndarray) -> None:
+        def add_chain(
+            parent_canon: str,
+            base_name: str,
+            joint_positions: list[np.ndarray],
+            tip_offset: np.ndarray,
+            first_joint_bare: bool = False,
+        ) -> None:
             par_p = canonical_world_col[parent_canon][:3, 3]
             j0 = joint_positions[0]
             d0 = j0 - par_p
@@ -216,7 +223,13 @@ def build_base_mod_ias_custom_rig(
             ))
             prev_nm = rt_nm
             for idx_j, jp in enumerate(joint_positions):
-                j_nm = base_name if len(joint_positions) == 1 else f"{base_name}_{idx_j + 1}"
+                # Multi-segment chains normally use `_1.._N`; bust chains keep the bare base name on
+                # the proximal segment (`phys_breast_l`) so the existing weight/capsule code and the
+                # shipped baselines keep resolving it, and only the distal segment gets `_2`.
+                if idx_j == 0 and (len(joint_positions) == 1 or first_joint_bare):
+                    j_nm = base_name
+                else:
+                    j_nm = f"{base_name}_{idx_j + 1}"
                 extra_bones.append(IasExtraBone(
                     name=j_nm,
                     name_hash=_murmur32_hd2(j_nm),
@@ -238,16 +251,18 @@ def build_base_mod_ias_custom_rig(
 
         if cfg.rig.ias_breast_butt_physics:
             # Left & Right Breast chains (shared by Torso skin + Bodysuit + Jacket + Dress!)
-            add_chain(
-                "chest", "phys_breast_l",
-                [chest_p + np.array([-0.076, +0.108, -0.005])],
-                np.array([-0.006, +0.055, -0.015]),
-            )
-            add_chain(
-                "chest", "phys_breast_r",
-                [chest_p + np.array([+0.076, +0.108, -0.005])],
-                np.array([+0.006, +0.055, -0.015]),
-            )
+            # Two simulated segments (`phys_breast_l` at the bust centre, `phys_breast_l_2` at the
+            # nipple) mirror the shipped `Breast_1 / Breast_2` VRChat-PhysBone IAS rigs, so the cup
+            # lags behind the ribcage instead of swinging as one rigid plate.
+            for sgn, side in ((-1.0, "l"), (+1.0, "r")):
+                b_centre = chest_p + np.array([sgn * 0.076, +0.108, -0.005])
+                b_out = np.array([sgn * 0.006, +0.055, -0.015])
+                add_chain(
+                    "chest", f"phys_breast_{side}",
+                    [b_centre, b_centre + b_out],
+                    b_out * 0.44,
+                    first_joint_bare=True,
+                )
             # Left & Right Glute chains (shared by Hips/Legs + Bodysuit + Panties + Dress!)
             add_chain(
                 "hips", "phys_butt_l",
@@ -374,6 +389,7 @@ def build_base_mod_ias_custom_rig(
         z_ground_shift=z_ground,
         posture_strength=s_post,
         has_boots=has_boots,
+        breast_weight=float(cfg.rig.breast_physics_weight),
         diagnostics=diags,
     )
 
@@ -619,6 +635,7 @@ def _apply_spatial_physics_weights(
     is_jacket_unit = any(k in low_role for k in ("jacket", "coat", "cloak", "cape", "mantle"))
 
     chest_h0 = _murmur32_hd2("chest")
+    extra_names = {eb.name for eb in rig.extra_bones}
     rigid_mask = np.zeros(len(pts_w), dtype=bool)
     rigid_side_masks: list[tuple[np.ndarray, str]] = []
     if rigid_capsules and len(pts_w) > 0:
@@ -630,7 +647,10 @@ def _apply_spatial_physics_weights(
             cap_mask &= pure_chest
             if np.any(cap_mask):
                 for cap, side_m in zip(rigid_capsules, per_side):
-                    bone_nm = "phys_breast_l" if int(cap.get("side", -1)) < 0 else "phys_breast_r"
+                    base_nm = "phys_breast_l" if int(cap.get("side", -1)) < 0 else "phys_breast_r"
+                    # Ride the distal bust segment when present: the attachment sits on the nipple,
+                    # so it must follow the lagging cup rather than the proximal chest-side joint.
+                    bone_nm = f"{base_nm}_2" if f"{base_nm}_2" in extra_names else base_nm
                     rigid_side_masks.append((side_m & pure_chest, bone_nm))
                 rigid_mask = cap_mask
 
@@ -722,8 +742,33 @@ def _apply_spatial_physics_weights(
                         + ((pts_w[:, 2] - bp[2]) / 0.085) ** 2
                     )
                     front_gate = _smoothstep(bp[1] - 0.065, bp[1] + 0.010, pts_w[:, 1])
-                    w_br = 0.66 * np.exp(-d2) * front_gate
-                    _steal_weight({chest_h, spine2_h}, extra_by_name[b_nm].name_hash, w_br, base_k + col_i)
+                    w_br = float(rig.breast_weight) * np.exp(-d2) * front_gate
+                    b2 = extra_by_name.get(f"{b_nm}_2")
+                    if b2 is None:
+                        _steal_weight(
+                            {chest_h, spine2_h}, extra_by_name[b_nm].name_hash, w_br,
+                            base_k + col_i, max_frac=0.92,
+                        )
+                    else:
+                        # Split the cup along its own centre -> nipple axis: the outer half rides the
+                        # distal `phys_breast_l_2` segment so the bust keeps a real secondary lag.
+                        ax = b2.world_pos - bp
+                        ax_len2 = max(float(ax @ ax), 1e-9)
+                        t_ax = np.clip(((pts_w - bp[None, :]) @ ax) / ax_len2, 0.0, 1.0)
+                        dist_gate = _smoothstep(0.30, 0.85, t_ax)
+                        w_out = w_br * dist_gate
+                        w_in = w_br - w_out
+                        _steal_weight(
+                            {chest_h, spine2_h}, b2.name_hash, w_out,
+                            base_k + 18 + col_i, max_frac=0.92,
+                        )
+                        # Donors were already scaled by the distal steal, so renormalise the proximal
+                        # fraction to still land exactly `w_in` of the ORIGINAL chest/spine2 weight.
+                        rem = np.clip(1.0 - w_out, 1e-6, 1.0)
+                        _steal_weight(
+                            {chest_h, spine2_h}, extra_by_name[b_nm].name_hash, w_in / rem,
+                            base_k + col_i, max_frac=0.92,
+                        )
 
             for col_i, g_nm in ((2, "phys_butt_l"), (3, "phys_butt_r")):
                 if g_nm in extra_by_name:

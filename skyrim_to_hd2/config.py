@@ -176,6 +176,17 @@ class RigConfig:
     jiggle_damping: float = 12.0
     jiggle_pitch_limit: float = 35.0
     jiggle_yaw_limit: float = 35.0
+    # Dedicated breast (乳摇) spring chain, decoupled from the generic `jiggle_*` values above
+    # (those stay in charge of hair / skirt / straps / sleeves). Defaults are copied from shipped
+    # VRChat-PhysBone-converted IAS armors (`Breast_root.L -> Breast_1 -> Breast_2 -> *_PB_TIP`,
+    # measured k=7.00 / d=0.100 / g=-2.20 / 30 deg cone), which is what makes the bust actually
+    # oscillate instead of the overdamped 6.5 / 0.22 / 18 deg block used before.
+    breast_physics_stiffness: float = 7.0  # Spring stiffness of `phys_breast_l/r` chains
+    breast_physics_damping: float = 0.10  # Damping (lower = livelier bounce, reference 0.10)
+    breast_physics_gravity: float = -2.20  # Downward gravity on the bust (m/s^2 in chain space)
+    breast_physics_limit_deg: float = 30.0  # Cone half-angle of the root anchor joint
+    breast_physics_radius: float = 0.035  # Self-collision sphere radius of each bust joint
+    breast_physics_weight: float = 0.80  # Max weight fraction stolen from chest/spine2 per vertex
     uniform_scale: float = 0.0  # 0 = standard Skyrim-to-Source inches (0.5625); HD2 vpk2patch auto-scales height
     hand_palm_down: bool = True  # Align palms facing -Z and thumbs +Y in T-pose for HD2 Retargeter
     # Rigid breast attachment (nipple toy/cover, `phys_tag == 6`) resting orientation. 0/0 keeps the

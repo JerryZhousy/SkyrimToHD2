@@ -250,6 +250,72 @@ class TestIasBinaryContracts(unittest.TestCase):
         c1_name = phys_bytes[80 + 120 : 80 + 120 + 64].split(b"\x00", 1)[0].decode("utf-8")
         self.assertEqual((c0_name, c1_name), ("phys_a_chain", "phys_z_chain"))
 
+    def test_breast_chain_tuning_is_scoped_to_phys_breast_names(self) -> None:
+        """`phys_breast_*` chains get the dedicated 乳摇 block (two simulated segments + VRChat
+        PhysBone parameters), while route A's real 3BA bust bones keep the legacy soft-body block
+        so that already-validated baseline never shifts."""
+
+        def _spec(name: str, parent: int, node: int, pos: tuple[float, float, float], custom: bool = True):
+            return RigTargetSpec(
+                name, parent, 4, node, 0x0120 if custom else 0x0421,
+                (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, pos[1]), pos,
+                murmur32_hd2(name), custom,
+            )
+
+        targets = [
+            _spec("chest", -1, 0, (0.0, 0.000, 1.300), custom=False),
+            _spec("phys_breast_l_rt", 0, 1, (-0.076, 0.050, 1.300)),
+            _spec("phys_breast_l", 1, 2, (-0.076, 0.088, 1.300)),
+            _spec("phys_breast_l_2", 2, 3, (-0.082, 0.143, 1.285)),
+            _spec("phys_breast_l_tp", 3, 4, (-0.085, 0.168, 1.278)),
+            _spec("L_Breast01_rt", 0, 5, (0.076, 0.050, 1.300)),
+            _spec("L_Breast01", 5, 6, (0.076, 0.088, 1.300)),
+            _spec("L_Breast01_tp", 6, 7, (0.082, 0.143, 1.285)),
+        ]
+        phys = build_hd2phys_bytes(0x1234, 8, targets, include_body_colliders=False, slot_name="Torso")
+        self.assertIsNotNone(phys)
+        assert phys is not None
+
+        n_ch = struct.unpack_from("<I", phys, 8 + 40)[0]
+        chains: dict[str, tuple[int, float, float, float]] = {}
+        p = 80
+        for _ in range(n_ch):
+            nm = phys[p : p + 63].split(b"\x00")[0].decode()
+            _cur, cnt, k, dr, _gx, _gy, gz = struct.unpack_from("<IIff3f", phys, p + 64)
+            chains[nm] = (cnt, k, dr, gz)
+            p += 120
+
+        # Two simulated segments (`_rt` -> `phys_breast_l` -> `phys_breast_l_2` -> `_tp`)
+        self.assertEqual(chains["phys_breast_l_chain"][0], 4)
+        self.assertAlmostEqual(chains["phys_breast_l_chain"][1], 7.0, places=4)
+        self.assertAlmostEqual(chains["phys_breast_l_chain"][2], 0.10, places=4)
+        self.assertAlmostEqual(chains["phys_breast_l_chain"][3], -2.20, places=4)
+        # Route A real bone name keeps the legacy 6.5 / 0.22 / -0.85 / 18 deg block
+        self.assertEqual(chains["L_Breast01_chain"][0], 3)
+        self.assertAlmostEqual(chains["L_Breast01_chain"][1], 6.5, places=4)
+        self.assertAlmostEqual(chains["L_Breast01_chain"][2], 0.22, places=4)
+        self.assertAlmostEqual(chains["L_Breast01_chain"][3], -0.85, places=4)
+
+        joints: dict[str, tuple[float, float, float]] = {}
+        jp = 80 + n_ch * 120
+        n_nodes = struct.unpack_from("<I", phys, 8 + 44)[0]
+        for j in range(n_nodes):
+            nm = phys[jp + j * 164 : jp + j * 164 + 63].split(b"\x00")[0].decode()
+            _h, _n, rad, _sim, lo, lim = struct.unpack_from("<QIfIff", phys, jp + j * 164 + 64)
+            joints[nm] = (lo * 57.29577951308232, lim * 57.29577951308232, rad)
+
+        # Cone ramp 1.00 / 0.183 / 0.363 / 0.547 of the 30 deg half-angle, joint radius 35 mm
+        self.assertAlmostEqual(joints["phys_breast_l_rt"][0], 30.0, places=2)
+        self.assertAlmostEqual(joints["phys_breast_l"][0], 5.5, places=1)
+        self.assertAlmostEqual(joints["phys_breast_l_2"][0], 10.9, places=1)
+        self.assertAlmostEqual(joints["phys_breast_l_tp"][0], 16.4, places=1)
+        self.assertAlmostEqual(joints["phys_breast_l_2"][1], 30.0, places=2)
+        self.assertAlmostEqual(joints["phys_breast_l_2"][2], 0.035, places=4)
+        # Legacy route A chain untouched: 18 deg half-angle, 22 mm radius, 4.5 deg first joint
+        self.assertAlmostEqual(joints["L_Breast01_rt"][0], 18.0, places=2)
+        self.assertAlmostEqual(joints["L_Breast01"][0], 4.5, places=2)
+        self.assertAlmostEqual(joints["L_Breast01"][2], 0.022, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1482,6 +1482,11 @@ def _export_ias_for_merged_base_mod(
                             limit_angle_deg=cfg.rig.jiggle_pitch_limit,
                             include_body_colliders=bool(cfg.rig.ias_body_colliders),
                             slot_name=clean_slot,
+                            breast_stiffness=cfg.rig.breast_physics_stiffness,
+                            breast_drag=cfg.rig.breast_physics_damping,
+                            breast_gravity=cfg.rig.breast_physics_gravity,
+                            breast_limit_deg=cfg.rig.breast_physics_limit_deg,
+                            breast_radius=cfg.rig.breast_physics_radius,
                         )
                         if phys_bytes is not None:
                             phys_rel = f"HD2IndependentRig/{project_id}.{archive_hex}.{clean_slot}.{pub_hex}.hd2phys"

@@ -720,6 +720,11 @@ def build_hd2phys_bytes(
     limit_angle_deg: float = 30.0,
     include_body_colliders: bool = True,
     slot_name: str = "",
+    breast_stiffness: float = 7.0,
+    breast_drag: float = 0.10,
+    breast_gravity: float = -2.20,
+    breast_limit_deg: float = 30.0,
+    breast_radius: float = 0.035,
 ) -> bytes | None:
     """Serialize an HD2PHY1 `.hd2phys` file from custom physics chains (+ optional body sphere colliders) inside `targets`.
 
@@ -806,11 +811,26 @@ def build_hd2phys_bytes(
 
     for cname, t_indices in chains_nodes:
         low_cn = cname.lower()
+        # Only the project-generated bust chains (`phys_breast_l/r`) get the dedicated 乳摇 tuning;
+        # route A's real 3BA bones (`L_Breast01`) keep the generic soft-body block below so its
+        # already-validated baseline is untouched.
+        is_breast = "phys_breast" in low_cn
         is_soft_body = any(k in low_cn for k in ("breast", "boob", "butt"))
         is_tail = "tail" in low_cn
         is_tape = "tape" in low_cn or "strap" in low_cn or "ribbon" in low_cn
         is_loose_cloth = any(k in low_cn for k in ("jacket", "sleeve", "skirt", "cloak", "cape"))
-        if is_soft_body:
+        # Per-joint cone ramp as a fraction of the chain half-angle. Shipped VRChat-PhysBone IAS
+        # busts ramp 1.00 / 0.183 / 0.363 / 0.547 across root -> Breast_1 -> Breast_2 -> tip, so
+        # the outer cup keeps most of its freedom; the generic ramp is the older 1.00/0.25/0.75.
+        limit_factors: tuple[float, ...] = (1.0, 0.25, 0.75)
+        if is_breast:
+            c_stiff = max(0.5, min(16.0, float(breast_stiffness)))
+            c_drag = max(0.02, min(0.90, float(breast_drag)))
+            c_grav_z = float(breast_gravity)
+            c_lim_rad = float(np.radians(max(5.0, min(85.0, float(breast_limit_deg)))))
+            j_radius = max(0.008, min(0.080, float(breast_radius)))
+            limit_factors = (1.0, 0.183, 0.363, 0.547)
+        elif is_soft_body:
             c_stiff = max(6.5, float(stiffness) * 1.50)
             c_drag = max(0.22, float(drag) * 1.40)
             c_grav_z = -0.85
@@ -887,7 +907,8 @@ def build_hd2phys_bytes(
             nb = t.name.encode("utf-8")[:63]
             nrec[: len(nb)] = nb
             is_sim = 0 if pos_in_chain == 0 else 1
-            stiff_lo = c_lim_rad if pos_in_chain == 0 else (c_lim_rad * (0.25 if pos_in_chain == 1 else 0.75))
+            f_lim = limit_factors[pos_in_chain] if pos_in_chain < len(limit_factors) else limit_factors[-1]
+            stiff_lo = c_lim_rad * f_lim
             wx, wy, wz = t.world_pos
             h64 = fnv1a_64(t.name)
             struct.pack_into(
@@ -2144,6 +2165,11 @@ def _emit_visible_domain_unit(
         limit_angle_deg=ctx.cfg.rig.jiggle_pitch_limit,
         include_body_colliders=bool(ctx.cfg.rig.ias_body_colliders),
         slot_name=slot_name,
+        breast_stiffness=ctx.cfg.rig.breast_physics_stiffness,
+        breast_drag=ctx.cfg.rig.breast_physics_damping,
+        breast_gravity=ctx.cfg.rig.breast_physics_gravity,
+        breast_limit_deg=ctx.cfg.rig.breast_physics_limit_deg,
+        breast_radius=ctx.cfg.rig.breast_physics_radius,
     )
     if phys_bytes is None:
         return
