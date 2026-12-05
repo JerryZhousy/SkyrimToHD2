@@ -16,7 +16,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 from typing import Any
 import numpy as np
 
@@ -40,12 +39,14 @@ def _run_hd2mod(
     cwd: Path | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    from .ias_exporter import run_hd2mod_locked
+
     cmd = [str(hd2mod_exe)] + args
     env = None
     if extra_env:
         env = dict(os.environ)
         env.update(extra_env)
-    return subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return run_hd2mod_locked(cmd, cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 def _try_parse_json(text: str) -> dict[str, Any] | None:
@@ -99,6 +100,14 @@ def run_vpk2patch(cfg: ProjectConfig, vpk_path: Path, out_dir: Path) -> Hd2RunRe
         # Prevent vpk2patch's default 8/7 (1.1429) discontinuous head step-scale from
         # bloating Skyrim heads and tearing neck triangles weighted across Spine2/Head1.
         extra_args = ["--head-scale", "1.0"] + extra_args
+    if cfg.rig.leg_refit and not any(a == "--leg-refit" or a.startswith("--leg-refit=") for a in extra_args):
+        extra_args.extend(["--leg-refit", "on"])
+    if (not cfg.rig.shoulder_weight_fix) and not any(a == "--shoulder-fix" or a.startswith("--shoulder-fix=") for a in extra_args):
+        extra_args.extend(["--shoulder-fix", "off"])
+    if (not cfg.rig.knee_joint_refit) and not any(a == "--knee-blend" or a.startswith("--knee-blend=") for a in extra_args):
+        extra_args.extend(["--knee-blend", "off"])
+    if cfg.rig.shoulder_twist_reweight and not any(a == "--shoulder-twist" or a.startswith("--shoulder-twist=") for a in extra_args):
+        extra_args.extend(["--shoulder-twist", "on"])
 
     args = [
         "vpk2patch",
@@ -194,100 +203,30 @@ def extract_hd2_patch_unit_meshes(
     cfg: ProjectConfig,
     patch_file: Path,
 ) -> list[tuple[str, np.ndarray, np.ndarray]]:
-    """Use hd2mod.exe + HD2ModManager `tools/hd2unit.py` to read back the actual
-    post-vpk2patch HD2 Unit meshes for visual verification!
-    """
-    hd2mod_exe = Path(cfg.paths.hd2mod_exe)
-    manager_root = Path(cfg.paths.hd2_manager_root)
-    tools_dir = manager_root / "tools"
-    if not hd2mod_exe.is_file() or not (tools_dir / "hd2unit.py").is_file():
+    """Read back the actual post-vpk2patch HD2 Unit meshes directly from `patch_file` for visual verification."""
+    from .ias_exporter import TYPE_UNIT, parse_patch_toc, read_unit_stream0_layout
+
+    if not patch_file.is_file():
         return []
-
-    if str(tools_dir) not in sys.path:
-        sys.path.insert(0, str(tools_dir))
-    import hd2unit  # type: ignore
-
-    p_list = _run_hd2mod(
-        hd2mod_exe,
-        ["patch", "entries", "list", str(patch_file), "--manager-root", str(manager_root), "--json"],
-        cwd=manager_root,
-    )
-    info = _try_parse_json(p_list.stdout)
-    if not info:
-        return []
-
-    entries = (info.get("patch") or {}).get("entries") or info.get("entries") or []
-    unit_entries: list[tuple[str, str]] = []
-    for e in entries:
-        kind = str(e.get("kind") or e.get("typeName") or "").lower()
-        tid = str(e.get("typeId") or "")
-        fid = str(e.get("fileId") or "")
-        gpu_sz = int(e.get("gpuResourceSize") or 0)
-        if kind == "unit" and tid and fid and gpu_sz > 1000:
-            unit_entries.append((tid, fid))
-
-    if not unit_entries:
-        return []
-
+    _, _, entries = parse_patch_toc(patch_file)
     meshes: list[tuple[str, np.ndarray, np.ndarray]] = []
-    with tempfile.TemporaryDirectory(prefix="hd2_unit_preview_") as tmp:
-        tmp_dir = Path(tmp)
-        for tid, uid in unit_entries:
-            u_out = tmp_dir / uid
-            u_out.mkdir(parents=True, exist_ok=True)
-            p_exp = _run_hd2mod(
-                hd2mod_exe,
-                [
-                    "patch", "entry", "export", str(patch_file), tid, uid,
-                    "--output", str(u_out), "--overwrite",
-                    "--manager-root", str(manager_root), "--json",
-                ],
-                cwd=manager_root,
-            )
-            exp_json = _try_parse_json(p_exp.stdout)
-            if p_exp.returncode != 0 or not exp_json:
-                continue
-            keydir = Path((exp_json.get("export") or {}).get("keyDirectory") or u_out)
-            toc_path = keydir / "toc.bin"
-            gpu_path = keydir / "gpu_resources.bin"
-            if not toc_path.is_file() or not gpu_path.is_file():
-                continue
-            try:
-                gpu_bytes = gpu_path.read_bytes()
-                unit = hd2unit.Unit(toc_path.read_bytes(), bytearray(gpu_bytes))
-                verts_chunks = []
-                tris_chunks = []
-                voff = 0
-                for stream in unit.streams[:1]:
-                    pos_c = stream.comp("position")
-                    if pos_c is None or stream.num_vertices == 0 or stream.num_indices == 0:
-                        continue
-                    vbuf = np.frombuffer(
-                        gpu_bytes,
-                        dtype=np.uint8,
-                        count=stream.num_vertices * stream.vertex_stride,
-                        offset=stream.vertex_buffer_offset,
-                    ).reshape(stream.num_vertices, stream.vertex_stride)
-                    poff = pos_c["byte_offset"]
-                    pos = vbuf[:, poff : poff + 12].copy().view(np.float32).reshape(stream.num_vertices, 3)
-                    idx_dtype = np.uint32 if stream.index_buffer_type == 1 else np.uint16
-                    idx_arr = np.frombuffer(
-                        gpu_bytes,
-                        dtype=idx_dtype,
-                        count=stream.num_indices,
-                        offset=stream.index_buffer_offset,
-                    ).astype(np.int32)
-                    nt = len(idx_arr) // 3
-                    if nt == 0:
-                        continue
-                    tris = idx_arr[: nt * 3].reshape(nt, 3)
-                    verts_chunks.append(pos)
-                    tris_chunks.append(tris + voff)
-                    voff += len(pos)
-                if verts_chunks:
-                    meshes.append((uid, np.vstack(verts_chunks), np.vstack(tris_chunks)))
-            except Exception:
-                continue
+    for e in entries:
+        if e.type_id != TYPE_UNIT or len(e.gpu_data) <= 1000:
+            continue
+        # Skinning is irrelevant for a preview, and non-skinned props must still render.
+        layout = read_unit_stream0_layout(e.toc_data, e.gpu_data, require_skin=False)
+        if layout is None or layout.idx_count < 3:
+            continue
+        n_verts = layout.verts
+        pos = (
+            layout.vbuf[:, layout.pos_off : layout.pos_off + 12]
+            .copy()
+            .view(np.float32)
+            .reshape(n_verts, 3)
+        )
+        nt = layout.idx_count // 3
+        tris = layout.ibuf[: nt * 3].reshape(nt, 3)
+        meshes.append((f"0x{e.file_id:016x}", pos, tris))
     return meshes
 
 

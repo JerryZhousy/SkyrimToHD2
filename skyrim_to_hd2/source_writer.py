@@ -118,23 +118,21 @@ def _pack_jiggle_block(bone: SourceBoneSpec) -> bytes:
     return struct.pack("<i29f", flags, *vals)
 
 
-def compile_source_model(
-    model_internal_name: str,  # e.g. "survivors/survivor_namvet.mdl"
-    material_folder: str,      # e.g. "models/skyrim_erin_outfit"
-    bones: list[SourceBoneSpec],
+@dataclass
+class _VvdVertexArrays:
+    pos: list[np.ndarray]
+    nrm: list[np.ndarray]
+    uv: list[np.ndarray]
+    bi: list[np.ndarray]
+    bw: list[np.ndarray]
+
+
+def _collect_compiled_bodyparts(
     parts: list[RetargetedPart],
     materials: list[CompiledMaterial],
-) -> tuple[bytes, bytes, bytes]:
-    """Compile bones + parts + materials into (.mdl, .vvd, .dx90.vtx) bytes."""
+) -> tuple[list[_CompiledBodyPart], _VvdVertexArrays, int]:
     mat_idx_by_name = {m.name: i for i, m in enumerate(materials)}
-
-    # Gather all VVD vertex arrays and build BodyPart -> Model -> Mesh hierarchy
-    vvd_pos: list[np.ndarray] = []
-    vvd_nrm: list[np.ndarray] = []
-    vvd_uv: list[np.ndarray] = []
-    vvd_bi: list[np.ndarray] = []
-    vvd_bw: list[np.ndarray] = []
-
+    vvd_arrays = _VvdVertexArrays(pos=[], nrm=[], uv=[], bi=[], bw=[])
     compiled_bodyparts: list[_CompiledBodyPart] = []
     global_vert_cursor = 0
 
@@ -148,11 +146,11 @@ def compile_source_model(
 
         for v, n, uv, t, bi, bw in chunks:
             nv = len(v)
-            vvd_pos.append(v.astype(np.float32))
-            vvd_nrm.append(n.astype(np.float32))
-            vvd_uv.append(uv.astype(np.float32))
-            vvd_bi.append(bi.astype(np.uint8))
-            vvd_bw.append(bw.astype(np.float32))
+            vvd_arrays.pos.append(v.astype(np.float32))
+            vvd_arrays.nrm.append(n.astype(np.float32))
+            vvd_arrays.uv.append(uv.astype(np.float32))
+            vvd_arrays.bi.append(bi.astype(np.uint8))
+            vvd_arrays.bw.append(bw.astype(np.float32))
 
             model_meshes.append(_CompiledMesh(
                 material_idx=mat_idx,
@@ -180,19 +178,16 @@ def compile_source_model(
             ))
         compiled_bodyparts.append(_CompiledBodyPart(name=part.name[:60], models=models))
 
-    total_verts = global_vert_cursor
-    if total_verts == 0:
-        raise ValueError("Cannot compile Source model with 0 vertices.")
+    return compiled_bodyparts, vvd_arrays, global_vert_cursor
 
-    # Compute deterministic checksum
-    checksum = zlib.crc32(f"{model_internal_name}|{total_verts}|{len(bones)}|{len(materials)}".encode("utf-8")) & 0x7FFFFFFF
 
-    # ── 1. Build VVD (v4, 64-byte header + N * 48-byte vertices) ──────────
-    all_pos = np.vstack(vvd_pos)
-    all_nrm = np.vstack(vvd_nrm)
-    all_uv = np.vstack(vvd_uv)
-    all_bi = np.vstack(vvd_bi)
-    all_bw = np.vstack(vvd_bw)
+def _build_vvd_bytes(vvd_arrays: _VvdVertexArrays, total_verts: int, checksum: int) -> bytes:
+    """Build VVD (v4, 64-byte header + N * 48-byte vertices)."""
+    all_pos = np.vstack(vvd_arrays.pos)
+    all_nrm = np.vstack(vvd_arrays.nrm)
+    all_uv = np.vstack(vvd_arrays.uv)
+    all_bi = np.vstack(vvd_arrays.bi)
+    all_bw = np.vstack(vvd_arrays.bw)
 
     vvd_dtype = np.dtype([
         ("w", "<3f4"),
@@ -216,9 +211,18 @@ def compile_source_model(
     struct.pack_into("<iii", vvd_hdr, 4, 4, checksum, 1)  # version=4, checksum, numLODs=1
     struct.pack_into("<i", vvd_hdr, 16, total_verts)       # numLODVertexes[0]
     struct.pack_into("<iiii", vvd_hdr, 48, 0, 64, 64, 64 + total_verts * 48)
-    vvd_bytes = bytes(vvd_hdr) + vvd_arr.tobytes()
+    return bytes(vvd_hdr) + vvd_arr.tobytes()
 
-    # ── 2. Build MDL (v49) ────────────────────────────────────────────────
+
+def _build_mdl_bytes(
+    model_internal_name: str,
+    material_folder: str,
+    bones: list[SourceBoneSpec],
+    materials: list[CompiledMaterial],
+    compiled_bodyparts: list[_CompiledBodyPart],
+    checksum: int,
+) -> bytes:
+    """Build MDL (v49) binary payload."""
     mdl = bytearray(408)
     str_pool = bytearray()
     str_cache: dict[str, int] = {}
@@ -236,12 +240,10 @@ def compile_source_model(
         if rem:
             buf.extend(b"\x00" * (4 - rem))
 
-    # Bones (216 bytes each)
     bone_offset = len(mdl)
     bone_entries_pos = [bone_offset + i * 216 for i in range(len(bones))]
     mdl.extend(b"\x00" * (len(bones) * 216))
 
-    # Jigglebone parameter blocks right after bones
     jiggle_offsets: dict[int, int] = {}
     for i, b in enumerate(bones):
         if b.is_jiggle:
@@ -249,19 +251,16 @@ def compile_source_model(
             jiggle_offsets[i] = len(mdl)
             mdl.extend(_pack_jiggle_block(b))
 
-    # Textures (64 bytes each)
     pad4(mdl)
     tex_offset = len(mdl)
     tex_entries_pos = [tex_offset + i * 64 for i in range(len(materials))]
     mdl.extend(b"\x00" * (len(materials) * 64))
 
-    # CdTextures (1 folder entry -> 4-byte absolute offset to string)
     pad4(mdl)
     cdtex_offset = len(mdl)
     cdtex_folder = material_folder.strip("/").replace("/", "\\") + "\\"
     mdl.extend(b"\x00" * 4)
 
-    # BodyParts (16 bytes each) + Models (148 bytes each) + Meshes (116 bytes each)
     pad4(mdl)
     bp_offset = len(mdl)
     bp_entries_pos = [bp_offset + i * 16 for i in range(len(compiled_bodyparts))]
@@ -274,7 +273,6 @@ def compile_source_model(
         pad4(mdl)
         models_pos = len(mdl)
         mdl.extend(b"\x00" * (len(bp.models) * 148))
-        # Write bodypart header (sznameindex patched after string pool placed)
         struct.pack_into("<iii", mdl, bp_pos + 4, len(bp.models), 1, models_pos - bp_pos)
 
         for m_i, mod in enumerate(bp.models):
@@ -307,22 +305,18 @@ def compile_source_model(
                 mod.vertex_offset_global * 48,
             )
 
-    # Allocate strings for bones, textures, cdtextures
     bone_name_str_offs = [alloc_str(b.name) for b in bones]
     tex_name_str_offs = [alloc_str(m.name) for m in materials]
     cdtex_str_off = alloc_str(cdtex_folder)
 
-    # Append string pool
     pad4(mdl)
     str_pool_base = len(mdl)
     mdl.extend(str_pool)
     pad4(mdl)
 
-    # Patch bone entries
     for i, b in enumerate(bones):
         ep = bone_entries_pos[i]
         struct.pack_into("<ii", mdl, ep, (str_pool_base + bone_name_str_offs[i]) - ep, b.parent_idx)
-        # poseToBone = inv(world_bind), stored as 3x4 row-major (12 floats at +96)
         p2b = np.linalg.inv(b.world_bind)
         flat12 = [
             float(p2b[0, 0]), float(p2b[0, 1]), float(p2b[0, 2]), float(p2b[0, 3]),
@@ -333,7 +327,6 @@ def compile_source_model(
         if i in jiggle_offsets:
             struct.pack_into("<ii", mdl, ep + 164, 5, jiggle_offsets[i] - ep)
 
-    # Patch texture entries
     for i in range(len(materials)):
         ep = tex_entries_pos[i]
         struct.pack_into("<i", mdl, ep, (str_pool_base + tex_name_str_offs[i]) - ep)
@@ -341,12 +334,10 @@ def compile_source_model(
     # Patch cdtexture (ABSOLUTE offset from file start per SourceModelReader.cs:148!)
     struct.pack_into("<i", mdl, cdtex_offset, str_pool_base + cdtex_str_off)
 
-    # Patch bodypart name offsets
     for i in range(len(compiled_bodyparts)):
         ep = bp_entries_pos[i]
         struct.pack_into("<i", mdl, ep, (str_pool_base + bp_name_str_offs[i]) - ep)
 
-    # Patch MDL header
     mdl[0:4] = b"IDST"
     struct.pack_into("<ii", mdl, 4, 49, checksum)
     name_b = model_internal_name.encode("utf-8")[:63]
@@ -356,13 +347,18 @@ def compile_source_model(
     struct.pack_into("<ii", mdl, 204, len(materials), tex_offset)
     struct.pack_into("<ii", mdl, 212, 1, cdtex_offset)
     struct.pack_into("<ii", mdl, 232, len(compiled_bodyparts), bp_offset)
-    mdl_bytes = bytes(mdl)
+    return bytes(mdl)
 
-    # ── 3. Build DX90.VTX (v7, 33-byte StripGroupHeader) ──────────────────
+
+def _build_vtx_bytes(compiled_bodyparts: list[_CompiledBodyPart], checksum: int) -> bytes:
+    """Build DX90.VTX (v7, 33-byte StripGroupHeader, CW triangle winding)."""
     vtx = bytearray(36)
     bp_vtx_off = len(vtx)
     bp_vtx_pos = [bp_vtx_off + i * 8 for i in range(len(compiled_bodyparts))]
     vtx.extend(b"\x00" * (len(compiled_bodyparts) * 8))
+
+    vtx_v_dtype = np.dtype([("pad0", "4u1"), ("orig", "<u2"), ("pad1", "3u1")])
+    assert vtx_v_dtype.itemsize == 9
 
     for bp_i, bp in enumerate(compiled_bodyparts):
         bpp = bp_vtx_pos[bp_i]
@@ -372,7 +368,6 @@ def compile_source_model(
 
         for m_i, mod in enumerate(bp.models):
             mp = mods_pos + m_i * 8
-            # 1 LOD per model (even empty models get 1 empty LOD so VTX stays consistent)
             lod_pos = len(vtx)
             vtx.extend(b"\x00" * 12)  # ModelLODHeader = 12 bytes
             struct.pack_into("<ii", vtx, mp, 1, lod_pos - mp)
@@ -387,7 +382,6 @@ def compile_source_model(
 
             for ms_i, ms in enumerate(mod.meshes):
                 msp = meshes_pos + ms_i * 9
-                # 1 StripGroup (v7 = 33 bytes)
                 sg_pos = len(vtx)
                 vtx.extend(b"\x00" * 33)
                 struct.pack_into("<iiB", vtx, msp, 1, sg_pos - msp, 0)
@@ -399,19 +393,14 @@ def compile_source_model(
                 idx_flat = tris_cw.reshape(-1)
                 ni = len(idx_flat)
 
-                # VTX vertices: 9 bytes each, OriginalVertex uint16 at +4
                 verts_pos = len(vtx)
-                vtx_v_dtype = np.dtype([("pad0", "4u1"), ("orig", "<u2"), ("pad1", "3u1")])
-                assert vtx_v_dtype.itemsize == 9
                 v_arr = np.zeros(nv, dtype=vtx_v_dtype)
                 v_arr["orig"] = np.arange(nv, dtype=np.uint16)
                 vtx.extend(v_arr.tobytes())
 
-                # VTX indices: uint16[ni]
                 idxs_pos = len(vtx)
                 vtx.extend(idx_flat.tobytes())
 
-                # StripGroupHeader (33 bytes): numVerts, vertOffset, numIndices, indexOffset, numStrips, stripOffset, flags, numTopo, topoOffset
                 struct.pack_into(
                     "<iiiiiiBii",
                     vtx,
@@ -427,10 +416,29 @@ def compile_source_model(
                     0,
                 )
 
-    # Patch VTX header (36 bytes)
     struct.pack_into("<iiiiiiiii", vtx, 0, 7, 0, 0, 0, checksum, 1, 0, len(compiled_bodyparts), bp_vtx_off)
-    vtx_bytes = bytes(vtx)
+    return bytes(vtx)
 
+
+def compile_source_model(
+    model_internal_name: str,  # e.g. "survivors/survivor_namvet.mdl"
+    material_folder: str,      # e.g. "models/skyrim_erin_outfit"
+    bones: list[SourceBoneSpec],
+    parts: list[RetargetedPart],
+    materials: list[CompiledMaterial],
+) -> tuple[bytes, bytes, bytes]:
+    """Compile bones + parts + materials into (.mdl, .vvd, .dx90.vtx) bytes."""
+    compiled_bodyparts, vvd_arrays, total_verts = _collect_compiled_bodyparts(parts, materials)
+    if total_verts == 0:
+        raise ValueError("Cannot compile Source model with 0 vertices.")
+
+    checksum = (
+        zlib.crc32(f"{model_internal_name}|{total_verts}|{len(bones)}|{len(materials)}".encode("utf-8"))
+        & 0x7FFFFFFF
+    )
+    vvd_bytes = _build_vvd_bytes(vvd_arrays, total_verts, checksum)
+    mdl_bytes = _build_mdl_bytes(model_internal_name, material_folder, bones, materials, compiled_bodyparts, checksum)
+    vtx_bytes = _build_vtx_bytes(compiled_bodyparts, checksum)
     return mdl_bytes, vvd_bytes, vtx_bytes
 
 
@@ -438,8 +446,8 @@ def write_vpk(output_path: str | Path, files: dict[str, bytes]) -> Path:
     """Write a Source VPK v1 archive with 18-byte inline directory entries (0x7FFF).
 
     Verified against HD2ModManager's VpkArchive.cs (EntrySizeV2 = 18 bytes, version = 1).
+    Streams payload chunks sequentially to disk to avoid multi-copy peak memory spikes.
     """
-    # Group by (ext -> dir -> [(stem, data)])
     tree_map: dict[str, dict[str, list[tuple[str, bytes]]]] = {}
     for raw_path, payload in sorted(files.items()):
         norm = raw_path.replace("\\", "/").lstrip("/")
@@ -453,9 +461,9 @@ def write_vpk(output_path: str | Path, files: dict[str, bytes]) -> Path:
             stem, ext = fname, " "
         tree_map.setdefault(ext.lower(), {}).setdefault(dir_part.lower(), []).append((stem.lower(), payload))
 
-    # Build directory tree & data blob simultaneously
     tree = bytearray()
-    data_blob = bytearray()
+    payload_chunks: list[bytes] = []
+    data_cursor = 0
     for ext, dirs in sorted(tree_map.items()):
         tree.extend(ext.encode("utf-8") + b"\x00")
         for dir_part, entries in sorted(dirs.items()):
@@ -463,9 +471,10 @@ def write_vpk(output_path: str | Path, files: dict[str, bytes]) -> Path:
             for stem, payload in sorted(entries, key=lambda x: x[0]):
                 tree.extend(stem.encode("utf-8") + b"\x00")
                 crc = zlib.crc32(payload) & 0xFFFFFFFF
-                entry_offset = len(data_blob)
+                entry_offset = data_cursor
                 entry_len = len(payload)
-                data_blob.extend(payload)
+                data_cursor += entry_len
+                payload_chunks.append(payload)
                 # 18-byte VPK entry: crc(u32), preload(u16=0), archiveIndex(u16=0x7FFF), offset(u32), length(u32), terminator(u16=0xFFFF)
                 tree.extend(struct.pack("<IHHIIH", crc, 0, 0x7FFF, entry_offset, entry_len, 0xFFFF))
             tree.append(0)  # end of files in dir
@@ -475,5 +484,10 @@ def write_vpk(output_path: str | Path, files: dict[str, bytes]) -> Path:
     header = struct.pack("<III", 0x55AA1234, 1, len(tree))
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(header + bytes(tree) + bytes(data_blob))
+    with out.open("wb") as f:
+        f.write(header)
+        f.write(tree)
+        for chunk in payload_chunks:
+            f.write(chunk)
     return out
+

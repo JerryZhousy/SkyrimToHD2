@@ -335,6 +335,7 @@ def build_morphed_sliderset(
     weight: str | float | int,
     vfs: Mo2Vfs,
     diff_cache: DiffCache,
+    extra_zaps: list[str] | tuple[str, ...] = (),
 ) -> tuple[NifFile | None, dict[str, int]]:
     """Load SliderSet's base ShapeData NIF and apply BodySlide preset morphs + zaps + UV morphs.
 
@@ -361,6 +362,8 @@ def build_morphed_sliderset(
     zapped_verts_by_shape: dict[int, set[int]] = {}
     modified_shapes: set[int] = set()
 
+    extra_zaps_low = {z.strip().lower() for z in extra_zaps if z and z.strip()}
+
     for sl in ss.sliders:
         val_big = preset.big.get(sl.name, sl.big) / 100.0
         val_small = preset.small.get(sl.name, sl.small) / 100.0
@@ -371,7 +374,7 @@ def build_morphed_sliderset(
 
         if sl.zap:
             # Zap slider: remove triangles touching zapped vertices when active
-            active = (val <= 0.5) if sl.invert else (val > 0.5)
+            active = (sl.name.strip().lower() in extra_zaps_low) or ((val <= 0.5) if sl.invert else (val > 0.5))
             if not active:
                 continue
             for dref in sl.data_refs:
@@ -511,13 +514,14 @@ def find_body_slidersets(
     return out
 
 
-def find_outfit_slidersets(mod_dir: Path) -> list[SliderSetDef]:
+def find_outfit_slidersets(mod_dir: Path, preferred_zaps: list[str] | tuple[str, ...] = ()) -> list[SliderSetDef]:
     """Find all worn female BodySlide SliderSets inside an MO2 outfit mod directory."""
     sdir = mod_dir / "CalienteTools" / "BodySlide" / "SliderSets"
     if not sdir.is_dir():
         return []
-    sets: list[SliderSetDef] = []
-    seen_out: set[str] = set()
+    pref_low = {z.strip().lower() for z in preferred_zaps if z and z.strip()}
+    by_key: dict[str, SliderSetDef] = {}
+    order: list[str] = []
     for osp in sorted(sdir.glob("*.osp")):
         for ss in parse_osp(osp):
             low_nm = (ss.name + " " + ss.output_file + " " + ss.output_path).lower()
@@ -525,8 +529,12 @@ def find_outfit_slidersets(mod_dir: Path) -> list[SliderSetDef]:
             if any(k in low_nm for k in ("1stperson", "firstperson", "_m.nif")) or "\\male\\" in out_path_norm:
                 continue
             key = f"{ss.output_path}\\{ss.output_file}".lower()
-            if key in seen_out:
-                continue
-            seen_out.add(key)
-            sets.append(ss)
-    return sets
+            if key not in by_key:
+                by_key[key] = ss
+                order.append(key)
+            elif pref_low:
+                has_pref = any(sl.zap and sl.name.strip().lower() in pref_low for sl in ss.sliders)
+                prev_pref = any(sl.zap and sl.name.strip().lower() in pref_low for sl in by_key[key].sliders)
+                if has_pref and not prev_pref:
+                    by_key[key] = ss
+    return [by_key[k] for k in order]

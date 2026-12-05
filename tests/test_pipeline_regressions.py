@@ -711,6 +711,89 @@ class TestConfigAndCli(unittest.TestCase):
         self.assertEqual(len(s_l.shader.emissive_overlays), 0)
         self.assertGreaterEqual(len(logs), 2)
 
+        # Cross-atlas coplanar overlay (mismatched UVs) must be dropped without polluting base's overlays
+        s_base_a = _mk("BaseA.m", v_suit, NifShader(shader_type=1, textures=["atlas_a.dds"]))
+        s_base_a.uvs = np.array([[0.1, 0.1], [0.2, 0.1], [0.2, 0.2], [0.1, 0.2]], dtype=np.float32)
+        s_ov_b = _mk("OverlayB.tg", v_suit, NifShader(
+            shader_type=2, textures=["atlas_b_glow.dds", "", "atlas_b_em.dds"],
+            emissive_color=(0.0, 1.0, 1.0), emissive_mult=4.0, alpha_flags=4333,
+        ))
+        s_ov_b.uvs = np.array([[0.7, 0.7], [0.8, 0.7], [0.8, 0.8], [0.7, 0.8]], dtype=np.float32)
+        kept2, _ = deduplicate_coplanar_overlays_and_glass_sheaths([s_base_a, s_ov_b])
+        self.assertEqual([s.name for s in kept2], ["BaseA.m"])
+        self.assertEqual(len(s_base_a.shader.emissive_overlays), 0)
+
+    def test_uv_sampled_alpha_blend_and_balanced_emissive(self) -> None:
+        from PIL import Image
+        from skyrim_to_hd2.config import MaterialConfig, ProjectConfig
+        from skyrim_to_hd2.materials import MaterialCompiler
+        from skyrim_to_hd2.nif_reader import NifShader, NifShape
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # Atlas where left half (u < 0.5) is translucent latex (a=180), right half is empty UV gutter (a=0)
+            tex_rgba = np.zeros((64, 64, 4), dtype=np.uint8)
+            tex_rgba[:, :32, :3] = [30, 38, 40]
+            tex_rgba[:, :32, 3] = 180
+            tex_path = td_p / "trans_atlas.png"
+            Image.fromarray(tex_rgba, mode="RGBA").save(tex_path)
+
+            # Uniform glowing tube texture (cyan)
+            tube_rgba = np.full((32, 32, 4), [0, 214, 255, 255], dtype=np.uint8)
+            tube_path = td_p / "light_b.png"
+            Image.fromarray(tube_rgba, mode="RGBA").save(tube_path)
+
+            class _FakeVfs:
+                def resolve(self, rel: str):
+                    p = td_p / Path(rel).name
+                    return p if p.exists() else None
+
+            class _FakeDec:
+                def decode(self, path: Path, linear: bool = False):
+                    return np.array(Image.open(path).convert("RGBA"), dtype=np.uint8)
+
+            cfg = ProjectConfig()
+            cfg.materials = MaterialConfig(include_normal_maps=False, semi_transparent_dither=True)
+            comp = MaterialCompiler(cfg, _FakeVfs(), "test_model", td_p)
+            comp.decoder = _FakeDec()
+
+            verts = np.array([[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]], dtype=np.float32)
+            tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+            norms = np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float32), (4, 1))
+
+            # Case 1: UV lands strictly inside latex island (a=180) -> must NOT enter $alphatest / Bayer dither!
+            s_latex = NifShape(
+                name="Suit.t", source_nif="t.nif", vertices=verts, normals=norms,
+                uvs=np.array([[0.1, 0.1], [0.4, 0.1], [0.4, 0.4], [0.1, 0.4]], dtype=np.float32),
+                colors=None, triangles=tris, bone_names=[], bone_indices=None, bone_weights=None,
+                shader=NifShader(shader_type=1, textures=["trans_atlas.png"], alpha=0.85, alpha_flags=4333),
+            )
+            m_latex = comp.compile_shape_material(s_latex, "outfit")
+            self.assertNotIn("$alphatest", m_latex.vmt_text)
+            self.assertNotIn("$allowalphatocoverage", m_latex.vmt_text)
+
+            # Case 2: UV spans into real a=0 cutout region -> MUST enter $alphatest!
+            s_cutout = NifShape(
+                name="Lace.t", source_nif="t.nif", vertices=verts, normals=norms,
+                uvs=np.array([[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]], dtype=np.float32),
+                colors=None, triangles=tris, bone_names=[], bone_indices=None, bone_weights=None,
+                shader=NifShader(shader_type=1, textures=["trans_atlas.png"], alpha=0.85, alpha_flags=4333),
+            )
+            m_cutout = comp.compile_shape_material(s_cutout, "outfit")
+            self.assertIn('"$alphatest" "1"', m_cutout.vmt_text)
+
+            # Case 3: Uniform glowing tube gets balanced moderate emissive intensity (not blinding 10.0)
+            s_tube = NifShape(
+                name="Tube.l", source_nif="t.nif", vertices=verts, normals=norms,
+                uvs=np.array([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]], dtype=np.float32),
+                colors=None, triangles=tris, bone_names=[], bone_indices=None, bone_weights=None,
+                shader=NifShader(shader_type=1, textures=["light_b.png"], emissive_color=(0.5, 1.0, 1.0), emissive_mult=1.0),
+            )
+            m_tube = comp.compile_shape_material(s_tube, "outfit")
+            self.assertIn('"$selfillum" "1"', m_tube.vmt_text)
+            self.assertGreaterEqual(m_tube.emissive_intensity, 1.8)
+            self.assertLessEqual(m_tube.emissive_intensity, 4.0)
+
     def test_patch_hd2_material_emissive_in_place(self) -> None:
         from skyrim_to_hd2.materials import (
             _HD2_VAR_EMISSIVE_COLOR,
@@ -816,6 +899,1042 @@ class TestConfigAndCli(unittest.TestCase):
         t_w = np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float64)
         th, tw = _apply_spatial_physics_weights(t_pts, t_h, t_w, is_helmet=False, rig=rig, unit_role="outfit:evilfall re tail b")
         self.assertGreater(float(tw[1][th[1] == _murmur32_hd2("phys_tail_4")].sum()), 0.5)
+
+    def test_pr35_shoulder_reweight_and_inboard_protection(self) -> None:
+        from skyrim_to_hd2.joint_reweight import _murmur32_hd2, compute_shoulder_reweight
+
+        l_sh_h = _murmur32_hd2("l_shoulder")
+        l_cl_h = _murmur32_hd2("l_clavicle")
+        chest_h = _murmur32_hd2("chest")
+        phys_h = _murmur32_hd2("phys_breast_l")
+        bones = {
+            "l_shoulder": np.array([-0.178, -0.06, 1.50]),
+            "l_clavicle": np.array([-0.080, -0.04, 1.51]),
+            "l_elbow": np.array([-0.420, -0.06, 1.48]),
+        }
+        pts = np.array([
+            [-0.180, -0.06, 1.50],  # shoulder cap: 85% l_shoulder -> must hand off part to l_clavicle
+            [-0.120, -0.04, 1.45],  # inboard chest: 100% chest -> with allow_inboard_arm_gain=False must stay 0 shoulder
+            [-0.178, -0.06, 1.46],  # high jiggle influence (80% phys_breast_l) -> known/total < 0.70, must stay untouched
+        ], dtype=np.float64)
+        h_mat = np.array([
+            [l_sh_h, chest_h, -1],
+            [chest_h, -1, -1],
+            [l_sh_h, phys_h, -1],
+        ], dtype=np.int64)
+        w_mat = np.array([
+            [0.85, 0.15, 0.0],
+            [1.00, 0.00, 0.0],
+            [0.20, 0.80, 0.0],
+        ], dtype=np.float64)
+
+        oh, ow = compute_shoulder_reweight(pts, h_mat, w_mat, bones, allow_inboard_arm_gain=False)
+        sh0 = float(ow[0][oh[0] == l_sh_h].sum())
+        cl0 = float(ow[0][oh[0] == l_cl_h].sum())
+        self.assertLess(sh0, 0.80)
+        self.assertGreater(cl0, 0.15)
+        self.assertAlmostEqual(float(ow[0].sum()), 1.0, places=5)
+        # Inboard chest vertex must NOT gain shoulder weight when allow_inboard_arm_gain=False
+        self.assertEqual(float(ow[1][oh[1] == l_sh_h].sum()), 0.0)
+        # High jiggle vertex must stay untouched
+        self.assertAlmostEqual(float(ow[2][oh[2] == phys_h].sum()), 0.80, places=5)
+
+    def test_pr35_knee_depth_and_asymmetric_weight_blend(self) -> None:
+        from skyrim_to_hd2.joint_reweight import (
+            _murmur32_hd2,
+            compute_knee_weight_blend,
+            knee_calf_fraction,
+            knee_depth_correction,
+            knee_depth_shift,
+            knee_section_depths_batch,
+        )
+
+        # Recessed knee cross-section: back=-0.130, front=+0.056 -> center=-0.037 -> corr=+0.022 m
+        tris = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+        v_rel = np.array([
+            [-0.05, -0.130, -0.05], [0.05, -0.130, -0.05], [0.0, -0.130, 0.05],
+            [-0.05, 0.056, -0.05], [0.05, 0.056, -0.05], [0.0, 0.056, 0.05],
+        ], dtype=np.float64)
+        depths = knee_section_depths_batch(v_rel, tris)
+        self.assertEqual(len(depths), 2)
+        corr = knee_depth_correction(float(depths.min()), float(depths.max()))
+        self.assertAlmostEqual(corr, 0.022, places=4)
+        self.assertAlmostEqual(float(knee_depth_shift(corr, 0.90, 0.90, 0.50, 1.0)), 0.0, places=6)
+        self.assertAlmostEqual(float(knee_depth_shift(corr, 0.10, 0.90, 0.50, 1.0)), corr, places=6)
+        self.assertAlmostEqual(float(knee_depth_shift(corr, 0.50, 0.90, 0.50, 0.0)), 0.0, places=6)
+
+        # Asymmetric patella profile gives higher calf weight in front than behind at z = knee_z
+        self.assertGreater(float(knee_calf_fraction(0.0, 0.05)), float(knee_calf_fraction(0.0, -0.08)))
+
+        l_th_h = _murmur32_hd2("l_thigh")
+        l_kn_h = _murmur32_hd2("l_knee")
+        bones = {
+            "l_thigh": np.array([-0.10, -0.02, 0.90]),
+            "l_knee": np.array([-0.10, -0.02, 0.50]),
+            "l_foot": np.array([-0.10, -0.02, 0.10]),
+        }
+        k_pts = np.array([[-0.10, 0.03, 0.50]], dtype=np.float64)  # front of knee at pivot height
+        k_h = np.array([[l_th_h, l_kn_h]], dtype=np.int64)
+        k_w = np.array([[0.05, 0.95]], dtype=np.float64)
+        kh, kw = compute_knee_weight_blend(k_pts, k_h, k_w, bones, asymmetric_sides={"l"})
+        th_out = float(kw[0][kh[0] == l_th_h].sum())
+        kn_out = float(kw[0][kh[0] == l_kn_h].sum())
+        self.assertGreater(th_out, 0.25)
+        self.assertLess(kn_out, 0.75)
+        self.assertAlmostEqual(th_out + kn_out, 1.0, places=5)
+
+    def test_rigid_breast_and_pelvis_attachment_phys_tags(self) -> None:
+        from skyrim_to_hd2.hd2_base_mod import _extract_shape_head_and_phys_hints
+        from skyrim_to_hd2.nif_reader import NifShader, NifShape
+        from skyrim_to_hd2.skeleton import SkyrimSkeleton
+
+        class _FakeSkel:
+            world_mats = {"NPC Spine2 [Spn2]": np.eye(4), "NPC Pelvis [Pelv]": np.eye(4)}
+            parent_names: dict[str, str | None] = {}
+
+        skel = _FakeSkel()
+        verts = np.zeros((4, 3), dtype=np.float32)
+        norms = np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float32), (4, 1))
+        uvs = np.zeros((4, 2), dtype=np.float32)
+        tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        bi = np.zeros((4, 4), dtype=np.int32)
+        bw = np.array([[1.0, 0.0, 0.0, 0.0]] * 4, dtype=np.float32)
+
+        # Breast-only rigid device -> phys_tag == 6
+        s_toy = NifShape(
+            name="EFR_BreastToy.m", source_nif="b.nif", vertices=verts, normals=norms, uvs=uvs, colors=None,
+            triangles=tris, bone_names=["L Breast03", "R Breast03"], bone_indices=bi, bone_weights=bw, shader=NifShader(),
+        )
+        _hw, _cw, ptag = _extract_shape_head_and_phys_hints(s_toy, skel, {})
+        self.assertTrue(np.all(ptag == 6))
+
+        # Breast-to-spine flexible tube -> must NOT be tagged rigid 6 (has Spine2)
+        s_tube = NifShape(
+            name="EFR_BreastTube.m", source_nif="b.nif", vertices=verts, normals=norms, uvs=uvs, colors=None,
+            triangles=tris, bone_names=["L Breast03", "NPC Spine2 [Spn2]"], bone_indices=bi, bone_weights=bw, shader=NifShader(),
+        )
+        _hw2, _cw2, ptag2 = _extract_shape_head_and_phys_hints(s_tube, skel, {})
+        self.assertTrue(np.all(ptag2 == 0))
+
+        # Pelvic-embedded attachment -> phys_tag == 7
+        s_pelv = NifShape(
+            name="EFR_AnalToy.m", source_nif="a.nif", vertices=verts, normals=norms, uvs=uvs, colors=None,
+            triangles=tris, bone_names=["EFR_AnalToyBoneRE_SKSE"], bone_indices=bi, bone_weights=bw, shader=NifShader(),
+        )
+        _hw3, _cw3, ptag3 = _extract_shape_head_and_phys_hints(s_pelv, skel, {})
+        self.assertTrue(np.all(ptag3 == 7))
+
+        # Verify MeshInfo+0x24 flags layout contract: CullingBounds is at +8 (<7f), Flags is at +36 (u32)
+        mock_mesh_info = bytearray(64)
+        struct.pack_into("<7f", mock_mesh_info, 8, -0.3, -0.2, -0.5, 0.3, 0.2, 0.5, 0.6)
+        struct.pack_into("<I", mock_mesh_info, 36, 0x109)
+        cb = list(struct.unpack_from("<7f", mock_mesh_info, 8))
+        cb[4] += 0.002
+        cb[6] += 0.002
+        struct.pack_into("<7f", mock_mesh_info, 8, *cb)
+        self.assertEqual(struct.unpack_from("<I", mock_mesh_info, 36)[0], 0x109)
+
+    def test_translucent_material_synthesis_and_cutout_decal_preservation(self) -> None:
+        from PIL import Image
+        from skyrim_to_hd2.body_cull import deduplicate_coplanar_overlays_and_glass_sheaths
+        from skyrim_to_hd2.config import ProjectConfig
+        from skyrim_to_hd2.materials import MaterialCompiler, build_hd2_translucent_material_and_texture
+        from skyrim_to_hd2.nif_reader import NifShader, NifShape
+
+        verts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+        norms = np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float32), (4, 1))
+        uvs = np.array([[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]], dtype=np.float32)
+        tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+
+        # 1. Cutout alpha-test decal (`j2`) on translucent PVC base (`j`) must be preserved & offset outward,
+        # while pure blended glow pass (`g`) is still deduplicated!
+        s_j = NifShape(
+            name="EFR_Jacket.j", source_nif="j.nif", vertices=verts.copy(), normals=norms.copy(), uvs=uvs.copy(),
+            colors=None, triangles=tris.copy(), bone_names=[], bone_indices=None, bone_weights=None,
+            shader=NifShader(textures=["jacket.dds"], alpha_flags=0x10ED, alpha_threshold=128),
+        )
+        s_j2 = NifShape(
+            name="EFR_Jacket.j2", source_nif="j.nif", vertices=verts.copy(), normals=norms.copy(), uvs=uvs.copy(),
+            colors=None, triangles=tris.copy(), bone_names=[], bone_indices=None, bone_weights=None,
+            shader=NifShader(textures=["jacket_title.dds"], alpha_flags=0x0200, alpha_threshold=128),
+        )
+        s_g = NifShape(
+            name="EFR_Jacket.g", source_nif="j.nif", vertices=verts.copy(), normals=norms.copy(), uvs=uvs.copy(),
+            colors=None, triangles=tris.copy(), bone_names=[], bone_indices=None, bone_weights=None,
+            shader=NifShader(textures=["jacket_glow.dds"], shader_type=2, alpha_flags=0x10ED, emissive_color=(0.1, 0.8, 1.0), emissive_mult=2.0),
+        )
+        kept, _logs = deduplicate_coplanar_overlays_and_glass_sheaths([s_j, s_j2, s_g])
+        kept_names = [s.name for s in kept]
+        self.assertEqual(kept_names, ["EFR_Jacket.j", "EFR_Jacket.j2"])
+        self.assertAlmostEqual(float(kept[1].vertices[0, 1] - kept[0].vertices[0, 1]), 0.055, places=4)
+
+        # 2. Translucent PVC (p50=137) queues `translucent_spec`; opaque-leaning latex (p50=232) stays `advanced`
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            pvc_png = td_p / "pvc.png"
+            arr_pvc = np.zeros((32, 32, 4), dtype=np.uint8)
+            arr_pvc[4:28, 4:28] = [14, 24, 24, 137]
+            Image.fromarray(arr_pvc, mode="RGBA").save(pvc_png)
+
+            latex_png = td_p / "latex.png"
+            arr_lat = np.zeros((32, 32, 4), dtype=np.uint8)
+            arr_lat[4:28, 4:28] = [25, 32, 36, 232]
+            Image.fromarray(arr_lat, mode="RGBA").save(latex_png)
+
+            class _FakeVfs:
+                def resolve(self, rel: str):
+                    return pvc_png if "pvc" in rel else latex_png
+
+            cfg = ProjectConfig()
+            cfg.materials.include_normal_maps = False
+            comp = MaterialCompiler(cfg, _FakeVfs(), "test_tr", td_p / "cache")
+
+            s_pvc = NifShape(
+                name="EFR_Jacket.j", source_nif="j.nif", vertices=verts, normals=norms, uvs=uvs, colors=None,
+                triangles=tris, bone_names=[], bone_indices=None, bone_weights=None,
+                shader=NifShader(textures=["pvc.png"], alpha_flags=0x10ED),
+            )
+            cm_pvc = comp.compile_shape_material(s_pvc, "outfit_jacket")
+            self.assertIsNotNone(cm_pvc.translucent_spec)
+
+            s_lat = NifShape(
+                name="EFR_MainSuit.t", source_nif="b.nif", vertices=verts, normals=norms, uvs=uvs, colors=None,
+                triangles=tris, bone_names=[], bone_indices=None, bone_weights=None,
+                shader=NifShader(textures=["latex.png"], alpha_flags=0x10ED),
+            )
+            cm_lat = comp.compile_shape_material(s_lat, "outfit_body")
+            self.assertIsNone(cm_lat.translucent_spec)
+
+            mat_toc, tex_id, tex_toc, tex_gpu = build_hd2_translucent_material_and_texture(
+                mat_id=0x1122334455667788,
+                spec=cm_pvc.translucent_spec,
+                texconv_exe=None,
+                cache_dir=td_p / "cache",
+            )
+            self.assertEqual(struct.unpack_from("<Q", mat_toc, 24)[0], 0x84E5DE1CC6B74ADA)
+            self.assertEqual(struct.unpack_from("<Q", mat_toc, 140)[0], tex_id)
+            self.assertEqual(len(tex_toc), 340)
+            self.assertEqual(tex_toc[192:196], b"DDS ")
+            self.assertEqual(tex_toc[192 + 84 : 192 + 88], b"DX10")
+            self.assertGreater(len(tex_gpu), 0)
+
+    def test_loose_jacket_skips_skin_lock_and_activates_cropped_physics(self) -> None:
+        from scipy.spatial import cKDTree
+        from skyrim_to_hd2.hd2_base_ias_rig import BaseModIasCustomRig, IasExtraBone, _apply_spatial_physics_weights
+        from skyrim_to_hd2.ias_exporter import murmur32_hd2
+
+        canon_pos = {
+            "hips": np.array([0.0, 0.0, 1.00]),
+            "spine1": np.array([0.0, 0.0, 1.05]),
+            "spine2": np.array([0.0, 0.0, 1.20]),
+            "chest": np.array([0.0, -0.02, 1.38]),
+            "l_clavicle": np.array([-0.07, 0.0, 1.50]),
+            "r_clavicle": np.array([0.07, 0.0, 1.50]),
+            "l_shoulder": np.array([-0.18, -0.05, 1.50]),
+            "r_shoulder": np.array([0.18, -0.05, 1.50]),
+            "l_elbow": np.array([-0.42, -0.05, 1.36]),
+            "r_elbow": np.array([0.42, -0.05, 1.36]),
+        }
+        canon_mats = {}
+        for k, p in canon_pos.items():
+            m = np.eye(4, dtype=np.float64)
+            m[:3, 3] = p
+            canon_mats[k] = m
+
+        extras = []
+        for nm, par, pos in [
+            ("phys_jacket_back_1", "chest", np.array([0.0, -0.15, 1.30])),
+            ("phys_jacket_back_2", "phys_jacket_back_1", np.array([0.0, -0.17, 1.22])),
+            ("phys_jacket_l", "chest", np.array([-0.15, -0.08, 1.27])),
+            ("phys_jacket_r", "chest", np.array([0.15, -0.08, 1.27])),
+            ("phys_sleeve_l", "l_elbow", np.array([-0.47, -0.05, 1.29])),
+            ("phys_sleeve_r", "r_elbow", np.array([0.47, -0.05, 1.29])),
+        ]:
+            extras.append(IasExtraBone(name=nm, name_hash=murmur32_hd2(nm), parent_name=par, world_pos=pos))
+
+        rig = BaseModIasCustomRig(
+            canonical_world_col=canon_mats,
+            extra_bones=extras,
+            jiggle_bone_names=[e.name for e in extras],
+            z_ground_shift=0.0,
+            has_boots=False,
+            posture_strength=1.0,
+            diagnostics=[],
+        )
+
+        # Cropped jacket back/side/sleeve cloud (Z in 1.23..1.50 m)
+        pts_back = np.column_stack([
+            np.linspace(-0.10, 0.10, 30),
+            np.full(30, -0.14),
+            np.linspace(1.23, 1.50, 30),
+        ])
+        pts_slv = np.column_stack([
+            np.linspace(-0.52, -0.28, 20),
+            np.full(20, -0.06),
+            np.full(20, 1.28),
+        ])
+        pts = np.vstack([pts_back, pts_slv])
+        chest_h = murmur32_hd2("chest")
+        l_elb_h = murmur32_hd2("l_elbow")
+        l_sh_h = murmur32_hd2("l_shoulder")
+        mapped_h = np.full((len(pts), 4), -1, dtype=np.int64)
+        mapped_w = np.zeros((len(pts), 4), dtype=np.float64)
+        mapped_h[:30, 0] = chest_h
+        mapped_w[:30, 0] = 1.0
+        mapped_h[30:, 0] = l_elb_h
+        mapped_w[30:, 0] = 1.0
+
+        # Underlying skin with totally different bone (`l_shoulder=1.0`) right next to the jacket:
+        # jacket MUST NOT inherit skin weights!
+        skin_pts = pts.copy()
+        skin_h = np.full((len(pts), 4), -1, dtype=np.int64)
+        skin_w = np.zeros((len(pts), 4), dtype=np.float64)
+        skin_h[:, 0] = l_sh_h
+        skin_w[:, 0] = 1.0
+        skin_ref = (cKDTree(skin_pts), skin_h, skin_w)
+
+        out_h, out_w = _apply_spatial_physics_weights(
+            pts, mapped_h, mapped_w, is_helmet=False, rig=rig,
+            skin_ref=skin_ref, unit_role="outfit:evilfall re jacket b",
+            shoulder_fix=True, knee_blend=False,
+        )
+        # Jacket back must NOT have stolen `l_shoulder` from skin_ref!
+        self.assertFalse(np.any((out_h[:30] == l_sh_h) & (out_w[:30] > 0.01)))
+        # Cropped jacket back & puffy sleeve must activate phys_jacket_back_1/2 and phys_sleeve_l!
+        self.assertTrue(np.any((out_h[:30] == murmur32_hd2("phys_jacket_back_2")) & (out_w[:30] > 0.10)))
+        self.assertTrue(np.any((out_h[30:] == murmur32_hd2("phys_sleeve_l")) & (out_w[30:] > 0.10)))
+
+    def test_build_hd2_alphaclip_material_and_textures_layout(self) -> None:
+        from skyrim_to_hd2.materials import (
+            _HD2_VAR_DIRT_GLOBAL_AMOUNT,
+            _HD2_VAR_OPACITY_THRESHOLD,
+            build_hd2_custom_material_and_textures,
+        )
+
+        col = np.full((16, 16, 4), [250, 250, 250, 255], dtype=np.uint8)
+        opc = np.zeros((16, 16, 4), dtype=np.uint8)
+        opc[4:12, 4:12] = 255
+        nrm = np.full((16, 16, 4), [128, 128, 255, 110], dtype=np.uint8)
+        spec = {
+            "kind": "alphaclip",
+            "base_color_rgba": col,
+            "opacity_mask_rgba": opc,
+            "normal_rough_rgba": nrm,
+            "opacity_threshold": 0.5,
+        }
+        mat_toc, tex_list = build_hd2_custom_material_and_textures(0xAABBCCDD11223344, spec)
+        self.assertEqual(len(tex_list), 3)
+        t_cnt = struct.unpack_from("<I", mat_toc, 64)[0]
+        v_cnt = struct.unpack_from("<I", mat_toc, 104)[0]
+        self.assertGreaterEqual(t_cnt, 3)
+        tex_ids_off = 136 + 4 * t_cnt
+        for idx, (tid, ttoc, tgpu) in enumerate(tex_list):
+            self.assertEqual(struct.unpack_from("<Q", mat_toc, tex_ids_off + 8 * idx)[0], tid)
+            self.assertEqual(len(ttoc), 340)
+            self.assertGreater(len(tgpu), 0)
+        # BaseColor fallback DXGI format must be sRGB (29), normal/opacity linear (28)
+        self.assertEqual(struct.unpack_from("<I", tex_list[0][1], 192 + 128)[0], 28)
+        self.assertEqual(struct.unpack_from("<I", tex_list[1][1], 192 + 128)[0], 28)
+        self.assertEqual(struct.unpack_from("<I", tex_list[2][1], 192 + 128)[0], 29)
+        vt = 136 + 12 * t_cnt
+        va = vt + 20 * v_cnt
+        vals = {}
+        for i in range(v_cnt):
+            _c, _e, vid, off, _s = struct.unpack_from("<5I", mat_toc, vt + 20 * i)
+            if vid in (_HD2_VAR_DIRT_GLOBAL_AMOUNT, _HD2_VAR_OPACITY_THRESHOLD):
+                vals[vid] = struct.unpack_from("<f", mat_toc, va + off)[0]
+        self.assertAlmostEqual(vals[_HD2_VAR_DIRT_GLOBAL_AMOUNT], 0.0, places=5)
+        self.assertAlmostEqual(vals[_HD2_VAR_OPACITY_THRESHOLD], 0.5, places=5)
+
+    def test_split_sheer_uniform_islands_separates_breast_cup_from_patterned_belly(self) -> None:
+        from skyrim_to_hd2.body_cull import split_sheer_uniform_islands
+        from skyrim_to_hd2.nif_reader import NifShader, NifShape
+
+        # Build an atlas where u in [0.5..1.0] is uniform dark sheer (RGB=20, A=232)
+        # and u in [0.0..0.5] has high-contrast graphic pattern (white stripes on black)
+        atlas = np.full((64, 64, 4), [20, 20, 20, 232], dtype=np.uint8)
+        atlas[:, :32, :3] = 10
+        atlas[::4, :32, :3] = 240
+
+        # Island A (sheer cup, 320 verts = 16x20 grid), Island B (patterned belly, 320 verts)
+        def _make_grid(n_x: int, n_y: int, u0: float, u1: float, x_off: float):
+            xs = np.linspace(x_off, x_off + 1.0, n_x)
+            ys = np.linspace(0.0, 1.0, n_y)
+            us = np.linspace(u0, u1, n_x)
+            vs = np.linspace(0.1, 0.9, n_y)
+            verts, uvs = [], []
+            for j in range(n_y):
+                for i in range(n_x):
+                    verts.append([xs[i], ys[j], 0.0])
+                    uvs.append([us[i], vs[j]])
+            tris = []
+            for j in range(n_y - 1):
+                for i in range(n_x - 1):
+                    a = j * n_x + i
+                    tris.append([a, a + 1, a + n_x + 1])
+                    tris.append([a, a + n_x + 1, a + n_x])
+            return np.array(verts, dtype=np.float32), np.array(uvs, dtype=np.float32), np.array(tris, dtype=np.int32)
+
+        v_a, uv_a, t_a = _make_grid(20, 16, 0.60, 0.95, 0.0)
+        v_b, uv_b, t_b = _make_grid(20, 16, 0.05, 0.45, 5.0)
+        verts = np.vstack([v_a, v_b])
+        uvs = np.vstack([uv_a, uv_b])
+        tris = np.vstack([t_a, t_b + len(v_a)])
+        nrms = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), (len(verts), 1))
+        bi = np.zeros((len(verts), 4), dtype=np.int32)
+        bw = np.zeros((len(verts), 4), dtype=np.float32)
+        bw[:, 0] = 1.0
+        sh = NifShader(
+            shader_type=1,
+            textures=["TransB_Base_color B.dds"],
+            alpha=0.85,
+            alpha_flags=4333,
+            emissive_overlays=[{"diffuse_path": "TransB_Base_color_glow B.dds", "emissive_mult": 4.0}],
+        )
+        shape = NifShape(
+            name="EFR_MainSuit.t", source_nif="body.nif",
+            vertices=verts, normals=nrms, uvs=uvs, triangles=tris, colors=None,
+            bone_names=["NPC Spine2 [Spn2]"], bone_indices=bi, bone_weights=bw, shader=sh,
+        )
+        out_shapes, logs = split_sheer_uniform_islands([shape], lambda _p: atlas)
+        self.assertEqual(len(out_shapes), 2)
+        by_name = {s.name: s for s in out_shapes}
+        self.assertIn("EFR_MainSuit.t", by_name)
+        self.assertIn("EFR_MainSuit.t__sheer", by_name)
+        self.assertEqual(len(by_name["EFR_MainSuit.t__sheer"].vertices), len(v_a))
+        self.assertEqual(by_name["EFR_MainSuit.t__sheer"].shader.emissive_overlays, [])
+        self.assertEqual(len(by_name["EFR_MainSuit.t"].shader.emissive_overlays), 1)
+        self.assertTrue(any("Split uniform sheer island" in ln for ln in logs))
+
+    def test_staggered_decal_offsets_on_translucent_base(self) -> None:
+        from skyrim_to_hd2.body_cull import deduplicate_coplanar_overlays_and_glass_sheaths
+        from skyrim_to_hd2.nif_reader import NifShader, NifShape
+
+        verts = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32)
+        nrms = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), (4, 1))
+        uvs = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)
+        tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        bi = np.zeros((4, 4), dtype=np.int32)
+        bw = np.zeros((4, 4), dtype=np.float32)
+        bw[:, 0] = 1.0
+
+        s_base = NifShape("Jacket.j", "j.nif", verts.copy(), nrms.copy(), uvs.copy(), tris.copy(), None, [], bi, bw,
+                          NifShader(shader_type=1, textures=["j.dds"], alpha_flags=4333))
+        s_d1 = NifShape("Jacket.j2", "j.nif", verts.copy(), nrms.copy(), uvs.copy(), tris.copy(), None, [], bi, bw,
+                        NifShader(shader_type=1, textures=["j2.dds"], alpha_flags=4844))
+        s_d2 = NifShape("Jacket.g2", "j.nif", verts.copy(), nrms.copy(), uvs.copy(), tris.copy(), None, [], bi, bw,
+                        NifShader(shader_type=1, textures=["g2.dds"], alpha_flags=4844))
+        kept, _ = deduplicate_coplanar_overlays_and_glass_sheaths([s_base, s_d1, s_d2])
+        self.assertEqual([s.name for s in kept], ["Jacket.j", "Jacket.j2", "Jacket.g2"])
+        z_base = float(kept[0].vertices[:, 2].mean())
+        z_d1 = float(kept[1].vertices[:, 2].mean())
+        z_d2 = float(kept[2].vertices[:, 2].mean())
+        self.assertGreater(z_d1, z_base + 0.04)
+        self.assertGreater(z_d2, z_d1 + 0.02)
+
+    def test_patterned_net_shell_and_visible_micro_weave_sheer_cup(self) -> None:
+        from PIL import Image
+        from skyrim_to_hd2.body_cull import extract_translucent_patterned_net_shells
+        from skyrim_to_hd2.config import ProjectConfig
+        from skyrim_to_hd2.materials import MaterialCompiler
+        from skyrim_to_hd2.nif_reader import NifShader, NifShape
+
+        # Create a 64x64 PVC jacket texture: dark translucent holes (RGB=0, A=137) + cyan hex lines (RGB=15,100,95, A=137)
+        # + opaque black diamond patch (RGB=8,8,8, A=255)
+        img = np.full((64, 64, 4), [0, 0, 0, 137], dtype=np.uint8)
+        img[::6, :, :3] = [15, 100, 95]
+        img[:, ::6, :3] = [15, 100, 95]
+        img[24:40, 24:40] = [8, 8, 8, 255]
+
+        verts = np.tile(np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32), (30, 1))
+        nrms = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), (len(verts), 1))
+        uvs = np.tile(np.array([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]], dtype=np.float32), (30, 1))
+        tris = np.array([[4 * i, 4 * i + 1, 4 * i + 2] for i in range(30)], dtype=np.int32)
+        bi = np.zeros((len(verts), 4), dtype=np.int32)
+        bw = np.zeros((len(verts), 4), dtype=np.float32)
+        bw[:, 0] = 1.0
+
+        s_j = NifShape(
+            "EFR_Jacket.j", "j.nif", verts.copy(), nrms.copy(), uvs.copy(), tris.copy(), None, [], bi, bw,
+            NifShader(shader_type=1, textures=["jacket.png"], alpha_flags=4333),
+        )
+        out_s, logs = extract_translucent_patterned_net_shells([s_j], lambda _p: img)
+        self.assertEqual([s.name for s in out_s], ["EFR_Jacket.j", "EFR_Jacket.j__net"])
+        self.assertGreater(float(out_s[1].vertices[:, 2].mean() - out_s[0].vertices[:, 2].mean()), 0.03)
+        self.assertTrue(any("mesh-net shell" in ln for ln in logs))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            j_png = td_p / "jacket.png"
+            Image.fromarray(img, mode="RGBA").save(j_png)
+
+            class _Vfs:
+                def resolve(self, _rel: str):
+                    return j_png
+
+            cfg = ProjectConfig()
+            cfg.materials.include_normal_maps = True
+            comp = MaterialCompiler(cfg, _Vfs(), "test_net", td_p / "cache")
+
+            cm_base = comp.compile_shape_material(out_s[0], "outfit_jacket")
+            self.assertIsNotNone(cm_base.translucent_spec)
+            self.assertEqual(cm_base.translucent_spec.get("kind"), "translucent")
+
+            cm_net = comp.compile_shape_material(out_s[1], "outfit_jacket")
+            self.assertIsNotNone(cm_net.translucent_spec)
+            self.assertEqual(cm_net.translucent_spec.get("kind"), "alphaclip")
+
+            # Split sheer bodysuit cup (`__sheer`) MUST compile to smooth pattern-free glossy black wet-latex
+            # `advanced.material` (`kind == "glossy_latex"` — NOT invisible translucent, and ZERO hexagons!)
+            s_cup = NifShape(
+                "EFR_MainSuit.t__sheer", "b.nif", verts[:4].copy(), nrms[:4].copy(), uvs[:4].copy(), tris[:1].copy(),
+                None, [], bi[:4], bw[:4], NifShader(shader_type=1, textures=["jacket.png"], alpha=0.85, alpha_flags=4333),
+            )
+            cm_cup = comp.compile_shape_material(s_cup, "outfit_body")
+            self.assertIsNotNone(cm_cup.translucent_spec)
+            assert cm_cup.translucent_spec is not None
+            self.assertEqual(cm_cup.translucent_spec.get("kind"), "glossy_latex")
+            self.assertTrue(any("glossy black latex" in d for d in cm_cup.diagnostics))
+
+            from skyrim_to_hd2.materials import build_hd2_custom_material_and_textures
+            mat_toc, tex_list = build_hd2_custom_material_and_textures(
+                mat_id=0xCAFEBABE12345678, spec=cm_cup.translucent_spec
+            )
+            self.assertEqual(len(tex_list), 3)
+            t_cnt = struct.unpack_from("<I", mat_toc, 64)[0]
+            v_cnt = struct.unpack_from("<I", mat_toc, 104)[0]
+            tid_base = 136 + 4 * t_cnt
+            self.assertEqual(struct.unpack_from("<Q", mat_toc, tid_base + 8 * 2)[0], tex_list[0][0])
+            self.assertEqual(struct.unpack_from("<Q", mat_toc, tid_base + 8 * 3)[0], tex_list[1][0])
+            self.assertEqual(struct.unpack_from("<Q", mat_toc, tid_base + 8 * 5)[0], tex_list[2][0])
+            vt = 136 + 12 * t_cnt
+            va = vt + 20 * v_cnt
+            var_vals = {}
+            for i in range(v_cnt):
+                _cls, _el, vid, off, _st = struct.unpack_from("<5I", mat_toc, vt + 20 * i)
+                var_vals[vid] = struct.unpack_from("<f", mat_toc, va + off)[0]
+            self.assertAlmostEqual(var_vals[0xB132B95E], 0.85, places=3)  # ClearcoatIntensity
+            self.assertAlmostEqual(var_vals[0x868E1F43], 0.10, places=3)  # ClearcoatRoughness
+            self.assertAlmostEqual(var_vals[0x38DAE7BD], 0.0, places=3)   # SubsurfaceIntensity
+            self.assertAlmostEqual(var_vals[0x02F6DC5B], 0.0, places=3)   # EmissiveIntensity
+
+            # Merged colored glow overlay (belly/glove hexagons) must stay subdued (0.40..0.75) below HDR bloom!
+            gl_img = np.zeros((64, 64, 4), dtype=np.uint8)
+            gl_img[20:32, 20:32] = [40, 230, 255, 255]
+            gl_png = td_p / "glow_hex.png"
+            Image.fromarray(gl_img, mode="RGBA").save(gl_png)
+
+            class _VfsGlow:
+                def resolve(self, rel: str):
+                    return gl_png if "glow" in rel else j_png
+
+            comp_g = MaterialCompiler(cfg, _VfsGlow(), "test_glow", td_p / "cache2")
+            sh_belly = NifShader(shader_type=1, textures=["jacket.png"], alpha=1.0, alpha_flags=0)
+            sh_belly.emissive_overlays = [{
+                "name": "EFR_MainSuit.tg",
+                "diffuse_path": "glow_hex.png",
+                "glow_path": "glow_hex.png",
+                "emissive_color": (0.5, 1.0, 1.0),
+                "emissive_mult": 4.0,
+                "is_glow_pass": True,
+                "has_alpha_test": False,
+            }]
+            s_belly = NifShape("EFR_MainSuit.t", "b.nif", verts[:4].copy(), nrms[:4].copy(), uvs[:4].copy(), tris[:1].copy(), None, [], bi[:4], bw[:4], sh_belly)
+            cm_belly = comp_g.compile_shape_material(s_belly, "outfit_body")
+            self.assertGreaterEqual(cm_belly.emissive_intensity, 0.40)
+            self.assertLessEqual(cm_belly.emissive_intensity, 0.75)
+
+    def test_hex_micro_weave_closed_six_walls_and_lscm_conformal_uvs(self) -> None:
+        from skyrim_to_hd2.body_cull import _compute_lscm_conformal_uvs
+        from skyrim_to_hd2.materials import _build_hex_micro_weave_textures
+
+        # 1. Verify `_build_hex_micro_weave_textures` draws ALL 6 closed hexagon walls (including
+        # vertical walls between horizontally adjacent cells — NOT open sawtooth zigzags!).
+        cols = 20
+        size = 512
+        diff, nrm = _build_hex_micro_weave_textures(size=size, cols=cols)
+        self.assertEqual(diff.shape, (size, size, 4))
+        self.assertEqual(nrm.shape, (size, size, 4))
+        # Row 0 passes straight through sub-grid A hex centers (y = 0) and vertical walls at x = (i + 0.5) / cols!
+        row0 = diff[0, :, 2].astype(np.float32)  # blue channel
+        cell_interior_b = float(row0[0])
+        wall_px = int(round(0.5 / cols * size))
+        vert_wall_b = float(row0[wall_px])
+        self.assertGreater(vert_wall_b - cell_interior_b, 12.0, "Vertical hex walls missing (sawtooth zigzag regression!)")
+        # Also verify diagonal walls are present (mid-row between A and B centers)
+        diag_row = diff[size // 8, :, 2].astype(np.float32)
+        self.assertGreater(float(diag_row.max() - diag_row.min()), 12.0)
+
+        # 2. Verify `_compute_lscm_conformal_uvs` unwraps a curved hemisphere dome with near-1.0x anisotropy
+        # and zero folded triangles (unlike cylindrical Z projection which stretches upper slopes 15-30x!).
+        nu, nv = 14, 14
+        us = np.linspace(-1.0, 1.0, nu)
+        vs = np.linspace(-1.0, 1.0, nv)
+        uu, vv = np.meshgrid(us, vs)
+        rr2 = np.clip(uu * uu + vv * vv, 0.0, 1.6)
+        dome_y = -np.sqrt(np.maximum(2.0 - rr2, 0.1))  # strong forward breast-like dome bulge
+        V = np.stack([uu.ravel() * 10.0, dome_y.ravel() * 8.0, vv.ravel() * 10.0], axis=1).astype(np.float32)
+        tris = []
+        for j in range(nv - 1):
+            for i in range(nu - 1):
+                a = j * nu + i
+                tris.append([a, a + 1, a + nu + 1])
+                tris.append([a, a + nu + 1, a + nu])
+        F = np.asarray(tris, dtype=np.int32)
+        uv = _compute_lscm_conformal_uvs(V, F)
+        self.assertIsNotNone(uv)
+        assert uv is not None
+        self.assertEqual(uv.shape, (len(V), 2))
+        ua, ub, uc = uv[F[:, 0]], uv[F[:, 1]], uv[F[:, 2]]
+        du1, du2 = ub - ua, uc - ua
+        sarea = 0.5 * (du1[:, 0] * du2[:, 1] - du1[:, 1] * du2[:, 0])
+        # Zero folded triangles (all same orientation)
+        self.assertEqual(min(int((sarea > 0).sum()), int((sarea < 0).sum())), 0)
+        # Measure median UV anisotropy across dome triangles
+        aniso = []
+        for i in range(len(F)):
+            e1 = V[F[i, 1]] - V[F[i, 0]]
+            e2 = V[F[i, 2]] - V[F[i, 0]]
+            t1 = e1 / np.linalg.norm(e1)
+            n = np.cross(e1, e2)
+            n /= np.linalg.norm(n)
+            t2 = np.cross(n, t1)
+            P = np.array([[np.dot(e1, t1), np.dot(e2, t1)], [np.dot(e1, t2), np.dot(e2, t2)]])
+            U = np.array([[du1[i, 0], du2[i, 0]], [du1[i, 1], du2[i, 1]]])
+            sv = np.linalg.svd(U @ np.linalg.inv(P), compute_uv=False)
+            aniso.append(float(sv[0] / sv[1]))
+        self.assertLess(float(np.percentile(aniso, 95)), 1.25)
+
+    def test_dxt5_dds_header_unpack_and_zap_sliderset_selection(self) -> None:
+        import tempfile
+        from skyrim_to_hd2.bodyslide import find_outfit_slidersets
+        from skyrim_to_hd2.hd2_base_mod import _bucket_outfit_parts_smart
+        from skyrim_to_hd2.materials import _read_uncompressed_dds_rgba
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            # 1. Non-DX10 DXT5 DDS header must cleanly return None (not raise struct ValueError!)
+            dds_buf = bytearray(128)
+            dds_buf[0:4] = b"DDS "
+            struct.pack_into("<II", dds_buf, 12, 4, 4)
+            struct.pack_into("<I4s5I", dds_buf, 80, 0x4, b"DXT5", 0, 0, 0, 0, 0)
+            dds_p = tp / "test_dxt5.dds"
+            dds_p.write_bytes(bytes(dds_buf))
+            self.assertIsNone(_read_uncompressed_dds_rgba(dds_p))
+
+            # 2. find_outfit_slidersets(..., preferred_zaps=["Hide Straps"]) picks Strap Zap variant
+            sdir = tp / "CalienteTools" / "BodySlide" / "SliderSets"
+            sdir.mkdir(parents=True)
+            osp_xml = """<SliderSets>
+  <SliderSet name="Test Jacket">
+    <DataFolder>Test</DataFolder>
+    <SourceFile>Jacket.nif</SourceFile>
+    <OutputPath>meshes\\Test</OutputPath>
+    <OutputFile>Jacket</OutputFile>
+  </SliderSet>
+  <SliderSet name="Test Jacket - Strap Zap">
+    <DataFolder>Test</DataFolder>
+    <SourceFile>Jacket.nif</SourceFile>
+    <OutputPath>meshes\\Test</OutputPath>
+    <OutputFile>Jacket</OutputFile>
+    <Slider name="Hide Straps" zap="true" small="0" big="0" />
+  </SliderSet>
+</SliderSets>"""
+            (sdir / "Test.osp").write_text(osp_xml, encoding="utf-8")
+            plain = find_outfit_slidersets(tp)
+            self.assertEqual(plain[0].name, "Test Jacket")
+            zapped = find_outfit_slidersets(tp, preferred_zaps=["Hide Straps"])
+            self.assertEqual(zapped[0].name, "Test Jacket - Strap Zap")
+
+        # 3. _bucket_outfit_parts_smart keeps Jacket and Tail isolated when bucketing into 3 groups
+        fake_parts = [
+            ("Top_1", [], False),
+            ("Pants_1", [], False),
+            ("Jacket_1", [], False),
+            ("Boots_1", [], True),
+            ("Tail_1", [], False),
+        ]
+        slot_groups = [[{"unit_id": "0x1"}, {"unit_id": "0x2"}], [{"unit_id": "0x3"}, {"unit_id": "0x4"}], [{"unit_id": "0x5"}]]
+        buckets = _bucket_outfit_parts_smart(fake_parts, slot_groups)
+        self.assertEqual(len(buckets), 3)
+        self.assertEqual([p[0] for p in buckets[0]], ["Jacket_1"])
+        self.assertEqual([p[0] for p in buckets[2]], ["Tail_1"])
+        self.assertEqual([p[0] for p in buckets[1]], ["Top_1", "Pants_1", "Boots_1"])
+
+
+class TestRefactorAndVectorizationRegressions(unittest.TestCase):
+    def test_dilate_visible_rgb_does_not_wrap_across_borders(self) -> None:
+        from skyrim_to_hd2.materials import _dilate_visible_rgb
+
+        rgb = np.zeros((8, 8, 3), dtype=np.uint8)
+        vis = np.zeros((8, 8), dtype=bool)
+        # Single bright red pixel on the right-bottom corner; opposite borders must receive
+        # the clamped fallback color (255, 140, 140), NOT the wrapped (255, 10, 20) pixel.
+        rgb[7, 7] = [255, 10, 20]
+        vis[7, 7] = True
+        out = _dilate_visible_rgb(rgb, vis, passes=3)
+        self.assertEqual(tuple(int(x) for x in out[7, 6]), (255, 10, 20))
+        self.assertEqual(tuple(int(x) for x in out[6, 7]), (255, 10, 20))
+        self.assertEqual(tuple(int(x) for x in out[7, 0]), (255, 140, 140))
+        self.assertEqual(tuple(int(x) for x in out[0, 7]), (255, 140, 140))
+
+    def test_strips_to_triangles_parity_and_degenerate_filtering(self) -> None:
+        from skyrim_to_hd2.nif_reader import _strips_to_triangles
+
+        # Strip indices [0,1,2,2,3,4]: i=0 (even)->(0,1,2), i=1,2 degenerate, i=3 (odd)->(2,4,3)
+        tris = _strips_to_triangles([[0, 1, 2, 2, 3, 4], [5, 6]])
+        self.assertEqual(tris.tolist(), [[0, 1, 2], [2, 4, 3]])
+
+    def test_triangle_connected_components_csgraph(self) -> None:
+        from skyrim_to_hd2.body_cull import _triangle_connected_components
+
+        # 2x2 grid (tris 0..7, vertices 0..8) + separate island triangle (tri 8, vertices 9..11)
+        grid_tris = [
+            [0, 1, 4], [0, 4, 3],
+            [1, 2, 5], [1, 5, 4],
+            [3, 4, 7], [3, 7, 6],
+            [4, 5, 8], [4, 8, 7],
+            [9, 10, 11],
+        ]
+        tris = np.array(grid_tris, dtype=np.int32)
+        comps = _triangle_connected_components(12, tris)
+        comp_sets = sorted((set(int(t) for t in c) for c in comps), key=len)
+        self.assertEqual(comp_sets, [{8}, set(range(8))])
+
+    def test_preview_large_triangle_rasterization_exact_depth(self) -> None:
+        from skyrim_to_hd2.preview import _render_panel
+
+        # Two large overlapping triangles (area_bb >> 256 px^2) in HD2 space (+Y front):
+        # red triangle in front (y=+0.4), blue triangle behind (y=-0.4)
+        verts = np.array([
+            [-0.4, 0.4, 0.0], [0.4, 0.4, 0.0], [0.0, 0.4, 0.8],
+            [-0.5, -0.4, 0.0], [0.5, -0.4, 0.0], [0.0, -0.4, 0.9],
+        ], dtype=np.float64)
+        tris = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+        colors = np.array([[220, 40, 40], [40, 60, 220]], dtype=np.uint8)
+        img = _render_panel(verts, tris, colors, view="front", width=160, height=160, coord_mode="hd2")
+        arr = np.asarray(img)
+        # Center of overlap must show front red triangle (R > B)
+        cy, cx = 85, 80
+        self.assertGreater(int(arr[cy, cx, 0]), int(arr[cy, cx, 2]) + 40)
+
+    def test_build_source_rig_and_retarget_stage_helpers_and_arm_lut(self) -> None:
+        from skyrim_to_hd2.config import RigConfig
+        from skyrim_to_hd2.nif_reader import NifFile, NifShader, NifShape
+        from skyrim_to_hd2.skeleton import VALVE_BONES, SkyrimSkeleton, build_source_rig_and_retarget
+
+        def _mat(x: float, y: float, z: float) -> np.ndarray:
+            m = np.eye(4, dtype=np.float64)
+            m[:3, 3] = [x, y, z]
+            return m
+
+        world_mats = {
+            "NPC Pelvis [Pelv]": _mat(0.0, 0.0, 70.0),
+            "NPC Spine [Spn0]": _mat(0.0, 0.0, 80.0),
+            "NPC Spine1 [Spn1]": _mat(0.0, 0.0, 92.0),
+            "NPC Spine2 [Spn2]": _mat(0.0, 0.0, 104.0),
+            "NPC Neck [Neck]": _mat(0.0, 0.0, 118.0),
+            "NPC Head [Head]": _mat(0.0, 0.0, 126.0),
+            "NPC L Clavicle [LClv]": _mat(-6.0, 0.0, 112.0),
+            "NPC L UpperArm [LUar]": _mat(-14.0, 0.0, 112.0),
+            "NPC L Forearm [LLar]": _mat(-24.0, 0.0, 92.0),
+            "NPC L Hand [LHnd]": _mat(-32.0, 0.0, 74.0),
+            "NPC R Clavicle [RClv]": _mat(6.0, 0.0, 112.0),
+            "NPC R UpperArm [RUar]": _mat(14.0, 0.0, 112.0),
+            "NPC R Forearm [RLar]": _mat(24.0, 0.0, 92.0),
+            "NPC R Hand [RHnd]": _mat(32.0, 0.0, 74.0),
+            "NPC L Thigh [LThg]": _mat(-7.0, 0.0, 66.0),
+            "NPC L Calf [LClf]": _mat(-7.0, 0.0, 36.0),
+            "NPC L Foot [Lft ]": _mat(-7.0, 0.0, 6.0),
+            "NPC L Toe0 [LToe]": _mat(-7.0, 6.0, 2.0),
+            "NPC R Thigh [RThg]": _mat(7.0, 0.0, 66.0),
+            "NPC R Calf [RClf]": _mat(7.0, 0.0, 36.0),
+            "NPC R Foot [Rft ]": _mat(7.0, 0.0, 6.0),
+            "NPC R Toe0 [RToe]": _mat(7.0, 6.0, 2.0),
+            "HairTail_1": _mat(0.0, -8.0, 120.0),
+            "HairTail_2": _mat(0.0, -10.0, 110.0),
+        }
+        parents = {
+            "NPC Spine [Spn0]": "NPC Pelvis [Pelv]",
+            "NPC Spine1 [Spn1]": "NPC Spine [Spn0]",
+            "NPC Spine2 [Spn2]": "NPC Spine1 [Spn1]",
+            "NPC Neck [Neck]": "NPC Spine2 [Spn2]",
+            "NPC Head [Head]": "NPC Neck [Neck]",
+            "HairTail_1": "NPC Head [Head]",
+            "HairTail_2": "NPC Head [Head]",
+        }
+        dummy_nif = NifFile(
+            path=Path("dummy.nif"),
+            user_ver=12,
+            stream_ver=100,
+            nodes={},
+            nodes_by_name={},
+            shapes=[],
+        )
+        skel = SkyrimSkeleton(nif=dummy_nif, world_mats=world_mats, parent_names=parents)
+
+        verts = np.array([
+            [-16.0, 0.0, 108.0],
+            [-22.0, 0.0, 95.0],
+            [0.0, -9.0, 115.0],
+            [0.0, -11.0, 106.0],
+        ], dtype=np.float64)
+        nrms = np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float64), (4, 1))
+        uvs = np.zeros((4, 2), dtype=np.float64)
+        tris = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int32)
+        bnames = ["NPC L UpperArm [LUar]", "NPC L Forearm [LLar]", "HairTail_1", "HairTail_2"]
+        bi = np.array([[0, 1, -1, -1], [1, -1, -1, -1], [2, -1, -1, -1], [3, -1, -1, -1]], dtype=np.int32)
+        bw = np.array([[0.6, 0.4, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+        shape = NifShape("TestSleeveAndHair", "test.nif", verts, nrms, uvs, tris, None, bnames, bi, bw, NifShader())
+
+        cfg = RigConfig(repose_to_tpose=True, align_arms_to_ramune=True, export_jigglebones=True, jiggle_max_bones=8)
+        bone_specs, parts, bone_map = build_source_rig_and_retarget([(shape, "mat0", False)], skel, cfg)
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(len(bone_specs), len(VALVE_BONES) + 2)
+        # Flattened HairTail_2 should infer HairTail_1 as its chain parent
+        spec_by_name = {b.name: (i, b) for i, b in enumerate(bone_specs)}
+        self.assertEqual(spec_by_name["HairTail_2"][1].parent_idx, spec_by_name["HairTail_1"][0])
+        # Weights sum to 1.0 for every vertex
+        self.assertTrue(np.allclose(parts[0].bone_weights.sum(axis=1), 1.0, atol=1e-5))
+        self.assertIn("HairTail_1", bone_map)
+
+
+# ── Synthetic Stingray Unit builder for binary round-trip tests ───────────────
+
+_SYN_NODES: list[tuple[str, tuple[float, float, float]]] = [
+    ("root", (0.0, 0.0, 0.0)),
+    ("hips", (0.0, 0.0, 1.05)),
+    ("chest", (0.0, 0.0, 1.30)),
+    ("l_clavicle", (-0.05, 0.0, 1.42)),
+    ("l_shoulder", (-0.16, 0.0, 1.40)),
+    ("l_elbow", (-0.45, 0.0, 1.38)),
+    ("l_thigh", (-0.09, 0.0, 0.95)),
+    ("l_knee", (-0.09, 0.0, 0.55)),
+    ("l_foot", (-0.09, 0.0, 0.10)),
+]
+
+# (position, [(palette slot, weight), ...]) — slot == node index (identity remap).
+_SYN_VERTS: list[tuple[tuple[float, float, float], list[tuple[int, float]]]] = [
+    ((-0.12, 0.0, 1.40), [(4, 1.0)]),      # 100% l_shoulder, medial -> should hand off to clavicle
+    ((-0.10, 0.0, 1.41), [(4, 1.0)]),
+    ((-0.08, 0.0, 1.39), [(4, 1.0)]),
+    ((-0.09, 0.0, 0.56), [(6, 0.5), (7, 0.5)]),  # thigh/knee band
+    ((-0.09, 0.0, 0.54), [(6, 0.5), (7, 0.5)]),
+    ((0.0, 0.0, 1.30), [(2, 1.0)]),        # far from the shoulder pivot -> untouched
+    ((0.0, 0.05, 1.25), [(2, 1.0)]),
+    ((-0.09, 0.0, 0.20), [(8, 1.0)]),
+]
+
+
+def _make_synthetic_unit(*, bw_fmt: int = 35, bi_fmt: int = 28) -> tuple["PatchEntryPayload", dict[str, int]]:
+    """Build a minimal but structurally valid Stingray Unit (Stream#0 only).
+
+    Component order is POSITION(12B) / NORMAL(4B) / BONE_WEIGHT / BONE_INDEX, mirroring the
+    real fmt-29 donor Units where a too-wide weight write would run into the bone indices.
+    """
+    from skyrim_to_hd2.ias_exporter import TYPE_UNIT, PatchEntryPayload
+
+    bw_size = {35: 8, 3: 16, 29: 4}[bw_fmt]
+    bi_size = {28: 4, 24: 16}[bi_fmt]
+    pos_off, nrm_off = 0, 12
+    bw_off = nrm_off + 4
+    bi_off = bw_off + bw_size
+    stride = bi_off + bi_size
+    n_v = len(_SYN_VERTS)
+    n_nodes = len(_SYN_NODES)
+
+    # ── vertex + index buffers ────────────────────────────────────────────────
+    vbuf = np.zeros((n_v, stride), dtype=np.uint8)
+    for vi, (pos, wts) in enumerate(_SYN_VERTS):
+        vbuf[vi, pos_off : pos_off + 12] = np.asarray(pos, dtype=np.float32).view(np.uint8)
+        vbuf[vi, nrm_off : nrm_off + 4] = np.array([512 | (512 << 10)], dtype=np.uint32).view(np.uint8)
+        bw = np.zeros((1, 4), dtype=np.float16 if bw_fmt == 35 else np.float32)
+        bi = np.zeros((1, 4), dtype=np.uint8 if bi_fmt == 28 else np.uint32)
+        for slot, w in enumerate([x[1] for x in wts]):
+            bw[0, slot] = w
+            bi[0, slot] = wts[slot][0]
+        if bw_fmt == 29:
+            # 4x u8 normalized, as emitted by some third-party donor mods
+            packed = np.zeros((1, 4), dtype=np.uint8)
+            for slot, w in enumerate([x[1] for x in wts]):
+                packed[0, slot] = int(round(w * 255.0))
+            vbuf[vi, bw_off : bw_off + bw_size] = packed.view(np.uint8)
+        else:
+            vbuf[vi, bw_off : bw_off + bw_size] = bw.view(np.uint8)
+        vbuf[vi, bi_off : bi_off + bi_size] = bi.view(np.uint8)
+
+    tris = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.uint16)
+    ibuf = tris.reshape(-1).astype(np.uint16).tobytes()
+
+    gpu = bytearray()
+    gpu += vbuf.tobytes()
+    while len(gpu) % 4:
+        gpu.append(0)
+    i_off = len(gpu)
+    gpu += ibuf
+    gpu += b"\x00" * max(0, 2048 - len(gpu))  # `_decode_unit` ignores Units with tiny gpu blobs
+
+    # ── TransformInfo block ───────────────────────────────────────────────────
+    t_off = 0x100
+    t_buf = bytearray(16 + n_nodes * 136)
+    struct.pack_into("<4I", t_buf, 0, n_nodes, 0, 0, 0)
+    loc_off = 16
+    mat_off = loc_off + n_nodes * 64
+    ent_off = mat_off + n_nodes * 64
+    hsh_off = ent_off + n_nodes * 4
+    for i, (name, pos) in enumerate(_SYN_NODES):
+        struct.pack_into("<9f3f3ff", t_buf, loc_off + i * 64, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0)
+        world = np.eye(4, dtype=np.float64)
+        world[3, :3] = pos  # bone head position (row-vector convention)
+        struct.pack_into("<16f", t_buf, mat_off + i * 64, *world.reshape(-1).tolist())
+        struct.pack_into("<HH", t_buf, ent_off + i * 4, 0 if i == 0 else 1, 0)
+        struct.pack_into("<I", t_buf, hsh_off + i * 4, murmur32_hd2(name))
+
+    # ── BoneInfo block (one LOD record, identity remap) ───────────────────────
+    nb = n_nodes
+    mat_o, ri_o = 16, 16 + nb * 64
+    rm_o = ri_o + nb * 4
+    rm_tbl_sz = 4 + 8 + nb * 4
+    rec = bytearray(rm_o + rm_tbl_sz)
+    struct.pack_into("<4I", rec, 0, nb, mat_o, ri_o, rm_o)
+    for k in range(nb):
+        struct.pack_into("<16f", rec, mat_o + k * 64, *np.eye(4, dtype=np.float64).reshape(-1).tolist())
+        struct.pack_into("<I", rec, ri_o + k * 4, k)
+    struct.pack_into("<I", rec, rm_o, 1)
+    struct.pack_into("<II", rec, rm_o + 4, 12, nb)
+    for k in range(nb):
+        struct.pack_into("<I", rec, rm_o + 12 + k * 4, k)
+    bi_block = bytearray(struct.pack("<I", 1) + struct.pack("<I", 8) + bytes(rec))
+
+    # ── StreamInfo (Stream#0) ─────────────────────────────────────────────────
+    st_off = t_off + len(t_buf) + len(bi_block)
+    st_buf = bytearray(16 + 432)
+    struct.pack_into("<II", st_buf, 0, 1, 16)
+    st0 = 16
+    comps = [
+        (0, 2, 0),          # POSITION  12B float3
+        (1, 30, 0),         # NORMAL     4B oct
+        (7, bw_fmt, 0),     # BONE_WEIGHT
+        (6, bi_fmt, 0),     # BONE_INDEX
+    ]
+    for ci, (kind, fmt, cidx) in enumerate(comps):
+        struct.pack_into("<IIIQ", st_buf, st0 + 8 + 20 * ci, kind, fmt, cidx, 0)
+    struct.pack_into("<Q", st_buf, st0 + 328, len(comps))
+    struct.pack_into("<II", st_buf, st0 + 352, n_v, stride)
+    struct.pack_into("<II", st_buf, st0 + 392, len(tris) * 3, 0)
+    struct.pack_into("<IIII", st_buf, st0 + 416, 0, len(vbuf), i_off, len(ibuf))
+
+    # ── MeshInfo block (one mesh, one section) ────────────────────────────────
+    m_off = st_off + len(st_buf)
+    m_buf = bytearray(8 + 160)
+    struct.pack_into("<II", m_buf, 0, 1, 8)
+    m_at = 8
+    struct.pack_into("<I", m_buf, m_at + 48, 0)   # TransformInfo index (mesh world = identity)
+    struct.pack_into("<i", m_buf, m_at + 56, 0)   # LOD index
+    struct.pack_into("<I", m_buf, m_at + 60, 0)   # Stream index
+    struct.pack_into("<II", m_buf, m_at + 120, 1, 128)
+    struct.pack_into("<6I", m_buf, m_at + 128, 0, 0, n_v, 0, len(tris) * 3, 0)
+
+    toc = bytearray(m_off + len(m_buf))
+    toc[t_off : t_off + len(t_buf)] = t_buf
+    toc[t_off + len(t_buf) : t_off + len(t_buf) + len(bi_block)] = bi_block
+    toc[st_off : st_off + len(st_buf)] = st_buf
+    toc[m_off:] = m_buf
+    struct.pack_into("<I", toc, 0x2C, 10800438)
+    struct.pack_into("<I", toc, 0x34, t_off)
+    struct.pack_into("<I", toc, 0x58, t_off + len(t_buf))
+    struct.pack_into("<I", toc, 0x5C, st_off)
+    struct.pack_into("<I", toc, 0x64, m_off)
+
+    ent = PatchEntryPayload(file_id=0x1234, type_id=TYPE_UNIT, toc_data=bytes(toc), gpu_data=bytes(gpu))
+    return ent, {"stride": stride, "bw_off": bw_off, "bi_off": bi_off, "bw_size": bw_size, "bi_size": bi_size, "n_v": n_v}
+
+
+class TestUnitBinaryRoundTrip(unittest.TestCase):
+    """Guards the `joint_reweight` decode/encode path against silent vertex-buffer corruption."""
+
+    def test_decode_rejects_unsupported_weight_format(self) -> None:
+        from skyrim_to_hd2.joint_reweight import _decode_unit, apply_native_joint_weights
+
+        ent, layout = _make_synthetic_unit(bw_fmt=29)
+        self.assertIsNone(_decode_unit(ent), "fmt 29 (vec4_1010102) weights must be rejected, not mis-decoded")
+
+        out, logs = apply_native_joint_weights({f"0x{ent.file_id:016x}": ent}, shoulder_fix=True, knee_blend=True)
+        self.assertEqual(out[f"0x{ent.file_id:016x}"].gpu_data, ent.gpu_data, "unsupported Unit must stay byte-identical")
+        self.assertEqual(logs, [])
+
+    def test_shared_layout_parser_rejects_unknown_component_format(self) -> None:
+        from skyrim_to_hd2.ias_exporter import read_unit_stream0_layout
+
+        ent, _layout = _make_synthetic_unit()
+        toc = bytearray(ent.toc_data)
+        st_off = struct.unpack_from("<I", toc, 0x5C)[0]
+        st0 = st_off + struct.unpack_from("<I", toc, st_off + 4)[0]
+        struct.pack_into("<I", toc, st0 + 8 + 20 * 1 + 4, 77)  # unknown NORMAL format
+        self.assertIsNone(read_unit_stream0_layout(bytes(toc), ent.gpu_data))
+
+    def test_native_joint_weights_roundtrip_preserves_neighbour_components(self) -> None:
+        from skyrim_to_hd2.joint_reweight import _decode_unit, apply_native_joint_weights
+
+        ent, layout = _make_synthetic_unit(bw_fmt=35, bi_fmt=28)
+        before = _decode_unit(ent)
+        self.assertIsNotNone(before)
+        self.assertEqual(before.bw_fmt, 35)
+
+        key = f"0x{ent.file_id:016x}"
+        out, logs = apply_native_joint_weights({key: ent}, shoulder_fix=True, knee_blend=True)
+        after_gpu = out[key].gpu_data
+        self.assertEqual(len(after_gpu), len(ent.gpu_data), "vertex buffer length must not change")
+        self.assertTrue(logs, "reweight should have run")
+
+        n_v, stride = layout["n_v"], layout["stride"]
+        bw0, bws = layout["bw_off"], layout["bw_size"]
+        bi0, bis = layout["bi_off"], layout["bi_size"]
+        vb_before = np.frombuffer(ent.gpu_data[: n_v * stride], dtype=np.uint8).reshape(n_v, stride)
+        vb_after = np.frombuffer(after_gpu[: n_v * stride], dtype=np.uint8).reshape(n_v, stride)
+
+        touched = np.zeros(stride, dtype=bool)
+        touched[bw0 : bw0 + bws] = True
+        touched[bi0 : bi0 + bis] = True
+        untouched = ~touched
+        self.assertTrue(
+            np.array_equal(vb_before[:, untouched], vb_after[:, untouched]),
+            "positions/normals must not be clobbered by the weight write-back",
+        )
+
+        bw_after = vb_after[:, bw0 : bw0 + bws].copy().view(np.float16).reshape(n_v, 4).astype(np.float64)
+        bi_after = vb_after[:, bi0 : bi0 + bis].copy().astype(np.int32)
+        # Every written bone index must address a real palette slot (no uint8 wraparound).
+        self.assertTrue(np.all(bi_after >= 0) and np.all(bi_after < len(_SYN_NODES)), bi_after.tolist())
+        # Active vertices must still be normalised and finite.
+        active = bw_after.sum(axis=1) > 1e-6
+        self.assertTrue(active.any(), "at least one vertex should have been reweighted")
+        self.assertTrue(np.all(np.isfinite(bw_after[active])))
+        self.assertTrue(np.allclose(bw_after[active].sum(axis=1), 1.0, atol=2e-3))
+
+        # Vertex 0 started at 100% l_shoulder (slot 4) and must hand part of it to l_clavicle (slot 3).
+        per_slot = dict(zip(bi_after[0].tolist(), bw_after[0].tolist()))
+        self.assertLess(per_slot.get(4, 0.0), 0.90, "shoulder weight must be relieved")
+        self.assertGreater(per_slot.get(3, 0.0), 0.10, "clavicle must receive the relieved weight")
+
+    def test_palette_above_256_bones_is_rejected(self) -> None:
+        from skyrim_to_hd2.hd2_base_ias_rig import _rebuild_unit_bone_info
+
+        ent, _layout = _make_synthetic_unit()
+        toc = bytearray(ent.toc_data)
+        # 300 distinct hashes -> a palette the 8-bit BONE_INDEX component cannot address.
+        n = 300
+        all_new_h = np.tile(np.arange(1, n + 1, dtype=np.int64), (2, 1))
+        all_new_w = np.full((2, n), 1.0 / n)
+        with self.assertRaises(ValueError):
+            _rebuild_unit_bone_info(
+                toc,
+                is_helmet=False,
+                all_new_h=all_new_h,
+                all_new_w=all_new_w,
+                hash_to_node_idx={int(h): i for i, h in enumerate(range(1, n + 1))},
+                new_worlds_row=[tuple(np.eye(4, dtype=np.float64).reshape(-1).tolist())] * n,
+            )
 
 
 if __name__ == "__main__":

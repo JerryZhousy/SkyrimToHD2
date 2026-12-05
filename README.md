@@ -132,6 +132,11 @@ python -m unittest discover -s tests -v
 | `outfit.color_variant` | `""` | 全局配色名（同步切换漫反射与配套法线贴图） |
 | `outfit.texture_overrides` | `{}` | 按部件/网格指定 DDS 路径或 ESP 同 NIF 变种（`esp:<ARMA_EDID>`） |
 | `outfit.include_nifs` / `exclude_nifs` | `[]` | 显式包含或排除冲突 NIF（推荐用精确路径避免子串误匹配） |
+| `outfit.zap_sliders` | `[]` | 强制开启的 BodySlide Zap 滑块名（如 `["Hide Straps"]`，同名 SliderSet 冲突时优先选含该滑块的 `.osp`） |
+| `rig.shoulder_weight_fix` | `true` | 把过度集中的 `shoulder` 权重（捐赠体常见 60~82%）连续分给 `clavicle` / 躯干 |
+| `rig.knee_joint_refit` | `true` | 膝盖矢状面前移对齐（`+Y` ≤ 35 mm）并软化 `thigh` ↔ `knee` 刚性过渡 |
+| `rig.shoulder_twist_reweight` | `false` | 实验项：把部分 `shoulder` 权重拆到 `shoulder_twist` |
+| `rig.leg_refit` | `false` | 路线 A `vpk2patch --leg-refit on`：压缩腿部以抬起鞋底 |
 | `rig.ias_custom_skeleton` | `true` | 为 IAS 双包启用自定义女性骨骼与体态 |
 | `rig.ias_posture_strength` | `1.0` | 女性静息体态修正强度（`0.0` ~ `1.5`） |
 | `rig.ias_breast_butt_physics` | `true` | 导出胸臀区域 `.hd2phys` 软体弹簧链 |
