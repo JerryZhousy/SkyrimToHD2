@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import zipfile
 from typing import Any
 import numpy as np
 
@@ -197,6 +198,70 @@ def run_vpk2patch(cfg: ProjectConfig, vpk_path: Path, out_dir: Path) -> Hd2RunRe
     return res
 
 
+def _manifest_display_name(zip_path: Path) -> str | None:
+    """Read `Name` from a built package's `manifest.json` (the identity the manager shows)."""
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            for name in zf.namelist():
+                if name.endswith("manifest.json"):
+                    data = json.loads(zf.read(name).decode("utf-8-sig"))
+                    nm = data.get("Name")
+                    return str(nm) if nm else None
+    except Exception:
+        return None
+    return None
+
+
+def _library_mods_named(cfg: ProjectConfig, display_name: str) -> list[str]:
+    """Return library node ids whose display name equals `display_name` (read-only)."""
+    hd2mod_exe = Path(cfg.paths.hd2mod_exe)
+    manager_root = Path(cfg.paths.hd2_manager_root)
+    proc = _run_hd2mod(hd2mod_exe, ["mod", "list", "--manager-root", str(manager_root), "--json"], cwd=manager_root)
+    data = _try_parse_json(proc.stdout) or {}
+    return [
+        str(m["id"]) for m in (data.get("mods") or [])
+        if str(m.get("name", "")) == display_name and m.get("id")
+    ]
+
+
+def delete_library_mods(cfg: ProjectConfig, mod_ids: list[str], out_dir: Path, tag: str) -> dict[str, Any]:
+    """Plan-gated `hd2mod mod delete plan/validate/apply` for explicit library node ids."""
+    hd2mod_exe = Path(cfg.paths.hd2mod_exe)
+    manager_root = Path(cfg.paths.hd2_manager_root)
+    summary: dict[str, Any] = {"mod_ids": mod_ids, "deleted": False}
+    if not mod_ids:
+        summary["deleted"] = True
+        return summary
+    plan_path = out_dir / f"hd2_delete_plan_{tag}.json"
+    p_plan = _run_hd2mod(
+        hd2mod_exe,
+        ["mod", "delete", "plan", *mod_ids, "--manager-root", str(manager_root), "--output", str(plan_path),
+         "--overwrite", "--json"],
+        cwd=manager_root,
+    )
+    summary["plan_rc"] = p_plan.returncode
+    summary["plan"] = _try_parse_json(p_plan.stdout)
+    p_val = _run_hd2mod(
+        hd2mod_exe,
+        ["mod", "delete", "validate", "--plan", str(plan_path), "--manager-root", str(manager_root), "--json"],
+        cwd=manager_root,
+    )
+    val = _try_parse_json(p_val.stdout)
+    summary["validate_rc"] = p_val.returncode
+    summary["validate"] = val
+    if p_val.returncode != 0 or not (val or {}).get("ok", False):
+        return summary
+    p_app = _run_hd2mod(
+        hd2mod_exe,
+        ["mod", "delete", "apply", "--plan", str(plan_path), "--confirm", "--manager-root", str(manager_root), "--json"],
+        cwd=manager_root,
+    )
+    summary["apply_rc"] = p_app.returncode
+    summary["apply"] = _try_parse_json(p_app.stdout)
+    summary["deleted"] = p_app.returncode == 0
+    return summary
+
+
 def import_sources_to_library(
     cfg: ProjectConfig,
     sources: list[Path],
@@ -224,6 +289,30 @@ def import_sources_to_library(
             summary["sources"].append({"source": str(src_p), "applied": False, "error": "missing file"})
             continue
         entry: dict[str, Any] = {"source": str(src_p), "applied": False}
+
+        # `hd2mod import apply` always ADDS a library node (fresh node id, folder suffixed `_2`
+        # on a name clash) — it never replaces by manifest Guid. True in-place update therefore
+        # means: delete the previous build's node first, then import the new package.
+        if cfg.hd2.import_replace:
+            display = _manifest_display_name(src_p)
+            if display:
+                stale_ids = _library_mods_named(cfg, display)
+                if stale_ids:
+                    removed = delete_library_mods(cfg, stale_ids, out_dir, src_p.stem)
+                    if not removed.get("deleted"):
+                        # `mod list` can lag one generation behind the last apply, in which case
+                        # the ids are already gone. Re-query once and retry before giving up.
+                        fresh_ids = _library_mods_named(cfg, display)
+                        if fresh_ids and fresh_ids != stale_ids:
+                            removed = delete_library_mods(cfg, fresh_ids, out_dir, src_p.stem + "_retry")
+                            stale_ids = fresh_ids
+                    entry["replaced_ids"] = stale_ids
+                    entry["replace"] = removed
+                    summary.setdefault("replaced", []).append(
+                        {"source": str(src_p), "display_name": display, "removed": stale_ids,
+                         "deleted": removed.get("deleted", False)}
+                    )
+
         p_insp = _run_hd2mod(
             hd2mod_exe, ["import", "inspect", str(src_p), "--manager-root", str(manager_root), "--json"],
             cwd=manager_root,
@@ -233,7 +322,7 @@ def import_sources_to_library(
 
         plan_path = out_dir / f"hd2_import_plan_{src_p.stem}.json"
         plan_args = [
-            "import", "plan", str(src_p), "--output", str(plan_path),
+            "import", "plan", str(src_p), "--output", str(plan_path), "--overwrite",
             "--manager-root", str(manager_root), "--json",
         ]
         if add_to_profile:

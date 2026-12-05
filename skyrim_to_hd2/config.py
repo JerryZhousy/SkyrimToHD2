@@ -242,6 +242,10 @@ class Hd2Config:
     # "auto" = IAS patch when an IAS track exists, otherwise the native package; the translucent
     # prerequisite zip is always added on top because it never collides with an armor slot.
     import_target: str = "auto"  # "auto" | "ias_patch" | "native" | "all" | "none"
+    # `hd2mod import apply` only ever ADDS a library node, so a rebuild would pile up `_2`
+    # copies. When true, any existing Mod whose display name equals the incoming manifest
+    # `Name` is deleted (plan-gated) right before the new package is imported.
+    import_replace: bool = True
     vpk2patch_extra_args: list[str] = field(default_factory=list)
 
 

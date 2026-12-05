@@ -3005,7 +3005,11 @@ def _build_route_b_prereq_stage(build: _RouteBBuild) -> None:
 
 
 def _import_route_b_stage(build: _RouteBBuild) -> None:
-    """Import the built packages into the HD2ModManager library (plan-gated, same-Guid updates).
+    """Import the built packages into the HD2ModManager library (plan-gated, replacing the old copy).
+
+    `hd2mod import apply` only ever ADDS a node, so `hd2.import_replace` (default true) deletes the
+    previous build's node with the same manifest `Name` first — that is what makes a rebuild update
+    in place instead of piling up `_2` folders.
 
     `hd2.import_target` picks which armor package goes in: `auto` takes the IAS patch whenever an
     IAS track was produced (the native package is the no-IAS fallback and must not be enabled

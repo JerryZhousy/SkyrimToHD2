@@ -188,14 +188,22 @@ python -m unittest discover -s tests -v
 
 #### 更新已存在的同名 Mod
 
-**不需要先删旧版。** 两个管理器都按固定身份识别 Mod，同一份配置重新构建后身份不变，再导入就是覆盖升级：
+**管理器不会按 Guid 去重。** `hd2mod import apply` 每次都新增一个库节点（节点 id 是新生成的随机 UUID），同名目录已存在时只会加 `_2` 后缀，所以在库里会看到两份。真正「更新进去」= **先删旧节点再导入**，工具已默认这么做：
 
-- HD2ModManager：`manifest.json` 的 `Guid = uuid5("skyrim2hd2." + "<name>.<护甲>.<角色>")`，同名同护甲重建得到同一个 `Guid`，导入即替换为新版本。
-- IAS 库：条目 id = `sdkgroup.<md5("group|" + project_id)>`，`project_id = md5("skyrim2hd2_base|<name>|<护甲>")`，同样保持稳定；重导入后条目的内容 `version` 会刷新，`enabled` 状态与排序保留。
+- `hd2.import_replace = true`（默认）：导入前先读包内 `manifest.json` 的 `Name`，把库里显示名完全相同的 Mod 走 `hd2mod mod delete plan/validate/apply` 删掉，再导入新包。目录名保持不变，库里始终只有一份。
+- 设成 `false` 就退化成纯新增，重建一次多一个 `_2` 副本，仅供对比调试。
 
-会变成「另一个新 Mod」的三种情况，遇到时先把旧版停用或删除：
+身份对照（便于排查）：
 
-1. 改了配置里的 `name`（身份直接变化，最容易被忽略）；
+| 位置 | 身份 | 是否稳定 |
+| --- | --- | --- |
+| `manifest.json` 的 `Guid` | `uuid5("skyrim2hd2." + "<name>.<护甲>.<角色>")` | 同配置重建不变 |
+| HD2ModManager 库节点 id | 每次导入随机生成 | **不稳定，不能用来去重** |
+| IAS 库条目 id | `sdkgroup.<md5("group|project_id")>` | 同配置重建不变 |
+
+会变成「另一个新 Mod」的三种情况（此时旧的那份要手动停用或删除）：
+
+1. 改了配置里的 `name`（`Name` 和 `Guid` 一起变，工具按 `Name` 匹配不到旧版）；
 2. 换了目标护甲（`hd2.ias_armor`）；
 3. 改了 `hd2.output_dir`（IAS 库条目记录的是绝对路径，旧条目会指向已不存在的文件）。
 
