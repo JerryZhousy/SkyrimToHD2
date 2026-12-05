@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import copy
+import math
+from typing import Callable
+
 import numpy as np
 from scipy.spatial import cKDTree
 
@@ -89,17 +93,17 @@ def align_head_to_body_neck(
         t = shape.triangles
         if len(t) == 0:
             return np.zeros(len(shape.vertices), dtype=bool)
-        edges = np.vstack([
-            np.sort(t[:, [0, 1]], axis=1),
-            np.sort(t[:, [1, 2]], axis=1),
-            np.sort(t[:, [2, 0]], axis=1),
-        ])
-        uniq, counts = np.unique(edges, axis=0, return_counts=True)
-        b_edges = uniq[counts == 1]
+        e0 = np.concatenate([t[:, 0], t[:, 1], t[:, 2]]).astype(np.int64, copy=False)
+        e1 = np.concatenate([t[:, 1], t[:, 2], t[:, 0]]).astype(np.int64, copy=False)
+        lo = np.minimum(e0, e1)
+        hi = np.maximum(e0, e1)
+        keys = (lo << np.int64(32)) | hi
+        uniq_k, counts = np.unique(keys, return_counts=True)
+        b_keys = uniq_k[counts == 1]
         mask = np.zeros(len(shape.vertices), dtype=bool)
-        if len(b_edges) > 0:
-            mask[b_edges[:, 0]] = True
-            mask[b_edges[:, 1]] = True
+        if len(b_keys) > 0:
+            mask[(b_keys >> np.int64(32)).astype(np.intp)] = True
+            mask[(b_keys & np.int64(0xFFFFFFFF)).astype(np.intp)] = True
         return mask
 
     # Skyrim neck seam loops slope ~4.5 units from front throat (z ~ 109.9) up to back nape (z ~ 114.8).
@@ -270,6 +274,11 @@ def deduplicate_coplanar_overlays_and_glass_sheaths(
             return 1  # Translucent / alpha-tested base (e.g. .t, .j)
         return 2  # Glow / additive overlay pass (shader_type == 2, e.g. .mg, .lg, .tg, .g)
 
+    def _uv_wrap_dist(uv_a: np.ndarray, uv_b: np.ndarray) -> np.ndarray:
+        d = np.abs(np.mod(uv_a, 1.0) - np.mod(uv_b, 1.0))
+        d = np.minimum(d, 1.0 - d)
+        return np.linalg.norm(d, axis=-1)
+
     def _attach_overlay(base: NifShape, ov: NifShape) -> None:
         if _is_uniform_emissive_core(base):
             # Base shape already glows uniformly across 100% of its surface; don't let noise/gradient
@@ -305,7 +314,9 @@ def deduplicate_coplanar_overlays_and_glass_sheaths(
     kept_idx_set: set[int] = set()
     kept_order: list[int] = []
     base_trees: dict[int, cKDTree] = {}
+    union_trees: dict[tuple[int, ...], cKDTree] = {}
     dropped_coplanar: dict[int, str] = {}
+    decal_layer_by_base: dict[int, int] = {}
 
     for orig_i, sh_cur in indexed:
         cur_t = _tier(sh_cur)
@@ -317,11 +328,13 @@ def deduplicate_coplanar_overlays_and_glass_sheaths(
             continue
 
         matched_bases: list[NifShape] = []
+        is_coplanar_dup = False
         v_cur = sh_cur.vertices
         n_v = len(v_cur)
         n_f = len(sh_cur.triangles)
 
         # Fast exact-count coplanar check against kept shapes of <= tier
+        keep_cutout_decal_base: int | None = None
         for ki in kept_order:
             base = shapes[ki]
             if _tier(base) > cur_t:
@@ -329,31 +342,72 @@ def deduplicate_coplanar_overlays_and_glass_sheaths(
             if len(base.vertices) == n_v and len(base.triangles) == n_f:
                 diff = np.linalg.norm(base.vertices - v_cur, axis=1)
                 if float(np.median(diff)) < 0.15:
-                    matched_bases.append(base)
+                    # Preserve crisp alpha-test cutout decals (e.g. printed text/logos on translucent PVC
+                    # jackets like `EFR_Jacket.j2` / `g2` over `EFR_Jacket.j`) because HD2's true `translucent`
+                    # shader has no albedo texture slot; stagger normal offsets (+0.8/+1.2 mm) to avoid Z-fighting!
+                    if (
+                        sh.has_alpha_test
+                        and not sh.has_alpha_blend
+                        and base.shader.has_alpha_blend
+                        and not base.shader.has_alpha_test
+                    ):
+                        keep_cutout_decal_base = ki
+                        break
+                    is_coplanar_dup = True
+                    # Attach overlay texture only when UV layouts actually match (prevent cross-atlas bleed)
+                    uv_ok = (
+                        len(base.uvs) != n_v
+                        or len(sh_cur.uvs) != n_v
+                        or float(np.median(_uv_wrap_dist(base.uvs, sh_cur.uvs))) < 0.05
+                    )
+                    if uv_ok:
+                        matched_bases.append(base)
                     break
 
+        if keep_cutout_decal_base is not None:
+            layer_idx = decal_layer_by_base.get(keep_cutout_decal_base, 0)
+            decal_layer_by_base[keep_cutout_decal_base] = layer_idx + 1
+            if sh_cur.normals is not None and len(sh_cur.normals) == n_v:
+                nrm_l = np.linalg.norm(sh_cur.normals, axis=1, keepdims=True)
+                nrm_u = np.where(nrm_l > 1e-6, sh_cur.normals / np.maximum(nrm_l, 1e-6), 0.0)
+                offset_sky = 0.055 + 0.030 * layer_idx  # +0.8 mm, +1.2 mm, +1.6 mm in HD2 meters
+                sh_cur.vertices = (sh_cur.vertices + nrm_u * offset_sky).astype(sh_cur.vertices.dtype)
+            kept_idx_set.add(orig_i)
+            kept_order.append(orig_i)
+            continue
+
         # Multi-base union coplanar check (e.g. `EFR_MainSuit.tg` spanning `.t` + `Tube.t`)
-        if not matched_bases and kept_order:
+        if not is_coplanar_dup and kept_order:
             cand_bases = [ki for ki in kept_order if _tier(shapes[ki]) < cur_t or (cur_t == 1 and _tier(shapes[ki]) == 0)]
             if cand_bases:
-                union_pts = np.vstack([shapes[ki].vertices for ki in cand_bases])
-                union_tree = cKDTree(union_pts)
+                cand_key = tuple(cand_bases)
+                union_tree = union_trees.get(cand_key)
+                if union_tree is None:
+                    union_pts = np.vstack([shapes[ki].vertices for ki in cand_bases])
+                    union_tree = cKDTree(union_pts)
+                    union_trees[cand_key] = union_tree
                 d_u, _ = union_tree.query(v_cur, k=1)
                 if float((d_u < 0.15).mean()) >= 0.90:
+                    is_coplanar_dup = True
                     for ki in cand_bases:
+                        base = shapes[ki]
                         if ki not in base_trees:
-                            base_trees[ki] = cKDTree(shapes[ki].vertices)
-                        d_b, _ = base_trees[ki].query(v_cur, k=1)
-                        # Also check coverage of base so we attach overlay to each constituent base shape
-                        if float((d_b < 0.15).mean()) >= 0.12:
-                            matched_bases.append(shapes[ki])
-                    if not matched_bases:
-                        matched_bases.append(shapes[cand_bases[0]])
+                            base_trees[ki] = cKDTree(base.vertices)
+                        d_b, idx_b = base_trees[ki].query(v_cur, k=1)
+                        near = d_b < 0.15
+                        if float(near.mean()) >= 0.12:
+                            # Only attach overlay to bases that share the same UV atlas on coplanar vertices!
+                            if len(base.uvs) == len(base.vertices) and len(sh_cur.uvs) == n_v:
+                                uv_d = _uv_wrap_dist(sh_cur.uvs[near], base.uvs[idx_b[near]])
+                                if float((uv_d < 0.05).mean()) >= 0.60:
+                                    matched_bases.append(base)
+                            else:
+                                matched_bases.append(base)
 
-        if matched_bases:
+        if is_coplanar_dup:
             for mb in matched_bases:
                 _attach_overlay(mb, sh_cur)
-            dropped_coplanar[orig_i] = ",".join(mb.name for mb in matched_bases)
+            dropped_coplanar[orig_i] = ",".join(mb.name for mb in matched_bases) if matched_bases else "coplanar"
         else:
             kept_idx_set.add(orig_i)
             kept_order.append(orig_i)
@@ -397,3 +451,394 @@ def deduplicate_coplanar_overlays_and_glass_sheaths(
         )
 
     return final_kept, logs
+
+
+def _triangle_connected_components(n_verts: int, triangles: np.ndarray) -> list[np.ndarray]:
+    """Partition triangle indices into connected components using SciPy C-level csgraph."""
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+
+    if len(triangles) == 0 or n_verts == 0:
+        return []
+    t0 = triangles[:, 0]
+    t1 = triangles[:, 1]
+    t2 = triangles[:, 2]
+    rows = np.concatenate([t0, t1, t2])
+    cols = np.concatenate([t1, t2, t0])
+    adj = sp.csr_matrix(
+        (np.ones(len(rows), dtype=np.int8), (rows, cols)),
+        shape=(n_verts, n_verts),
+    )
+    _n_comp, v_labels = connected_components(adj, directed=False, return_labels=True)
+    tri_labels = v_labels[t0]
+    order = np.argsort(tri_labels, kind="mergesort")
+    sorted_labels = tri_labels[order]
+    _uniq, split_idx = np.unique(sorted_labels, return_index=True)
+    return list(np.split(order, split_idx[1:]))
+
+
+def _compute_lscm_conformal_uvs(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray | None:
+    """Solve angle-preserving Least-Squares Conformal Map (LSCM) per connected component so
+    double-dome sheer breast-cup meshes have near-1.05x isotropic UVs everywhere (top slope,
+    cleavage, outer curve, underboob) with zero seams and zero folds."""
+    try:
+        import scipy.sparse as sp
+        import scipy.sparse.linalg as spla
+    except Exception:
+        return None
+
+    V_all = np.asarray(vertices, dtype=np.float64)
+    F_all = np.asarray(triangles, dtype=np.int32)
+    n_total = len(V_all)
+    if n_total < 4 or len(F_all) < 2:
+        return None
+
+    comp_tri_groups = _triangle_connected_components(n_total, F_all)
+
+    out_uv = np.zeros((n_total, 2), dtype=np.float64)
+    for t_ids in comp_tri_groups:
+        sub_f_global = F_all[t_ids]
+        used_v, inv = np.unique(sub_f_global, return_inverse=True)
+        V = V_all[used_v]
+        F = inv.reshape((-1, 3))
+        n_v, n_f = len(V), len(F)
+        if n_v < 4 or n_f < 2:
+            return None
+
+        mid_z = float(np.median(V[:, 2]))
+        left_v = int(np.argmin(V[:, 0] + 0.5 * np.abs(V[:, 2] - mid_z)))
+        right_v = int(np.argmax(V[:, 0] - 0.5 * np.abs(V[:, 2] - mid_z)))
+        if left_v == right_v:
+            return None
+
+        i0, i1, i2 = F[:, 0], F[:, 1], F[:, 2]
+        p0, p1, p2 = V[i0], V[i1], V[i2]
+        e1 = p1 - p0
+        e2 = p2 - p0
+        l1 = np.linalg.norm(e1, axis=1)
+        n_vec = np.cross(e1, e2)
+        area2 = np.linalg.norm(n_vec, axis=1)
+        valid_t = (l1 >= 1e-12) & (area2 >= 1e-12)
+        if not np.any(valid_t):
+            return None
+
+        ti_v = np.flatnonzero(valid_t)
+        i0v = i0[ti_v].astype(np.int32, copy=False)
+        i1v = i1[ti_v].astype(np.int32, copy=False)
+        i2v = i2[ti_v].astype(np.int32, copy=False)
+        l1v = l1[ti_v]
+        area2v = area2[ti_v]
+        t1 = e1[ti_v] / l1v[:, None]
+        nv_u = n_vec[ti_v] / area2v[:, None]
+        t2 = np.cross(nv_u, t1)
+        e2v = e2[ti_v]
+        x1 = l1v
+        x2 = np.einsum("ij,ij->i", e2v, t1)
+        y2 = np.einsum("ij,ij->i", e2v, t2)
+        sc = 1.0 / np.sqrt(area2v)
+        a0, b0 = (x2 - x1) * sc, y2 * sc
+        a1, b1 = (-x2) * sc, (-y2) * sc
+        a2 = x1 * sc
+        b2 = np.zeros_like(a2)
+
+        r_re = (2 * ti_v).astype(np.int32)
+        r_im = r_re + 1
+        rows = np.concatenate([
+            r_re, r_re, r_im, r_im,
+            r_re, r_re, r_im, r_im,
+            r_re, r_re, r_im, r_im,
+        ])
+        cols = np.concatenate([
+            i0v, n_v + i0v, i0v, n_v + i0v,
+            i1v, n_v + i1v, i1v, n_v + i1v,
+            i2v, n_v + i2v, i2v, n_v + i2v,
+        ])
+        vals = np.concatenate([
+            a0, -b0, b0, a0,
+            a1, -b1, b1, a1,
+            a2, -b2, b2, a2,
+        ])
+        M = sp.csc_matrix((vals, (rows, cols)), shape=(2 * n_f, 2 * n_v))
+        pinned = {left_v: 0.0, n_v + left_v: 0.5, right_v: 1.0, n_v + right_v: 0.5}
+        free = np.array([i for i in range(2 * n_v) if i not in pinned], dtype=np.int32)
+        pin_idx = np.array(list(pinned.keys()), dtype=np.int32)
+        pin_val = np.array([pinned[i] for i in pin_idx], dtype=np.float64)
+        M_f = M[:, free]
+        M_p = M[:, pin_idx]
+        A = (M_f.T @ M_f).tocsc()
+        rhs = M_f.T @ (-(M_p @ pin_val))
+        try:
+            sol_f = spla.spsolve(A, rhs)
+        except Exception:
+            return None
+        if not np.all(np.isfinite(sol_f)):
+            return None
+
+        sol = np.zeros(2 * n_v, dtype=np.float64)
+        sol[free] = sol_f
+        sol[pin_idx] = pin_val
+        uv = np.stack([sol[:n_v], sol[n_v:]], axis=1)
+
+        # Orient so +u aligns with +X and -v aligns with +Z (upright hexagons)
+        if float(np.std(V[:, 0])) > 1e-6 and float(np.std(uv[:, 0])) > 1e-6:
+            if float(np.corrcoef(V[:, 0], uv[:, 0])[0, 1]) < 0.0:
+                uv[:, 0] = -uv[:, 0]
+        if float(np.std(V[:, 2])) > 1e-6 and float(np.std(uv[:, 1])) > 1e-6:
+            if float(np.corrcoef(V[:, 2], uv[:, 1])[0, 1]) > 0.0:
+                uv[:, 1] = -uv[:, 1]
+
+        # Reject folded solutions (> 5% flipped triangles)
+        ua, ub, uc = uv[F[:, 0]], uv[F[:, 1]], uv[F[:, 2]]
+        du1, du2 = ub - ua, uc - ua
+        sarea = 0.5 * (du1[:, 0] * du2[:, 1] - du1[:, 1] * du2[:, 0])
+        pos_n = int((sarea > 1e-12).sum())
+        neg_n = int((sarea < -1e-12).sum())
+        if pos_n + neg_n == 0 or min(pos_n, neg_n) > 0.05 * (pos_n + neg_n):
+            return None
+
+        span = max(
+            float(uv[:, 0].max() - uv[:, 0].min()),
+            float(uv[:, 1].max() - uv[:, 1].min()),
+            1e-6,
+        )
+        uv[:, 0] = (uv[:, 0] - float(uv[:, 0].min())) / span
+        uv[:, 1] = (uv[:, 1] - float(uv[:, 1].min())) / span
+        out_uv[used_v] = uv
+
+    return out_uv
+
+
+def split_sheer_uniform_islands(
+    shapes: list[NifShape],
+    load_diffuse_rgba: Callable[[str], np.ndarray | None],
+) -> tuple[list[NifShape], list[str]]:
+    """Split disconnected uniform-dark sheer mesh islands out of mixed-atlas `has_alpha_blend` shapes.
+
+    Example: Skyrim bodysuits like `EFR_MainSuit.t` (`has_alpha_blend=True`, `alpha=0.85`) pack both
+    a smooth sheer black nylon breast-cup island (flat uniform RGB~20, zero pattern, radially stretched
+    glow rim) and high-contrast patterned belly/back panels (glowing honeycomb + printed markings) into
+    one `NifShape`. Keeping them fused forces the breast cups into opaque `advanced` (flat clay look +
+    18x UV-stretched root hexagons). Splitting the uniform sheer island into `<name>__sheer` with
+    `emissive_overlays=[]` lets it upgrade cleanly to HD2's genuine `translucent` sheer black nylon
+    while the patterned belly/back panels retain full `advanced` PBR + glowing honeycomb!
+    """
+    out_shapes: list[NifShape] = []
+    logs: list[str] = []
+
+    def _subset_shape(src: NifShape, tri_mask: np.ndarray, new_name: str, clear_overlays: bool) -> NifShape:
+        sub_tris = src.triangles[tri_mask]
+        used_v, inv = np.unique(sub_tris, return_inverse=True)
+        remap_tris = inv.reshape((-1, 3)).astype(np.int32)
+        new_sh = copy.deepcopy(src.shader)
+        if clear_overlays:
+            new_sh.emissive_overlays = []
+        return NifShape(
+            name=new_name,
+            source_nif=src.source_nif,
+            vertices=src.vertices[used_v].copy(),
+            normals=src.normals[used_v].copy() if len(src.normals) == len(src.vertices) else src.normals.copy(),
+            uvs=src.uvs[used_v].copy() if len(src.uvs) == len(src.vertices) else src.uvs.copy(),
+            triangles=remap_tris,
+            colors=src.colors[used_v].copy() if (src.colors is not None and len(src.colors) == len(src.vertices)) else None,
+            bone_names=list(src.bone_names),
+            bone_indices=src.bone_indices[used_v].copy() if len(src.bone_indices) == len(src.vertices) else src.bone_indices.copy(),
+            bone_weights=src.bone_weights[used_v].copy() if len(src.bone_weights) == len(src.vertices) else src.bone_weights.copy(),
+            shader=new_sh,
+            bone_inv_binds=[m.copy() for m in src.bone_inv_binds],
+            skin_overall_mat=src.skin_overall_mat.copy() if src.skin_overall_mat is not None else None,
+            body_partitions=list(src.body_partitions),
+            is_dynamic_head=src.is_dynamic_head,
+        )
+
+    for s in shapes:
+        sh = s.shader
+        if (
+            not sh.has_alpha_blend
+            or sh.has_alpha_test
+            or sh.alpha >= 0.96
+            or not sh.diffuse_path
+            or len(s.vertices) < 600
+            or len(s.triangles) < 200
+            or len(s.uvs) != len(s.vertices)
+        ):
+            out_shapes.append(s)
+            continue
+
+        rgba = load_diffuse_rgba(sh.diffuse_path)
+        if rgba is None or rgba.ndim != 3 or rgba.shape[2] < 4:
+            out_shapes.append(s)
+            continue
+
+        # Connected components over triangle graph via C-level csgraph
+        comp_tri_groups = _triangle_connected_components(len(s.vertices), s.triangles)
+        if len(comp_tri_groups) < 2:
+            out_shapes.append(s)
+            continue
+
+        th, tw = rgba.shape[:2]
+        sheer_groups: list[np.ndarray] = []
+        patterned_count = 0
+        for t_ids in comp_tri_groups:
+            vi_arr = np.unique(s.triangles[t_ids])
+            uv_c = s.uvs[vi_arr]
+            px = np.clip((np.mod(uv_c[:, 0], 1.0) * (tw - 1)).astype(np.int32), 0, tw - 1)
+            py = np.clip((np.mod(uv_c[:, 1], 1.0) * (th - 1)).astype(np.int32), 0, th - 1)
+            samp = rgba[py, px]
+            rgb_std = float(samp[:, :3].astype(np.float32).std())
+            rgb_mean = float(samp[:, :3].astype(np.float32).mean())
+            a_min = int(samp[:, 3].min())
+            if len(vi_arr) >= 300 and rgb_std < 8.0 and rgb_mean < 45.0 and a_min >= 64:
+                sheer_groups.append(t_ids)
+            elif rgb_std >= 15.0:
+                patterned_count += 1
+
+        if not sheer_groups or patterned_count == 0:
+            out_shapes.append(s)
+            continue
+
+        n_t = len(s.triangles)
+        sheer_tri_mask = np.zeros(n_t, dtype=bool)
+        for t_ids in sheer_groups:
+            sheer_tri_mask[t_ids] = True
+        keep_tri_mask = ~sheer_tri_mask
+        if not np.any(keep_tri_mask) or not np.any(sheer_tri_mask):
+            out_shapes.append(s)
+            continue
+
+        s_pat = _subset_shape(s, keep_tri_mask, s.name, clear_overlays=False)
+        s_sheer = _subset_shape(s, sheer_tri_mask, f"{s.name}__sheer", clear_overlays=True)
+
+        # Re-project angle-preserving conformal LSCM UVs onto the split-out uniform breast-cup
+        # island so regular hexagons stay near-1.05x isotropic everywhere (upper breast slope,
+        # cleavage, outer curve, underboob) with zero stretching or slanted zigzags!
+        lscm_uv = _compute_lscm_conformal_uvs(s_sheer.vertices, s_sheer.triangles)
+        if lscm_uv is not None:
+            s_sheer.uvs = lscm_uv
+        else:
+            sv = s_sheer.vertices.astype(np.float64)
+            new_uv = np.zeros((len(sv), 2), dtype=np.float64)
+            span_x = float(sv[:, 0].max() - sv[:, 0].min())
+            span_z = float(sv[:, 2].max() - sv[:, 2].min())
+            tile_scale = max(span_x, span_z, 10.0)
+            cx_all = 0.5 * (float(sv[:, 0].min()) + float(sv[:, 0].max()))
+            cz_all = 0.5 * (float(sv[:, 2].min()) + float(sv[:, 2].max()))
+            cy_rib = float(np.percentile(sv[:, 1], 95)) + 6.0
+            dx = sv[:, 0] - cx_all
+            dy = cy_rib - sv[:, 1]
+            r_cyl = max(float(np.median(np.sqrt(dx * dx + dy * dy))), 8.0)
+            arc_x = r_cyl * np.arctan2(dx, np.maximum(dy, 1.0))
+            dz = sv[:, 2] - cz_all
+            new_uv[:, 0] = 0.5 + arc_x / tile_scale
+            new_uv[:, 1] = 0.5 - dz / tile_scale
+            s_sheer.uvs = new_uv
+
+        out_shapes.append(s_pat)
+        out_shapes.append(s_sheer)
+        logs.append(
+            f"Split uniform sheer island out of {s.name}: "
+            f"{s_sheer.name} ({len(s_sheer.vertices)}v -> isotropic micro-weave PBR) + "
+            f"{s_pat.name} ({len(s_pat.vertices)}v -> patterned/emissive PBR)"
+        )
+
+    return out_shapes, logs
+
+
+def extract_translucent_patterned_net_shells(
+    shapes: list[NifShape],
+    load_diffuse_rgba: Callable[[str], np.ndarray | None],
+) -> tuple[list[NifShape], list[str]]:
+    """Clone a crisp depth-writing `alphaclip` honeycomb/pattern net companion shell (`<name>__net`)
+    for continuous semi-transparent PVC garments whose diffuse texture embeds a colored fine mesh
+    or opaque patches over a dark semi-transparent field (e.g. `EFR_Jacket.j` with fine cyan-blue
+    hexagonal honeycomb mesh + black diamond patches + cyan trims over smoky PVC).
+
+    Because HD2's true `translucent.material` has only a single uniform `BaseColor` float3 (no albedo
+    texture slot), the base shape (`EFR_Jacket.j`) provides the smooth glossy smoky PVC film while
+    the companion `+0.55 mm` net shell (`EFR_Jacket.j__net`) renders the razor-sharp fine blue
+    honeycomb lines and opaque patches in full RGB via `alphaclip.material` with zero Bayer dithering!
+    """
+    out_shapes: list[NifShape] = []
+    logs: list[str] = []
+
+    for s in shapes:
+        out_shapes.append(s)
+        sh = s.shader
+        if (
+            not sh.has_alpha_blend
+            or sh.has_alpha_test
+            or not sh.diffuse_path
+            or len(s.vertices) < 100
+            or len(s.uvs) != len(s.vertices)
+            or s.name.endswith("__sheer")
+            or s.name.endswith("__net")
+        ):
+            continue
+
+        rgba = load_diffuse_rgba(sh.diffuse_path)
+        if rgba is None or rgba.ndim != 3 or rgba.shape[2] < 4:
+            continue
+
+        th, tw = rgba.shape[:2]
+        px = np.clip((np.mod(s.uvs[:, 0], 1.0) * (tw - 1)).astype(np.int32), 0, tw - 1)
+        py = np.clip((np.mod(s.uvs[:, 1], 1.0) * (th - 1)).astype(np.int32), 0, th - 1)
+        samp_a = rgba[py, px, 3]
+        if int(samp_a.min()) < 64 or float(np.median(samp_a)) > 185.0:
+            continue
+
+        # Check ONLY inside this shape's actual rendered UV triangles (ignoring unrelated islands
+        # on shared texture atlases like `TransB_Base_color B.dds`!) for a fine colored mesh /
+        # opaque patch pattern over a dark semi-transparent field.
+        uv_pts = s.uvs
+        if len(s.triangles) > 0:
+            uv_pts = np.vstack([uv_pts, s.uvs[s.triangles].mean(axis=1)])
+        px_u = np.clip((np.mod(uv_pts[:, 0], 1.0) * (tw - 1)).astype(np.int32), 0, tw - 1)
+        py_u = np.clip((np.mod(uv_pts[:, 1], 1.0) * (th - 1)).astype(np.int32), 0, th - 1)
+        samp_rgb = rgba[py_u, px_u, :3]
+        samp_a_all = rgba[py_u, px_u, 3]
+        samp_mx = samp_rgb.max(axis=1)
+        samp_net = (samp_mx >= 22) | (samp_a_all >= 200)
+        samp_cov = float(samp_net.mean())
+        samp_line_cov = float(((samp_mx >= 22) & (samp_a_all < 200)).mean())
+        samp_bg = ~samp_net
+        if not (0.08 <= samp_cov <= 0.78 and samp_line_cov >= 0.03 and np.any(samp_bg)):
+            continue
+        bg_rgb_mean = float(samp_rgb[samp_bg].astype(np.float32).mean())
+        bg_a_p50 = float(np.median(samp_a_all[samp_bg]))
+        if bg_rgb_mean >= 18.0 or bg_a_p50 > 185.0:
+            continue
+        cov, line_cov = samp_cov, samp_line_cov
+
+        # Clone companion net shell offset +0.038 Skyrim units (+0.55 mm) along vertex normals
+        v_net = s.vertices.copy()
+        if s.normals is not None and len(s.normals) == len(v_net):
+            nl = np.linalg.norm(s.normals, axis=1, keepdims=True)
+            nu = np.where(nl > 1e-6, s.normals / np.maximum(nl, 1e-6), 0.0)
+            v_net = (v_net + nu * 0.038).astype(v_net.dtype)
+        sh_net = copy.deepcopy(sh)
+        sh_net.alpha_flags = 4844  # alpha_test=True, alpha_blend=False
+        sh_net.alpha_threshold = 128
+        sh_net.emissive_overlays = [{"kind": "translucent_net"}]
+        s_net = NifShape(
+            name=f"{s.name}__net",
+            source_nif=s.source_nif,
+            vertices=v_net,
+            normals=s.normals.copy(),
+            uvs=s.uvs.copy(),
+            triangles=s.triangles.copy(),
+            colors=s.colors.copy() if s.colors is not None else None,
+            bone_names=list(s.bone_names),
+            bone_indices=s.bone_indices.copy(),
+            bone_weights=s.bone_weights.copy(),
+            shader=sh_net,
+            bone_inv_binds=[m.copy() for m in s.bone_inv_binds],
+            skin_overall_mat=s.skin_overall_mat.copy() if s.skin_overall_mat is not None else None,
+            body_partitions=list(s.body_partitions),
+            is_dynamic_head=s.is_dynamic_head,
+        )
+        out_shapes.append(s_net)
+        logs.append(
+            f"Cloned crisp alphaclip mesh-net shell {s_net.name} over translucent PVC {s.name} "
+            f"(net_cov={cov * 100:.1f}%, fine_lines={line_cov * 100:.1f}%)"
+        )
+
+    return out_shapes, logs

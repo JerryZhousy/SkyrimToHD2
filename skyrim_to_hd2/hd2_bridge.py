@@ -14,9 +14,9 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
-import tempfile
 from typing import Any
 import numpy as np
 
@@ -99,6 +99,14 @@ def run_vpk2patch(cfg: ProjectConfig, vpk_path: Path, out_dir: Path) -> Hd2RunRe
         # Prevent vpk2patch's default 8/7 (1.1429) discontinuous head step-scale from
         # bloating Skyrim heads and tearing neck triangles weighted across Spine2/Head1.
         extra_args = ["--head-scale", "1.0"] + extra_args
+    if cfg.rig.leg_refit and not any(a == "--leg-refit" or a.startswith("--leg-refit=") for a in extra_args):
+        extra_args.extend(["--leg-refit", "on"])
+    if (not cfg.rig.shoulder_weight_fix) and not any(a == "--shoulder-fix" or a.startswith("--shoulder-fix=") for a in extra_args):
+        extra_args.extend(["--shoulder-fix", "off"])
+    if (not cfg.rig.knee_joint_refit) and not any(a == "--knee-blend" or a.startswith("--knee-blend=") for a in extra_args):
+        extra_args.extend(["--knee-blend", "off"])
+    if cfg.rig.shoulder_twist_reweight and not any(a == "--shoulder-twist" or a.startswith("--shoulder-twist=") for a in extra_args):
+        extra_args.extend(["--shoulder-twist", "on"])
 
     args = [
         "vpk2patch",
@@ -194,100 +202,52 @@ def extract_hd2_patch_unit_meshes(
     cfg: ProjectConfig,
     patch_file: Path,
 ) -> list[tuple[str, np.ndarray, np.ndarray]]:
-    """Use hd2mod.exe + HD2ModManager `tools/hd2unit.py` to read back the actual
-    post-vpk2patch HD2 Unit meshes for visual verification!
-    """
-    hd2mod_exe = Path(cfg.paths.hd2mod_exe)
-    manager_root = Path(cfg.paths.hd2_manager_root)
-    tools_dir = manager_root / "tools"
-    if not hd2mod_exe.is_file() or not (tools_dir / "hd2unit.py").is_file():
+    """Read back the actual post-vpk2patch HD2 Unit meshes directly from `patch_file` for visual verification."""
+    from .ias_exporter import TYPE_UNIT, parse_patch_toc
+
+    if not patch_file.is_file():
         return []
-
-    if str(tools_dir) not in sys.path:
-        sys.path.insert(0, str(tools_dir))
-    import hd2unit  # type: ignore
-
-    p_list = _run_hd2mod(
-        hd2mod_exe,
-        ["patch", "entries", "list", str(patch_file), "--manager-root", str(manager_root), "--json"],
-        cwd=manager_root,
-    )
-    info = _try_parse_json(p_list.stdout)
-    if not info:
-        return []
-
-    entries = (info.get("patch") or {}).get("entries") or info.get("entries") or []
-    unit_entries: list[tuple[str, str]] = []
-    for e in entries:
-        kind = str(e.get("kind") or e.get("typeName") or "").lower()
-        tid = str(e.get("typeId") or "")
-        fid = str(e.get("fileId") or "")
-        gpu_sz = int(e.get("gpuResourceSize") or 0)
-        if kind == "unit" and tid and fid and gpu_sz > 1000:
-            unit_entries.append((tid, fid))
-
-    if not unit_entries:
-        return []
-
+    _, _, entries = parse_patch_toc(patch_file)
+    fmt_sizes = {0: 4, 1: 8, 2: 12, 3: 16, 4: 4, 24: 16, 28: 4, 29: 4, 30: 4, 33: 4, 35: 8}
     meshes: list[tuple[str, np.ndarray, np.ndarray]] = []
-    with tempfile.TemporaryDirectory(prefix="hd2_unit_preview_") as tmp:
-        tmp_dir = Path(tmp)
-        for tid, uid in unit_entries:
-            u_out = tmp_dir / uid
-            u_out.mkdir(parents=True, exist_ok=True)
-            p_exp = _run_hd2mod(
-                hd2mod_exe,
-                [
-                    "patch", "entry", "export", str(patch_file), tid, uid,
-                    "--output", str(u_out), "--overwrite",
-                    "--manager-root", str(manager_root), "--json",
-                ],
-                cwd=manager_root,
-            )
-            exp_json = _try_parse_json(p_exp.stdout)
-            if p_exp.returncode != 0 or not exp_json:
-                continue
-            keydir = Path((exp_json.get("export") or {}).get("keyDirectory") or u_out)
-            toc_path = keydir / "toc.bin"
-            gpu_path = keydir / "gpu_resources.bin"
-            if not toc_path.is_file() or not gpu_path.is_file():
-                continue
-            try:
-                gpu_bytes = gpu_path.read_bytes()
-                unit = hd2unit.Unit(toc_path.read_bytes(), bytearray(gpu_bytes))
-                verts_chunks = []
-                tris_chunks = []
-                voff = 0
-                for stream in unit.streams[:1]:
-                    pos_c = stream.comp("position")
-                    if pos_c is None or stream.num_vertices == 0 or stream.num_indices == 0:
-                        continue
-                    vbuf = np.frombuffer(
-                        gpu_bytes,
-                        dtype=np.uint8,
-                        count=stream.num_vertices * stream.vertex_stride,
-                        offset=stream.vertex_buffer_offset,
-                    ).reshape(stream.num_vertices, stream.vertex_stride)
-                    poff = pos_c["byte_offset"]
-                    pos = vbuf[:, poff : poff + 12].copy().view(np.float32).reshape(stream.num_vertices, 3)
-                    idx_dtype = np.uint32 if stream.index_buffer_type == 1 else np.uint16
-                    idx_arr = np.frombuffer(
-                        gpu_bytes,
-                        dtype=idx_dtype,
-                        count=stream.num_indices,
-                        offset=stream.index_buffer_offset,
-                    ).astype(np.int32)
-                    nt = len(idx_arr) // 3
-                    if nt == 0:
-                        continue
-                    tris = idx_arr[: nt * 3].reshape(nt, 3)
-                    verts_chunks.append(pos)
-                    tris_chunks.append(tris + voff)
-                    voff += len(pos)
-                if verts_chunks:
-                    meshes.append((uid, np.vstack(verts_chunks), np.vstack(tris_chunks)))
-            except Exception:
-                continue
+    for e in entries:
+        if e.type_id != TYPE_UNIT or len(e.gpu_data) <= 1000:
+            continue
+        toc = e.toc_data
+        if len(toc) < 0x60:
+            continue
+        ver = struct.unpack_from("<I", toc, 0x2C)[0]
+        st_info_off = struct.unpack_from("<I", toc, 0x5C)[0]
+        if st_info_off == 0 or st_info_off + 4 > len(toc):
+            continue
+        n_streams = struct.unpack_from("<I", toc, st_info_off)[0]
+        if n_streams == 0:
+            continue
+        s_rel = struct.unpack_from("<I", toc, st_info_off + 4)[0]
+        sat = st_info_off + s_rel
+        n_comp = struct.unpack_from("<Q", toc, sat + 328)[0]
+        n_verts, stride = struct.unpack_from("<II", toc, sat + 352)
+        n_idx, idx_type = struct.unpack_from("<II", toc, sat + 392)
+        v_off_b, _v_sz, i_off_b, _i_sz = struct.unpack_from("<IIII", toc, sat + 416)
+        pos_off = -1
+        cur_b = 0
+        for ci in range(n_comp):
+            kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, sat + 8 + 20 * ci)
+            eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
+            if kind == 0 and cidx == 0:
+                pos_off = cur_b
+            cur_b += fmt_sizes.get(eff_fmt, 0)
+        if pos_off < 0 or n_verts == 0 or n_idx == 0:
+            continue
+        raw = np.frombuffer(e.gpu_data, dtype=np.uint8, count=n_verts * stride, offset=v_off_b).reshape(n_verts, stride)
+        pos = raw[:, pos_off : pos_off + 12].copy().view(np.float32).reshape(n_verts, 3)
+        idx_dtype = np.uint32 if idx_type == 1 else np.uint16
+        idx_arr = np.frombuffer(e.gpu_data, dtype=idx_dtype, count=n_idx, offset=i_off_b).astype(np.int32)
+        nt = len(idx_arr) // 3
+        if nt == 0:
+            continue
+        tris = idx_arr[: nt * 3].reshape(nt, 3)
+        meshes.append((f"0x{e.file_id:016x}", pos, tris))
     return meshes
 
 

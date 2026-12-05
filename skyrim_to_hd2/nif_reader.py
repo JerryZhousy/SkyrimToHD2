@@ -299,32 +299,60 @@ def _compute_vertex_normals(verts: np.ndarray, tris: np.ndarray) -> np.ndarray:
     return np.where(lens > 1e-9, normals / np.maximum(lens, 1e-9), np.array([0.0, 0.0, 1.0]))
 
 
+_SKIN_VW_DTYPE = np.dtype([("vi", "<u2"), ("w", "<f4")])
+
+
 def _strips_to_triangles(strips: list[np.ndarray]) -> np.ndarray:
-    tris: list[tuple[int, int, int]] = []
+    chunks: list[np.ndarray] = []
     for strip in strips:
-        for i in range(len(strip) - 2):
-            a, b, c = int(strip[i]), int(strip[i + 1]), int(strip[i + 2])
-            if a == b or b == c or a == c:
-                continue
-            if i & 1:
-                tris.append((a, c, b))
-            else:
-                tris.append((a, b, c))
-    if not tris:
+        if len(strip) < 3:
+            continue
+        s = np.asarray(strip, dtype=np.int32)
+        a = s[:-2]
+        b = s[1:-1]
+        c = s[2:]
+        valid = (a != b) & (b != c) & (a != c)
+        if not np.any(valid):
+            continue
+        idx = np.flatnonzero(valid)
+        odd = (idx & 1) != 0
+        va = a[idx]
+        vb = np.where(odd, c[idx], b[idx])
+        vc = np.where(odd, b[idx], c[idx])
+        chunks.append(np.stack([va, vb, vc], axis=1))
+    if not chunks:
         return np.zeros((0, 3), dtype=np.int32)
-    return np.array(tris, dtype=np.int32)
+    return np.vstack(chunks).astype(np.int32, copy=False)
 
 
-def read_nif(path: str | Path, skeleton_only: bool = False) -> NifFile:
-    """Parse a Skyrim SE/LE .nif file."""
-    p = Path(path)
-    data = p.read_bytes()
+@dataclass
+class _NifHeader:
+    user_ver: int
+    stream_ver: int
+    strings: list[str]
+    block_offsets: list[tuple[str, int, int]]
+
+
+@dataclass
+class _ParsedNifBlocks:
+    nodes: dict[int, NifNode]
+    tex_sets: dict[int, list[str]]
+    shaders: dict[int, dict[str, Any]]
+    alphas: dict[int, tuple[int, int]]
+    skin_instances: dict[int, dict[str, Any]]
+    skin_data_map: dict[int, dict[str, Any]]
+    skin_parts_map: dict[int, dict[str, Any]]
+    raw_shapes: list[tuple[int, str, dict[str, Any]]]
+    ni_trishape_data: dict[int, dict[str, Any]]
+
+
+def _parse_nif_header(data: bytes, path: Path) -> _NifHeader:
     nl = data.index(b"\n")
     pos = nl + 1
-    ver, endian, user_ver, num_blocks, stream_ver = struct.unpack_from("<IBIII", data, pos)
+    ver, _endian, user_ver, num_blocks, stream_ver = struct.unpack_from("<IBIII", data, pos)
     pos += 17
     if ver != 0x14020007:
-        raise ValueError(f"Unsupported NIF version 0x{ver:08X} in {p} (expected Skyrim 20.2.0.7)")
+        raise ValueError(f"Unsupported NIF version 0x{ver:08X} in {path} (expected Skyrim 20.2.0.7)")
 
     # 3 short export info strings (1-byte length prefix)
     for _ in range(3):
@@ -363,28 +391,341 @@ def read_nif(path: str | Path, skeleton_only: bool = False) -> NifFile:
         block_offsets.append((bt, pos, sz))
         pos += sz
 
-    def get_str(idx: int) -> str:
-        return strings[idx] if 0 <= idx < len(strings) else ""
+    return _NifHeader(
+        user_ver=user_ver,
+        stream_ver=stream_ver,
+        strings=strings,
+        block_offsets=block_offsets,
+    )
 
-    def read_ni_av_object(r: _Reader) -> tuple[str, np.ndarray, np.ndarray, float]:
-        name = get_str(r.i32())
-        n_extra = r.u32()
-        r.skip(4 * n_extra)
-        r.skip(4)  # controller
-        if stream_ver >= 26:
-            r.u32()  # LE (sv=83) has u16 flags + u16 unk = 4 bytes; SSE (sv=100) has u32 flags
+
+def _read_ni_av_object(
+    r: _Reader,
+    strings: list[str],
+    stream_ver: int,
+) -> tuple[str, np.ndarray, np.ndarray, float]:
+    name_idx = r.i32()
+    name = strings[name_idx] if 0 <= name_idx < len(strings) else ""
+    n_extra = r.u32()
+    r.skip(4 * n_extra)
+    r.skip(4)  # controller
+    if stream_ver >= 26:
+        r.u32()  # LE (sv=83) has u16 flags + u16 unk = 4 bytes; SSE (sv=100) has u32 flags
+    else:
+        r.u16()
+    tx, ty, tz = r.read("<3f")
+    rot = np.array(r.read("<9f"), dtype=np.float64).reshape(3, 3)
+    scale = r.f32()
+    if stream_ver < 83:
+        n_props = r.u32()
+        r.skip(4 * n_props)
+    r.skip(4)  # collision
+    return name, np.array([tx, ty, tz], dtype=np.float64), rot, scale
+
+
+def _parse_bs_lighting_shader_block(r: _Reader) -> dict[str, Any]:
+    shader_type = r.u32()
+    r.i32()  # name
+    n_extra = r.u32()
+    r.skip(4 * n_extra)
+    r.skip(4)  # controller
+    flags1 = r.u32()
+    flags2 = r.u32()
+    r.skip(8)  # uv offset
+    r.skip(8)  # uv scale
+    tex_set_ref = r.i32()
+    em_r, em_g, em_b = r.read("<3f")
+    em_mult = r.f32()
+    r.u32()  # tex clamp mode
+    alpha_val = r.f32()
+    r.f32()  # refraction strength
+    gloss = r.f32()
+    sp_r, sp_g, sp_b = r.read("<3f")
+    sp_str = r.f32()
+    r.f32()  # lighting effect 1
+    r.f32()  # lighting effect 2
+    skin_tint = None
+    hair_tint = None
+    # Shader-type specific trailing fields
+    if shader_type == 1:  # EnvMap
+        if r.pos + 4 <= r.end:
+            r.f32()
+    elif shader_type == 5:  # Skin tint
+        if r.pos + 12 <= r.end:
+            skin_tint = r.read("<3f")
+    elif shader_type == 6:  # Hair tint
+        if r.pos + 12 <= r.end:
+            hair_tint = r.read("<3f")
+    return {
+        "block_type": "BSLightingShaderProperty",
+        "shader_type": shader_type,
+        "flags1": flags1,
+        "flags2": flags2,
+        "tex_set_ref": tex_set_ref,
+        "emissive_color": (em_r, em_g, em_b),
+        "emissive_mult": em_mult,
+        "alpha": alpha_val,
+        "glossiness": gloss,
+        "specular_color": (sp_r, sp_g, sp_b),
+        "specular_strength": sp_str,
+        "skin_tint": skin_tint,
+        "hair_tint": hair_tint,
+    }
+
+
+def _parse_bs_effect_shader_block(r: _Reader) -> dict[str, Any]:
+    r.i32()  # name
+    n_extra = r.u32()
+    r.skip(4 * n_extra)
+    r.skip(4)  # controller
+    flags1 = r.u32()
+    flags2 = r.u32()
+    r.skip(16)  # uv offset + scale
+    src_tex = r.sized_str()
+    r.u8()  # tex clamp
+    r.u8()  # lighting influence
+    r.u8()  # env map min lod
+    r.u8()  # unknown byte
+    r.skip(16)  # falloff start/stop angle/opacity
+    em_r, em_g, em_b, em_a = r.read("<4f")
+    em_mult = r.f32()
+    return {
+        "block_type": "BSEffectShaderProperty",
+        "shader_type": 99,
+        "flags1": flags1,
+        "flags2": flags2,
+        "tex_set_ref": -1,
+        "inline_textures": [src_tex],
+        "emissive_color": (em_r, em_g, em_b),
+        "emissive_mult": em_mult,
+        "alpha": em_a,
+        "glossiness": 30.0,
+        "specular_color": (1.0, 1.0, 1.0),
+        "specular_strength": 0.0,
+        "skin_tint": None,
+        "hair_tint": None,
+    }
+
+
+def _parse_skin_data_block(data: bytes, r: _Reader) -> dict[str, Any]:
+    rot = np.array(r.read("<9f"), dtype=np.float64).reshape(3, 3)
+    trans = np.array(r.read("<3f"), dtype=np.float64)
+    scale = r.f32()
+    skin_mat = _transform_to_mat4(trans, rot, scale)
+    n_bones = r.u32()
+    has_vw = r.u8()
+    bone_mats: list[np.ndarray] = []
+    bone_vweights: list[np.ndarray] = []
+    empty_vw = np.empty(0, dtype=_SKIN_VW_DTYPE)
+    for _ in range(n_bones):
+        brot = np.array(r.read("<9f"), dtype=np.float64).reshape(3, 3)
+        btrans = np.array(r.read("<3f"), dtype=np.float64)
+        bscale = r.f32()
+        bone_mats.append(_transform_to_mat4(btrans, brot, bscale))
+        r.skip(16)  # bounding sphere
+        n_vw = r.u16()
+        if has_vw and n_vw > 0:
+            vw_arr = np.frombuffer(data, dtype=_SKIN_VW_DTYPE, count=n_vw, offset=r.pos).copy()
+            r.skip(n_vw * _SKIN_VW_DTYPE.itemsize)
+            bone_vweights.append(vw_arr)
         else:
-            r.u16()
-        tx, ty, tz = r.read("<3f")
-        rot = np.array(r.read("<9f"), dtype=np.float64).reshape(3, 3)
-        scale = r.f32()
-        if stream_ver < 83:
-            n_props = r.u32()
-            r.skip(4 * n_props)
-        r.skip(4)  # collision
-        return name, np.array([tx, ty, tz], dtype=np.float64), rot, scale
+            bone_vweights.append(empty_vw)
+    return {
+        "skin_mat": skin_mat,
+        "bone_mats": bone_mats,
+        "bone_vweights": bone_vweights,
+        "has_vw": bool(has_vw),
+    }
 
-    # Pass 1: parse nodes, texture sets, shaders, alpha properties, skin blocks, shapes
+
+def _parse_skin_partition_block(data: bytes, r: _Reader, stream_ver: int) -> dict[str, Any]:
+    n_parts = r.u32()
+    sse_verts = sse_norms = sse_uvs = sse_cols = sse_bi = sse_bw = None
+    if stream_ver >= 100:
+        data_size = r.u32()
+        vert_size = r.u32()
+        vdesc = r.u64()
+        if data_size > 0 and vert_size > 0:
+            n_verts = data_size // vert_size
+            buf = memoryview(data)[r.pos : r.pos + data_size]
+            sse_verts, sse_norms, sse_uvs, sse_cols, sse_bi, sse_bw = _decode_vertex_buffer(
+                buf, n_verts, vdesc, stream_ver=stream_ver
+            )
+            r.skip(data_size)
+
+    partitions: list[dict[str, Any]] = []
+    for _ in range(n_parts):
+        p_nverts = r.u16()
+        p_ntris = r.u16()
+        p_nbones = r.u16()
+        p_nstrips = r.u16()
+        p_nwpv = r.u16()
+        p_bones = list(r.read(f"<{p_nbones}H")) if p_nbones else []
+        has_vmap = r.u8()
+        vmap = np.array(r.read(f"<{p_nverts}H"), dtype=np.int32) if has_vmap else None
+        has_vw = r.u8()
+        vw = None
+        if has_vw:
+            vw = np.frombuffer(data, dtype=np.float32, count=p_nverts * p_nwpv, offset=r.pos).reshape(p_nverts, p_nwpv).copy()
+            r.skip(p_nverts * p_nwpv * 4)
+        strip_lens = list(r.read(f"<{p_nstrips}H")) if p_nstrips else []
+        has_faces = r.u8()
+        tris_local: np.ndarray | None = None
+        if has_faces:
+            if p_nstrips > 0:
+                strips: list[np.ndarray] = []
+                for sl in strip_lens:
+                    arr = np.frombuffer(data, dtype=np.uint16, count=sl, offset=r.pos).astype(np.int32)
+                    r.skip(sl * 2)
+                    strips.append(arr)
+                tris_local = _strips_to_triangles(strips)
+            elif p_ntris > 0:
+                tris_local = np.frombuffer(data, dtype=np.uint16, count=p_ntris * 3, offset=r.pos).reshape(p_ntris, 3).astype(np.int32)
+                r.skip(p_ntris * 6)
+        has_bi = r.u8()
+        bi_local = None
+        if has_bi:
+            bi_local = np.frombuffer(data, dtype=np.uint8, count=p_nverts * p_nwpv, offset=r.pos).reshape(p_nverts, p_nwpv).astype(np.int32)
+            r.skip(p_nverts * p_nwpv)
+        true_tris = None
+        if stream_ver >= 100 and r.pos + 10 <= r.end:
+            _unk_s = r.u16()
+            _p_vdesc = r.u64()
+            if p_nstrips == 0 and p_ntris > 0 and r.pos + p_ntris * 6 <= r.end:
+                true_tris = np.frombuffer(data, dtype=np.uint16, count=p_ntris * 3, offset=r.pos).reshape(p_ntris, 3).astype(np.int32)
+                r.skip(p_ntris * 6)
+            elif p_nstrips > 0:
+                tstrips = []
+                for sl in strip_lens:
+                    arr = np.frombuffer(data, dtype=np.uint16, count=sl, offset=r.pos).astype(np.int32)
+                    r.skip(sl * 2)
+                    tstrips.append(arr)
+                true_tris = _strips_to_triangles(tstrips)
+        partitions.append({
+            "bones": p_bones,
+            "vmap": vmap,
+            "vw": vw,
+            "bi": bi_local,
+            "tris_local": tris_local,
+            "true_tris": true_tris,
+        })
+    return {
+        "sse_verts": sse_verts,
+        "sse_norms": sse_norms,
+        "sse_uvs": sse_uvs,
+        "sse_cols": sse_cols,
+        "sse_bi": sse_bi,
+        "sse_bw": sse_bw,
+        "partitions": partitions,
+    }
+
+
+def _parse_bs_trishape_block(
+    data: bytes,
+    r: _Reader,
+    bt: str,
+    strings: list[str],
+    stream_ver: int,
+) -> dict[str, Any]:
+    name, t, rot, sc = _read_ni_av_object(r, strings, stream_ver)
+    r.skip(16)  # bounding sphere
+    skin_ref = r.i32()
+    shader_ref = r.i32()
+    alpha_ref = r.i32()
+    vdesc = r.u64()
+    n_tris = r.u32() if stream_ver >= 130 else r.u16()
+    n_verts = r.u16()
+    data_size = r.u32()
+
+    verts = norms = uvs = cols = bi_arr = bw_arr = None
+    tris = np.zeros((0, 3), dtype=np.int32)
+    if data_size > 0 and n_verts > 0:
+        stride = (vdesc & 0xF) * 4
+        vbytes = n_verts * stride
+        vbuf = memoryview(data)[r.pos : r.pos + vbytes]
+        verts, norms, uvs, cols, bi_arr, bw_arr = _decode_vertex_buffer(
+            vbuf, n_verts, vdesc, stream_ver=stream_ver
+        )
+        r.skip(vbytes)
+        if n_tris > 0 and r.pos + n_tris * 6 <= r.end:
+            tris = np.frombuffer(data, dtype=np.uint16, count=n_tris * 3, offset=r.pos).reshape(n_tris, 3).astype(np.int32)
+            r.skip(n_tris * 6)
+    dyn_verts = None
+    if bt == "BSDynamicTriShape" and n_verts > 0:
+        expected_dyn = n_verts * 16
+        dyn_start = r.end - expected_dyn
+        if dyn_start >= r.pos + 4:
+            dyn_size = struct.unpack_from("<I", data, dyn_start - 4)[0]
+            if dyn_size == expected_dyn:
+                dv = np.frombuffer(data, dtype=np.float32, count=n_verts * 4, offset=dyn_start).reshape(n_verts, 4)
+                dyn_verts = dv[:, :3].astype(np.float64).copy()
+    return {
+        "name": name,
+        "local_mat": _transform_to_mat4(t, rot, sc),
+        "skin_ref": skin_ref,
+        "shader_ref": shader_ref,
+        "alpha_ref": alpha_ref,
+        "n_verts": n_verts,
+        "n_tris": n_tris,
+        "verts": dyn_verts if dyn_verts is not None else verts,
+        "norms": norms,
+        "uvs": uvs,
+        "cols": cols,
+        "bi": bi_arr,
+        "bw": bw_arr,
+        "tris": tris,
+        "is_dynamic": bt == "BSDynamicTriShape",
+    }
+
+
+def _parse_ni_trishape_data_block(data: bytes, r: _Reader) -> dict[str, Any]:
+    r.i32()  # group_id
+    n_verts = r.u16()
+    r.u8()  # keep_flags
+    r.u8()  # compress_flags
+    has_verts = r.u8()
+    verts = None
+    if has_verts:
+        verts = np.frombuffer(data, dtype=np.float32, count=n_verts * 3, offset=r.pos).reshape(n_verts, 3).astype(np.float64).copy()
+        r.skip(n_verts * 12)
+    bs_vflags = r.u16()
+    r.u32()  # material crc
+    has_norms = r.u8()
+    norms = None
+    if has_norms:
+        norms = np.frombuffer(data, dtype=np.float32, count=n_verts * 3, offset=r.pos).reshape(n_verts, 3).astype(np.float64).copy()
+        r.skip(n_verts * 12)
+        if bs_vflags & 0x1000:  # has tangents + bitangents
+            r.skip(n_verts * 24)
+    r.skip(16)  # center + radius
+    has_cols = r.u8()
+    cols = None
+    if has_cols:
+        cols = np.frombuffer(data, dtype=np.float32, count=n_verts * 4, offset=r.pos).reshape(n_verts, 4).copy()
+        r.skip(n_verts * 16)
+    n_uv_sets = bs_vflags & 0x3F
+    uvs = np.zeros((n_verts, 2), dtype=np.float64)
+    if n_uv_sets > 0:
+        uvs = np.frombuffer(data, dtype=np.float32, count=n_verts * 2, offset=r.pos).reshape(n_verts, 2).astype(np.float64).copy()
+        r.skip(n_verts * 8 * n_uv_sets)
+    r.u16()  # consistency_flags
+    r.i32()  # additional_data
+    n_tris = r.u16()
+    _n_tri_pts = r.u32()
+    has_tris = r.u8()
+    tris = np.zeros((0, 3), dtype=np.int32)
+    if has_tris and n_tris > 0:
+        tris = np.frombuffer(data, dtype=np.uint16, count=n_tris * 3, offset=r.pos).reshape(n_tris, 3).astype(np.int32).copy()
+    return {
+        "verts": verts,
+        "norms": norms,
+        "uvs": uvs,
+        "cols": cols,
+        "tris": tris,
+    }
+
+
+def _parse_nif_blocks(data: bytes, hdr: _NifHeader, skeleton_only: bool) -> _ParsedNifBlocks:
     nodes: dict[int, NifNode] = {}
     tex_sets: dict[int, list[str]] = {}
     shaders: dict[int, dict[str, Any]] = {}
@@ -395,10 +736,10 @@ def read_nif(path: str | Path, skeleton_only: bool = False) -> NifFile:
     raw_shapes: list[tuple[int, str, dict[str, Any]]] = []
     ni_trishape_data: dict[int, dict[str, Any]] = {}
 
-    for bi, (bt, bstart, bsize) in enumerate(block_offsets):
+    for bi, (bt, bstart, bsize) in enumerate(hdr.block_offsets):
         if bt in ("NiNode", "BSFadeNode", "BSLeafAnimNode", "BSMultiBoundNode", "BSTreeNode"):
             r = _Reader(data, bstart, bsize)
-            name, t, rot, sc = read_ni_av_object(r)
+            name, t, rot, sc = _read_ni_av_object(r, hdr.strings, hdr.stream_ver)
             n_ch = r.u32()
             ch = list(r.read(f"<{n_ch}i")) if n_ch else []
             nodes[bi] = NifNode(bi, name, t, rot, sc, ch)
@@ -418,93 +759,13 @@ def read_nif(path: str | Path, skeleton_only: bool = False) -> NifFile:
             n_extra = r.u32()
             r.skip(4 * n_extra)
             r.skip(4)  # controller
-            aflags = r.u16()
-            athresh = r.u8()
-            alphas[bi] = (aflags, athresh)
+            alphas[bi] = (r.u16(), r.u8())
 
         elif bt == "BSLightingShaderProperty":
-            r = _Reader(data, bstart, bsize)
-            shader_type = r.u32()
-            r.i32()  # name
-            n_extra = r.u32()
-            r.skip(4 * n_extra)
-            r.skip(4)  # controller
-            flags1 = r.u32()
-            flags2 = r.u32()
-            r.skip(8)  # uv offset
-            r.skip(8)  # uv scale
-            tex_set_ref = r.i32()
-            em_r, em_g, em_b = r.read("<3f")
-            em_mult = r.f32()
-            r.u32()  # tex clamp mode
-            alpha_val = r.f32()
-            r.f32()  # refraction strength
-            gloss = r.f32()
-            sp_r, sp_g, sp_b = r.read("<3f")
-            sp_str = r.f32()
-            r.f32()  # lighting effect 1
-            r.f32()  # lighting effect 2
-            skin_tint = None
-            hair_tint = None
-            # Shader-type specific trailing fields
-            if shader_type == 1:  # EnvMap
-                if r.pos + 4 <= r.end:
-                    r.f32()
-            elif shader_type == 5:  # Skin tint
-                if r.pos + 12 <= r.end:
-                    skin_tint = r.read("<3f")
-            elif shader_type == 6:  # Hair tint
-                if r.pos + 12 <= r.end:
-                    hair_tint = r.read("<3f")
-            shaders[bi] = {
-                "block_type": bt,
-                "shader_type": shader_type,
-                "flags1": flags1,
-                "flags2": flags2,
-                "tex_set_ref": tex_set_ref,
-                "emissive_color": (em_r, em_g, em_b),
-                "emissive_mult": em_mult,
-                "alpha": alpha_val,
-                "glossiness": gloss,
-                "specular_color": (sp_r, sp_g, sp_b),
-                "specular_strength": sp_str,
-                "skin_tint": skin_tint,
-                "hair_tint": hair_tint,
-            }
+            shaders[bi] = _parse_bs_lighting_shader_block(_Reader(data, bstart, bsize))
 
         elif bt == "BSEffectShaderProperty":
-            r = _Reader(data, bstart, bsize)
-            r.i32()  # name
-            n_extra = r.u32()
-            r.skip(4 * n_extra)
-            r.skip(4)  # controller
-            flags1 = r.u32()
-            flags2 = r.u32()
-            r.skip(16)  # uv offset + scale
-            src_tex = r.sized_str()
-            r.u8()  # tex clamp
-            r.u8()  # lighting influence
-            r.u8()  # env map min lod
-            r.u8()  # unknown byte
-            r.skip(16)  # falloff start/stop angle/opacity
-            em_r, em_g, em_b, em_a = r.read("<4f")
-            em_mult = r.f32()
-            shaders[bi] = {
-                "block_type": bt,
-                "shader_type": 99,
-                "flags1": flags1,
-                "flags2": flags2,
-                "tex_set_ref": -1,
-                "inline_textures": [src_tex],
-                "emissive_color": (em_r, em_g, em_b),
-                "emissive_mult": em_mult,
-                "alpha": em_a,
-                "glossiness": 30.0,
-                "specular_color": (1.0, 1.0, 1.0),
-                "specular_strength": 0.0,
-                "skin_tint": None,
-                "hair_tint": None,
-            }
+            shaders[bi] = _parse_bs_effect_shader_block(_Reader(data, bstart, bsize))
 
         elif bt in ("NiSkinInstance", "BSDismemberSkinInstance"):
             r = _Reader(data, bstart, bsize)
@@ -518,8 +779,7 @@ def read_nif(path: str | Path, skeleton_only: bool = False) -> NifFile:
                 n_bp = r.u32()
                 for _ in range(n_bp):
                     _pf = r.u16()
-                    bp_id = r.u16()
-                    body_parts.append(bp_id)
+                    body_parts.append(r.u16())
             skin_instances[bi] = {
                 "data_ref": data_ref,
                 "part_ref": part_ref,
@@ -529,199 +789,24 @@ def read_nif(path: str | Path, skeleton_only: bool = False) -> NifFile:
             }
 
         elif bt == "NiSkinData":
-            r = _Reader(data, bstart, bsize)
-            rot = np.array(r.read("<9f"), dtype=np.float64).reshape(3, 3)
-            trans = np.array(r.read("<3f"), dtype=np.float64)
-            scale = r.f32()
-            skin_mat = _transform_to_mat4(trans, rot, scale)
-            n_bones = r.u32()
-            has_vw = r.u8()
-            bone_mats: list[np.ndarray] = []
-            bone_vweights: list[list[tuple[int, float]]] = []
-            for _ in range(n_bones):
-                brot = np.array(r.read("<9f"), dtype=np.float64).reshape(3, 3)
-                btrans = np.array(r.read("<3f"), dtype=np.float64)
-                bscale = r.f32()
-                bone_mats.append(_transform_to_mat4(btrans, brot, bscale))
-                r.skip(16)  # bounding sphere
-                n_vw = r.u16()
-                if has_vw and n_vw > 0:
-                    # packed <Hf per vertex weight
-                    vw_list = []
-                    for _ in range(n_vw):
-                        vi, w = r.read("<Hf")
-                        vw_list.append((vi, w))
-                    bone_vweights.append(vw_list)
-                else:
-                    bone_vweights.append([])
-            skin_data_map[bi] = {
-                "skin_mat": skin_mat,
-                "bone_mats": bone_mats,
-                "bone_vweights": bone_vweights,
-                "has_vw": bool(has_vw),
-            }
+            skin_data_map[bi] = _parse_skin_data_block(data, _Reader(data, bstart, bsize))
 
         elif bt == "NiSkinPartition":
-            r = _Reader(data, bstart, bsize)
-            n_parts = r.u32()
-            data_size = 0
-            vert_size = 0
-            vdesc = 0
-            sse_verts = None
-            sse_norms = None
-            sse_uvs = None
-            sse_cols = None
-            sse_bi = None
-            sse_bw = None
-            if stream_ver >= 100:
-                data_size = r.u32()
-                vert_size = r.u32()
-                vdesc = r.u64()
-                if data_size > 0 and vert_size > 0:
-                    n_verts = data_size // vert_size
-                    buf = memoryview(data)[r.pos : r.pos + data_size]
-                    sse_verts, sse_norms, sse_uvs, sse_cols, sse_bi, sse_bw = _decode_vertex_buffer(
-                        buf, n_verts, vdesc, stream_ver=stream_ver
-                    )
-                    r.skip(data_size)
-
-            partitions: list[dict[str, Any]] = []
-            for _ in range(n_parts):
-                p_nverts = r.u16()
-                p_ntris = r.u16()
-                p_nbones = r.u16()
-                p_nstrips = r.u16()
-                p_nwpv = r.u16()
-                p_bones = list(r.read(f"<{p_nbones}H")) if p_nbones else []
-                has_vmap = r.u8()
-                vmap = np.array(r.read(f"<{p_nverts}H"), dtype=np.int32) if has_vmap else None
-                has_vw = r.u8()
-                vw = None
-                if has_vw:
-                    vw = np.frombuffer(data, dtype=np.float32, count=p_nverts * p_nwpv, offset=r.pos).reshape(p_nverts, p_nwpv).copy()
-                    r.skip(p_nverts * p_nwpv * 4)
-                strip_lens = list(r.read(f"<{p_nstrips}H")) if p_nstrips else []
-                has_faces = r.u8()
-                strips: list[np.ndarray] = []
-                tris_local: np.ndarray | None = None
-                if has_faces:
-                    if p_nstrips > 0:
-                        for sl in strip_lens:
-                            arr = np.frombuffer(data, dtype=np.uint16, count=sl, offset=r.pos).astype(np.int32)
-                            r.skip(sl * 2)
-                            strips.append(arr)
-                        tris_local = _strips_to_triangles(strips)
-                    elif p_ntris > 0:
-                        tris_local = np.frombuffer(data, dtype=np.uint16, count=p_ntris * 3, offset=r.pos).reshape(p_ntris, 3).astype(np.int32)
-                        r.skip(p_ntris * 6)
-                has_bi = r.u8()
-                bi_local = None
-                if has_bi:
-                    bi_local = np.frombuffer(data, dtype=np.uint8, count=p_nverts * p_nwpv, offset=r.pos).reshape(p_nverts, p_nwpv).astype(np.int32)
-                    r.skip(p_nverts * p_nwpv)
-                true_tris = None
-                if stream_ver >= 100:
-                    # SSE NiSkinPartition has trailing: uint16 unknown (lod?), uint16 vertex_desc? Actually:
-                    # Has True Triangles? No: SSE writes True Triangles directly if has_faces is 0!
-                    # Exact nif.xml for SSE stream==100:
-                    #   short unknown_short (0), vertex_desc (uint64),
-                    #   if n_strips == 0: true_triangles (p_ntris * 3 uint16)
-                    #   else: true_strips
-                    if r.pos + 10 <= r.end:
-                        _unk_s = r.u16()
-                        _p_vdesc = r.u64()
-                        if p_nstrips == 0 and p_ntris > 0 and r.pos + p_ntris * 6 <= r.end:
-                            true_tris = np.frombuffer(data, dtype=np.uint16, count=p_ntris * 3, offset=r.pos).reshape(p_ntris, 3).astype(np.int32)
-                            r.skip(p_ntris * 6)
-                        elif p_nstrips > 0:
-                            tstrips = []
-                            for sl in strip_lens:
-                                arr = np.frombuffer(data, dtype=np.uint16, count=sl, offset=r.pos).astype(np.int32)
-                                r.skip(sl * 2)
-                                tstrips.append(arr)
-                            true_tris = _strips_to_triangles(tstrips)
-                partitions.append({
-                    "bones": p_bones,
-                    "vmap": vmap,
-                    "vw": vw,
-                    "bi": bi_local,
-                    "tris_local": tris_local,
-                    "true_tris": true_tris,
-                })
-            skin_parts_map[bi] = {
-                "sse_verts": sse_verts,
-                "sse_norms": sse_norms,
-                "sse_uvs": sse_uvs,
-                "sse_cols": sse_cols,
-                "sse_bi": sse_bi,
-                "sse_bw": sse_bw,
-                "partitions": partitions,
-            }
+            skin_parts_map[bi] = _parse_skin_partition_block(data, _Reader(data, bstart, bsize), hdr.stream_ver)
 
         elif bt in ("BSTriShape", "BSDynamicTriShape"):
             r = _Reader(data, bstart, bsize)
-            name, t, rot, sc = read_ni_av_object(r)
-            r.skip(16)  # bounding sphere
-            skin_ref = r.i32()
-            shader_ref = r.i32()
-            alpha_ref = r.i32()
-            vdesc = r.u64()
-            n_tris = r.u32() if stream_ver >= 130 else r.u16()
-            n_verts = r.u16()
-            data_size = r.u32()
-
-            verts = norms = uvs = cols = bi_arr = bw_arr = None
-            tris = np.zeros((0, 3), dtype=np.int32)
-            if data_size > 0 and n_verts > 0:
-                stride = (vdesc & 0xF) * 4
-                vbytes = n_verts * stride
-                vbuf = memoryview(data)[r.pos : r.pos + vbytes]
-                verts, norms, uvs, cols, bi_arr, bw_arr = _decode_vertex_buffer(
-                    vbuf, n_verts, vdesc, stream_ver=stream_ver
-                )
-                r.skip(vbytes)
-                if n_tris > 0 and r.pos + n_tris * 6 <= r.end:
-                    tris = np.frombuffer(data, dtype=np.uint16, count=n_tris * 3, offset=r.pos).reshape(n_tris, 3).astype(np.int32)
-                    r.skip(n_tris * 6)
-            dyn_verts = None
-            if bt == "BSDynamicTriShape" and n_verts > 0:
-                expected_dyn = n_verts * 16
-                dyn_start = r.end - expected_dyn
-                if dyn_start >= r.pos + 4:
-                    dyn_size = struct.unpack_from("<I", data, dyn_start - 4)[0]
-                    if dyn_size == expected_dyn:
-                        dv = np.frombuffer(data, dtype=np.float32, count=n_verts * 4, offset=dyn_start).reshape(n_verts, 4)
-                        dyn_verts = dv[:, :3].astype(np.float64).copy()
-            raw_shapes.append((bi, bt, {
-                "name": name,
-                "local_mat": _transform_to_mat4(t, rot, sc),
-                "skin_ref": skin_ref,
-                "shader_ref": shader_ref,
-                "alpha_ref": alpha_ref,
-                "n_verts": n_verts,
-                "n_tris": n_tris,
-                "verts": dyn_verts if dyn_verts is not None else verts,
-                "norms": norms,
-                "uvs": uvs,
-                "cols": cols,
-                "bi": bi_arr,
-                "bw": bw_arr,
-                "tris": tris,
-                "is_dynamic": bt == "BSDynamicTriShape",
-            }))
+            raw_shapes.append((bi, bt, _parse_bs_trishape_block(data, r, bt, hdr.strings, hdr.stream_ver)))
 
         elif bt == "NiTriShape":
             r = _Reader(data, bstart, bsize)
-            name, t, rot, sc = read_ni_av_object(r)
+            name, t, rot, sc = _read_ni_av_object(r, hdr.strings, hdr.stream_ver)
             data_ref = r.i32()
             skin_ref = r.i32()
-            # Skyrim LE NiTriShape has 2 bs_properties refs at the end (shader, alpha)
             shader_ref = -1
             alpha_ref = -1
             if r.pos + 8 <= r.end:
-                # skip material data if present
-                r.skip(4)  # has_shader? No, LE stream=83 has num_materials (u32) + ...
-                # Safer: bs_properties[2] are the LAST 8 bytes of NiTriShape in Skyrim LE (stream 83)!
+                # bs_properties[2] are the LAST 8 bytes of NiTriShape in Skyrim LE (stream 83)
                 shader_ref, alpha_ref = struct.unpack_from("<ii", data, bstart + bsize - 8)
             raw_shapes.append((bi, bt, {
                 "name": name,
@@ -733,53 +818,22 @@ def read_nif(path: str | Path, skeleton_only: bool = False) -> NifFile:
             }))
 
         elif bt == "NiTriShapeData":
-            r = _Reader(data, bstart, bsize)
-            r.i32()  # group_id
-            n_verts = r.u16()
-            r.u8()  # keep_flags
-            r.u8()  # compress_flags
-            has_verts = r.u8()
-            verts = None
-            if has_verts:
-                verts = np.frombuffer(data, dtype=np.float32, count=n_verts * 3, offset=r.pos).reshape(n_verts, 3).astype(np.float64).copy()
-                r.skip(n_verts * 12)
-            bs_vflags = r.u16()
-            r.u32()  # material crc
-            has_norms = r.u8()
-            norms = None
-            if has_norms:
-                norms = np.frombuffer(data, dtype=np.float32, count=n_verts * 3, offset=r.pos).reshape(n_verts, 3).astype(np.float64).copy()
-                r.skip(n_verts * 12)
-                if bs_vflags & 0x1000:  # has tangents + bitangents
-                    r.skip(n_verts * 24)
-            r.skip(16)  # center + radius
-            has_cols = r.u8()
-            cols = None
-            if has_cols:
-                cols = np.frombuffer(data, dtype=np.float32, count=n_verts * 4, offset=r.pos).reshape(n_verts, 4).copy()
-                r.skip(n_verts * 16)
-            n_uv_sets = bs_vflags & 0x3F
-            uvs = np.zeros((n_verts, 2), dtype=np.float64)
-            if n_uv_sets > 0:
-                uvs = np.frombuffer(data, dtype=np.float32, count=n_verts * 2, offset=r.pos).reshape(n_verts, 2).astype(np.float64).copy()
-                r.skip(n_verts * 8 * n_uv_sets)
-            r.u16()  # consistency_flags
-            r.i32()  # additional_data
-            n_tris = r.u16()
-            _n_tri_pts = r.u32()
-            has_tris = r.u8()
-            tris = np.zeros((0, 3), dtype=np.int32)
-            if has_tris and n_tris > 0:
-                tris = np.frombuffer(data, dtype=np.uint16, count=n_tris * 3, offset=r.pos).reshape(n_tris, 3).astype(np.int32).copy()
-            ni_trishape_data[bi] = {
-                "verts": verts,
-                "norms": norms,
-                "uvs": uvs,
-                "cols": cols,
-                "tris": tris,
-            }
+            ni_trishape_data[bi] = _parse_ni_trishape_data_block(data, _Reader(data, bstart, bsize))
 
-    # Build node parent links & world matrices
+    return _ParsedNifBlocks(
+        nodes=nodes,
+        tex_sets=tex_sets,
+        shaders=shaders,
+        alphas=alphas,
+        skin_instances=skin_instances,
+        skin_data_map=skin_data_map,
+        skin_parts_map=skin_parts_map,
+        raw_shapes=raw_shapes,
+        ni_trishape_data=ni_trishape_data,
+    )
+
+
+def _build_node_hierarchy(nodes: dict[int, NifNode]) -> tuple[dict[int, int], dict[str, NifNode]]:
     shape_parent: dict[int, int] = {}
     for bi, node in nodes.items():
         for ch in node.children:
@@ -809,162 +863,238 @@ def read_nif(path: str | Path, skeleton_only: bool = False) -> NifFile:
     for n in nodes.values():
         if n.name and n.name not in nodes_by_name:
             nodes_by_name[n.name] = n
+    return shape_parent, nodes_by_name
 
-    if skeleton_only:
-        return NifFile(str(p), user_ver, stream_ver, nodes, nodes_by_name, [])
 
-    # Assemble shapes
+def _resolve_shape_skinning(
+    skin_ref: int,
+    blocks: _ParsedNifBlocks,
+    verts: np.ndarray | None,
+    norms: np.ndarray | None,
+    uvs: np.ndarray | None,
+    cols: np.ndarray | None,
+    tris: np.ndarray,
+) -> tuple[
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray,
+    list[str],
+    list[np.ndarray],
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    list[int],
+    bool,
+]:
+    bone_names: list[str] = []
+    bone_inv_binds: list[np.ndarray] = []
+    skin_overall_mat: np.ndarray | None = None
+    body_parts: list[int] = []
+
+    if skin_ref not in blocks.skin_instances:
+        if verts is None:
+            return None, norms, uvs, cols, tris, bone_names, bone_inv_binds, skin_overall_mat, None, None, body_parts, True
+        n_v = len(verts)
+        return (
+            verts,
+            norms,
+            uvs,
+            cols,
+            tris,
+            bone_names,
+            bone_inv_binds,
+            skin_overall_mat,
+            np.full((n_v, 4), -1, dtype=np.int32),
+            np.zeros((n_v, 4), dtype=np.float32),
+            body_parts,
+            True,
+        )
+
+    si = blocks.skin_instances[skin_ref]
+    body_parts = si["body_parts"]
+    bone_names = [
+        blocks.nodes[bref].name if bref in blocks.nodes else f"bone_{i}"
+        for i, bref in enumerate(si["bones"])
+    ]
+    sp = blocks.skin_parts_map.get(si["part_ref"])
+    sd = blocks.skin_data_map.get(si["data_ref"])
+    if sd is not None:
+        bone_inv_binds = list(sd["bone_mats"])
+        skin_overall_mat = sd["skin_mat"]
+
+    if sp is not None:
+        if verts is None and sp["sse_verts"] is not None:
+            verts = sp["sse_verts"]
+        if norms is None and sp["sse_norms"] is not None:
+            norms = sp["sse_norms"]
+        if (uvs is None or len(uvs) == 0) and sp["sse_uvs"] is not None:
+            uvs = sp["sse_uvs"]
+        if cols is None and sp["sse_cols"] is not None:
+            cols = sp["sse_cols"]
+
+    if verts is None:
+        return None, norms, uvs, cols, tris, bone_names, bone_inv_binds, skin_overall_mat, None, None, body_parts, False
+
+    n_v = len(verts)
+    if len(tris) == 0 and sp is not None:
+        tri_chunks = []
+        for part in sp["partitions"]:
+            if part["true_tris"] is not None and len(part["true_tris"]) > 0:
+                tri_chunks.append(part["true_tris"])
+            elif part["tris_local"] is not None and len(part["tris_local"]) > 0:
+                if part["vmap"] is not None:
+                    tri_chunks.append(part["vmap"][part["tris_local"]])
+                else:
+                    tri_chunks.append(part["tris_local"])
+        if tri_chunks:
+            tris = np.vstack(tri_chunks).astype(np.int32)
+
+    bone_indices = np.full((n_v, 4), -1, dtype=np.int32)
+    bone_weights = np.zeros((n_v, 4), dtype=np.float32)
+
+    if sp is not None and sp["partitions"]:
+        filled = np.zeros(n_v, dtype=bool)
+        for part in sp["partitions"]:
+            p_bones = part["bones"]
+            vmap = part["vmap"]
+            if vmap is not None and part["bi"] is not None and part["vw"] is not None:
+                p_bi = part["bi"]
+                p_vw = part["vw"]
+                k = min(4, p_bi.shape[1])
+                p_bone_arr = np.array(p_bones, dtype=np.int32)
+                valid_idx = np.clip(p_bi[:, :k], 0, max(len(p_bone_arr) - 1, 0))
+                mapped_bi = p_bone_arr[valid_idx] if len(p_bone_arr) > 0 else np.full_like(valid_idx, -1)
+                w_slice = p_vw[:, :k]
+                mapped_bi = np.where(w_slice > 1e-6, mapped_bi, -1)
+                bone_indices[vmap, :k] = mapped_bi
+                bone_weights[vmap, :k] = w_slice
+                filled[vmap] = True
+        if not np.all(filled) and sp["sse_bi"] is not None and sp["sse_bw"] is not None:
+            for part in sp["partitions"]:
+                p_bones = part["bones"]
+                vmap = part["vmap"]
+                if vmap is None or not p_bones:
+                    continue
+                p_bone_arr = np.array(p_bones, dtype=np.int32)
+                raw_bi = sp["sse_bi"][vmap]
+                raw_bw = sp["sse_bw"][vmap]
+                valid_idx = np.clip(raw_bi, 0, len(p_bone_arr) - 1)
+                mapped_bi = np.where(raw_bw > 1e-6, p_bone_arr[valid_idx], -1)
+                bone_indices[vmap] = mapped_bi
+                bone_weights[vmap] = raw_bw
+                filled[vmap] = True
+
+    # Vectorized fallback to NiSkinData per-bone vertex weights if still unfilled
+    if sd is not None and sd["has_vw"] and (bone_weights.sum(axis=1) < 1e-5).any():
+        unfilled = bone_weights.sum(axis=1) <= 1e-5
+        vi_chunks: list[np.ndarray] = []
+        w_chunks: list[np.ndarray] = []
+        b_chunks: list[np.ndarray] = []
+        for b_i, vw_arr in enumerate(sd["bone_vweights"]):
+            if len(vw_arr) == 0:
+                continue
+            vis = vw_arr["vi"].astype(np.int32)
+            ws = vw_arr["w"].astype(np.float32)
+            ok = (vis >= 0) & (vis < n_v) & (ws > 1e-6)
+            if np.any(ok):
+                vis = vis[ok]
+                ws = ws[ok]
+                keep = unfilled[vis]
+                if np.any(keep):
+                    vi_chunks.append(vis[keep])
+                    w_chunks.append(ws[keep])
+                    b_chunks.append(np.full(int(keep.sum()), b_i, dtype=np.int32))
+        if vi_chunks:
+            all_vi = np.concatenate(vi_chunks)
+            all_w = np.concatenate(w_chunks)
+            all_b = np.concatenate(b_chunks)
+            order = np.lexsort((-all_w, all_vi))
+            all_vi, all_w, all_b = all_vi[order], all_w[order], all_b[order]
+            uniq_v, first_idx, counts = np.unique(all_vi, return_index=True, return_counts=True)
+            for slot in range(4):
+                has_slot = counts > slot
+                if not np.any(has_slot):
+                    break
+                sel = first_idx[has_slot] + slot
+                v_dst = uniq_v[has_slot]
+                bone_indices[v_dst, slot] = all_b[sel]
+                bone_weights[v_dst, slot] = all_w[sel]
+
+    if sd is not None:
+        try:
+            inv_skin = np.linalg.inv(sd["skin_mat"])
+        except np.linalg.LinAlgError:
+            inv_skin = np.eye(4, dtype=np.float64)
+        if not np.allclose(inv_skin, np.eye(4), atol=1e-4):
+            v_h = np.concatenate([verts, np.ones((n_v, 1), dtype=np.float64)], axis=1)
+            verts = (v_h @ inv_skin.T)[:, :3]
+            if norms is not None:
+                norms = norms @ inv_skin[:3, :3].T
+                nlens = np.linalg.norm(norms, axis=1, keepdims=True)
+                norms = np.where(nlens > 1e-6, norms / np.maximum(nlens, 1e-6), np.array([0.0, 0.0, 1.0]))
+
+    return (
+        verts,
+        norms,
+        uvs,
+        cols,
+        tris,
+        bone_names,
+        bone_inv_binds,
+        skin_overall_mat,
+        bone_indices,
+        bone_weights,
+        body_parts,
+        False,
+    )
+
+
+def _assemble_nif_shapes(
+    path: Path,
+    blocks: _ParsedNifBlocks,
+    shape_parent: dict[int, int],
+) -> list[NifShape]:
     out_shapes: list[NifShape] = []
-    for bi, bt, info in raw_shapes:
+    for bi, bt, info in blocks.raw_shapes:
         # Skip invisible HDT-SMP / physics collision proxy meshes that have no shader at all
-        if info["shader_ref"] < 0 or info["shader_ref"] not in shaders:
+        if info["shader_ref"] < 0 or info["shader_ref"] not in blocks.shaders:
             continue
 
-        parent_mat = nodes[shape_parent[bi]].world_matrix if bi in shape_parent and shape_parent[bi] in nodes else np.eye(4, dtype=np.float64)
+        parent_mat = (
+            blocks.nodes[shape_parent[bi]].world_matrix
+            if bi in shape_parent and shape_parent[bi] in blocks.nodes
+            else np.eye(4, dtype=np.float64)
+        )
         world_mat = parent_mat @ info["local_mat"]
 
         if bt == "NiTriShape":
-            td = ni_trishape_data.get(info["data_ref"])
+            td = blocks.ni_trishape_data.get(info["data_ref"])
             if td is None or td["verts"] is None:
                 continue
-            verts = td["verts"]
-            norms = td["norms"]
-            uvs = td["uvs"]
-            cols = td["cols"]
-            tris = td["tris"]
+            verts, norms, uvs, cols, tris = td["verts"], td["norms"], td["uvs"], td["cols"], td["tris"]
             is_dyn = False
         else:
-            verts = info["verts"]
-            norms = info["norms"]
-            uvs = info["uvs"]
-            cols = info["cols"]
-            tris = info["tris"]
+            verts, norms, uvs, cols, tris = info["verts"], info["norms"], info["uvs"], info["cols"], info["tris"]
             is_dyn = info["is_dynamic"]
 
-        # Skinning resolution
-        skin_ref = info["skin_ref"]
-        bone_names: list[str] = []
-        bone_inv_binds: list[np.ndarray] = []
-        skin_overall_mat: np.ndarray | None = None
-        bone_indices: np.ndarray | None = None
-        bone_weights: np.ndarray | None = None
-        body_parts: list[int] = []
-        apply_world = True
-
-        if skin_ref in skin_instances:
-            si = skin_instances[skin_ref]
-            body_parts = si["body_parts"]
-            bone_node_refs = si["bones"]
-            bone_names = [nodes[bref].name if bref in nodes else f"bone_{i}" for i, bref in enumerate(bone_node_refs)]
-
-            sp = skin_parts_map.get(si["part_ref"])
-            sd = skin_data_map.get(si["data_ref"])
-            if sd is not None:
-                bone_inv_binds = list(sd["bone_mats"])
-                skin_overall_mat = sd["skin_mat"]
-
-            # In SSE skinned BSTriShape, vertex buffer (or UVs/normals for BSDynamicTriShape) lives in NiSkinPartition!
-            if sp is not None:
-                if verts is None and sp["sse_verts"] is not None:
-                    verts = sp["sse_verts"]
-                if norms is None and sp["sse_norms"] is not None:
-                    norms = sp["sse_norms"]
-                if (uvs is None or len(uvs) == 0) and sp["sse_uvs"] is not None:
-                    uvs = sp["sse_uvs"]
-                if cols is None and sp["sse_cols"] is not None:
-                    cols = sp["sse_cols"]
-
-            if verts is None:
-                continue
-
-            n_v = len(verts)
-            # Collect triangles from NiSkinPartition if BSTriShape didn't store them
-            if len(tris) == 0 and sp is not None:
-                tri_chunks = []
-                for part in sp["partitions"]:
-                    if part["true_tris"] is not None and len(part["true_tris"]) > 0:
-                        tri_chunks.append(part["true_tris"])
-                    elif part["tris_local"] is not None and len(part["tris_local"]) > 0:
-                        if part["vmap"] is not None:
-                            tri_chunks.append(part["vmap"][part["tris_local"]])
-                        else:
-                            tri_chunks.append(part["tris_local"])
-                if tri_chunks:
-                    tris = np.vstack(tri_chunks).astype(np.int32)
-
-            # Build per-vertex bone indices & weights (mapped to si["bones"] palette!)
-            bone_indices = np.full((n_v, 4), -1, dtype=np.int32)
-            bone_weights = np.zeros((n_v, 4), dtype=np.float32)
-
-            if sp is not None and sp["partitions"]:
-                filled = np.zeros(n_v, dtype=bool)
-                for part in sp["partitions"]:
-                    p_bones = part["bones"]
-                    vmap = part["vmap"]
-                    if vmap is not None and part["bi"] is not None and part["vw"] is not None:
-                        p_bi = part["bi"]
-                        p_vw = part["vw"]
-                        k = min(4, p_bi.shape[1])
-                        p_bone_arr = np.array(p_bones, dtype=np.int32)
-                        valid_idx = np.clip(p_bi[:, :k], 0, max(len(p_bone_arr) - 1, 0))
-                        mapped_bi = p_bone_arr[valid_idx] if len(p_bone_arr) > 0 else np.full_like(valid_idx, -1)
-                        w_slice = p_vw[:, :k]
-                        mapped_bi = np.where(w_slice > 1e-6, mapped_bi, -1)
-                        bone_indices[vmap, :k] = mapped_bi
-                        bone_weights[vmap, :k] = w_slice
-                        filled[vmap] = True
-                if not np.all(filled) and sp["sse_bi"] is not None and sp["sse_bw"] is not None:
-                    for part in sp["partitions"]:
-                        p_bones = part["bones"]
-                        vmap = part["vmap"]
-                        if vmap is None or not p_bones:
-                            continue
-                        p_bone_arr = np.array(p_bones, dtype=np.int32)
-                        raw_bi = sp["sse_bi"][vmap]
-                        raw_bw = sp["sse_bw"][vmap]
-                        valid_idx = np.clip(raw_bi, 0, len(p_bone_arr) - 1)
-                        mapped_bi = np.where(raw_bw > 1e-6, p_bone_arr[valid_idx], -1)
-                        bone_indices[vmap] = mapped_bi
-                        bone_weights[vmap] = raw_bw
-                        filled[vmap] = True
-
-            # Fallback to NiSkinData per-bone vertex weights if still unfilled
-            if sd is not None and sd["has_vw"] and (bone_weights.sum(axis=1) < 1e-5).any():
-                per_v: list[list[tuple[float, int]]] = [[] for _ in range(n_v)]
-                for b_i, vw_list in enumerate(sd["bone_vweights"]):
-                    for vi, w in vw_list:
-                        if 0 <= vi < n_v and w > 1e-6:
-                            per_v[vi].append((w, b_i))
-                for vi in range(n_v):
-                    if bone_weights[vi].sum() > 1e-5 or not per_v[vi]:
-                        continue
-                    items = sorted(per_v[vi], reverse=True)[:4]
-                    for slot, (w, b_i) in enumerate(items):
-                        bone_indices[vi, slot] = b_i
-                        bone_weights[vi, slot] = w
-
-            # In Skyrim SE, skinned BSTriShape/BSDynamicTriShape vertices are stored in skin/bind space.
-            # If NiSkinData.skin_mat has a non-identity transform (e.g. body/head shifted by -120),
-            # inv(skin_mat) puts vertices into Skyrim skeleton world space!
-            if sd is not None:
-                try:
-                    inv_skin = np.linalg.inv(sd["skin_mat"])
-                except np.linalg.LinAlgError:
-                    inv_skin = np.eye(4, dtype=np.float64)
-                if not np.allclose(inv_skin, np.eye(4), atol=1e-4):
-                    v_h = np.concatenate([verts, np.ones((n_v, 1), dtype=np.float64)], axis=1)
-                    verts = (v_h @ inv_skin.T)[:, :3]
-                    if norms is not None:
-                        norms = norms @ inv_skin[:3, :3].T
-                        nlens = np.linalg.norm(norms, axis=1, keepdims=True)
-                        norms = np.where(nlens > 1e-6, norms / np.maximum(nlens, 1e-6), np.array([0.0, 0.0, 1.0]))
-            apply_world = False
-        else:
-            if verts is None:
-                continue
-            n_v = len(verts)
-            bone_indices = np.full((n_v, 4), -1, dtype=np.int32)
-            bone_weights = np.zeros((n_v, 4), dtype=np.float32)
+        (
+            verts,
+            norms,
+            uvs,
+            cols,
+            tris,
+            bone_names,
+            bone_inv_binds,
+            skin_overall_mat,
+            bone_indices,
+            bone_weights,
+            body_parts,
+            apply_world,
+        ) = _resolve_shape_skinning(info["skin_ref"], blocks, verts, norms, uvs, cols, tris)
+        if verts is None or bone_indices is None or bone_weights is None:
+            continue
 
         if apply_world:
             v_h = np.concatenate([verts, np.ones((len(verts), 1), dtype=np.float64)], axis=1)
@@ -982,19 +1112,17 @@ def read_nif(path: str | Path, skeleton_only: bool = False) -> NifFile:
         if uvs is None:
             uvs = np.zeros((len(verts), 2), dtype=np.float64)
 
-        # Normalize bone weights
         w_sum = bone_weights.sum(axis=1, keepdims=True)
         bone_weights = np.where(w_sum > 1e-6, bone_weights / np.maximum(w_sum, 1e-6), 0.0).astype(np.float32)
 
-        # Shader + Alpha
-        sh_dict = shaders.get(info["shader_ref"], {})
+        sh_dict = blocks.shaders.get(info["shader_ref"], {})
         textures: list[str] = []
         if "inline_textures" in sh_dict:
             textures = list(sh_dict["inline_textures"])
-        elif sh_dict.get("tex_set_ref", -1) in tex_sets:
-            textures = list(tex_sets[sh_dict["tex_set_ref"]])
+        elif sh_dict.get("tex_set_ref", -1) in blocks.tex_sets:
+            textures = list(blocks.tex_sets[sh_dict["tex_set_ref"]])
 
-        a_flags, a_thresh = alphas.get(info["alpha_ref"], (None, 128))
+        a_flags, a_thresh = blocks.alphas.get(info["alpha_ref"], (None, 128))
         shader = NifShader(
             block_type=sh_dict.get("block_type", "BSLightingShaderProperty"),
             shader_type=sh_dict.get("shader_type", 0),
@@ -1015,7 +1143,7 @@ def read_nif(path: str | Path, skeleton_only: bool = False) -> NifFile:
 
         out_shapes.append(NifShape(
             name=info["name"] or f"shape_{bi}",
-            source_nif=str(p),
+            source_nif=str(path),
             vertices=verts,
             normals=norms,
             uvs=uvs,
@@ -1030,5 +1158,18 @@ def read_nif(path: str | Path, skeleton_only: bool = False) -> NifFile:
             body_partitions=body_parts,
             is_dynamic_head=is_dyn,
         ))
+    return out_shapes
 
-    return NifFile(str(p), user_ver, stream_ver, nodes, nodes_by_name, out_shapes)
+
+def read_nif(path: str | Path, skeleton_only: bool = False) -> NifFile:
+    """Parse a Skyrim SE/LE .nif file."""
+    p = Path(path)
+    data = p.read_bytes()
+    hdr = _parse_nif_header(data, p)
+    blocks = _parse_nif_blocks(data, hdr, skeleton_only=skeleton_only)
+    shape_parent, nodes_by_name = _build_node_hierarchy(blocks.nodes)
+    if skeleton_only:
+        return NifFile(str(p), hdr.user_ver, hdr.stream_ver, blocks.nodes, nodes_by_name, [])
+    out_shapes = _assemble_nif_shapes(p, blocks, shape_parent)
+    return NifFile(str(p), hdr.user_ver, hdr.stream_ver, blocks.nodes, nodes_by_name, out_shapes)
+

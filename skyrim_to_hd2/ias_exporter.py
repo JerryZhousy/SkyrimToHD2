@@ -210,6 +210,11 @@ def write_patch_triad(
     stream_buf = bytearray()
     gpu_buf = bytearray()
     gpu_dedup: dict[tuple[int, bytes], int] = {}
+    gpu_size_counts: dict[int, int] = {}
+    for e in ordered:
+        if e.gpu_data:
+            sz_g = len(e.gpu_data)
+            gpu_size_counts[sz_g] = gpu_size_counts.get(sz_g, 0) + 1
 
     def _pad64(buf: bytearray) -> None:
         rem = len(buf) % PATCH_ALIGN
@@ -228,14 +233,20 @@ def write_patch_triad(
 
         g_pos = 0
         if e.gpu_data:
-            g_key = (len(e.gpu_data), hashlib.sha256(e.gpu_data).digest())
-            if g_key in gpu_dedup:
-                g_pos = gpu_dedup[g_key]
+            sz_g = len(e.gpu_data)
+            if gpu_size_counts.get(sz_g, 0) > 1:
+                g_key = (sz_g, hashlib.blake2b(e.gpu_data, digest_size=16).digest())
+                if g_key in gpu_dedup:
+                    g_pos = gpu_dedup[g_key]
+                else:
+                    _pad64(gpu_buf)
+                    g_pos = len(gpu_buf)
+                    gpu_buf.extend(e.gpu_data)
+                    gpu_dedup[g_key] = g_pos
             else:
                 _pad64(gpu_buf)
                 g_pos = len(gpu_buf)
                 gpu_buf.extend(e.gpu_data)
-                gpu_dedup[g_key] = g_pos
 
         eo = ent_off + idx * PATCH_ENTRY_SIZE
         struct.pack_into(
@@ -797,13 +808,21 @@ def build_hd2phys_bytes(
         low_cn = cname.lower()
         is_soft_body = any(k in low_cn for k in ("breast", "boob", "butt"))
         is_tail = "tail" in low_cn
-        is_loose_cloth = any(k in low_cn for k in ("jacket", "tape", "sleeve", "skirt", "cloak", "cape"))
+        is_tape = "tape" in low_cn or "strap" in low_cn or "ribbon" in low_cn
+        is_loose_cloth = any(k in low_cn for k in ("jacket", "sleeve", "skirt", "cloak", "cape"))
         if is_soft_body:
             c_stiff = max(6.5, float(stiffness) * 1.50)
             c_drag = max(0.22, float(drag) * 1.40)
             c_grav_z = -0.85
             c_lim_rad = float(np.radians(min(base_limit_deg, 18.0)))
             j_radius = 0.022
+        elif is_tape:
+            # Lively free-hanging jacket straps/ribbons: low stiffness + generous swing cone + crisp gravity
+            c_stiff = max(1.35, float(stiffness) * 0.45)
+            c_drag = max(0.07, float(drag) * 0.65)
+            c_grav_z = -2.60
+            c_lim_rad = float(np.radians(min(52.0, base_limit_deg * 1.45)))
+            j_radius = 0.020
         elif is_tail:
             c_stiff = max(2.2, float(stiffness) * 0.65)
             c_drag = max(0.10, float(drag) * 0.85)
@@ -1410,17 +1429,21 @@ def validate_irpack_with_ias_dll(
     dll_path = dll_cands[0]
     dll_sha = hashlib.sha256(dll_path.read_bytes()).hexdigest()
 
-    with tempfile.TemporaryDirectory(prefix="ias_validate_") as tmp:
-        td = Path(tmp)
-        gen_dir = td / "gen"
+    has_assets_meta = assets_zip.is_file()
+    gen_st = gen_zip.stat()
+    assets_sig = f"{assets_zip.stat().st_mtime_ns}_{assets_zip.stat().st_size}" if has_assets_meta else "none"
+    rt_cache_key = hashlib.sha1(f"{gen_st.st_mtime_ns}_{gen_st.st_size}|{assets_sig}".encode()).hexdigest()[:16]
+    rt_cache_dir = Path(tempfile.gettempdir()) / f"skyrim_to_hd2_ias_rt_{rt_cache_key}"
+    gen_dir = rt_cache_dir / "gen"
+    meta_dir = rt_cache_dir / "meta"
+    ready_marker = rt_cache_dir / ".ready"
+    if not ready_marker.is_file():
+        gen_dir.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(gen_zip) as zf:
             for fn in zf.namelist():
                 if fn.startswith("runtime/"):
                     zf.extract(fn, gen_dir)
-
-        meta_dir = td / "meta"
-        meta_dir.mkdir()
-        has_assets_meta = assets_zip.is_file()
+        meta_dir.mkdir(parents=True, exist_ok=True)
         if has_assets_meta:
             with zipfile.ZipFile(assets_zip) as azf:
                 for fn in (
@@ -1434,6 +1457,10 @@ def validate_irpack_with_ias_dll(
                     if fn in azf.namelist():
                         out_p = meta_dir / Path(fn).name
                         out_p.write_bytes(azf.read(fn))
+        ready_marker.write_text("ok", encoding="utf-8")
+
+    with tempfile.TemporaryDirectory(prefix="ias_validate_") as tmp:
+        td = Path(tmp)
 
         # Materialize a clean CAS library matching IAS ManagerData/Library layout
         lib_dir = td / "library"
@@ -1628,7 +1655,7 @@ def package_patch_dir_to_zip(
         manifest["IconPath"] = "preview.png"
 
     output_zip.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
         zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
         if has_icon and preview_png is not None:
             zf.write(preview_png, "preview.png")
