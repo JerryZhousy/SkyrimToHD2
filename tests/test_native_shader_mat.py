@@ -1,0 +1,242 @@
+"""Unit tests for native semi-transparent DXBC latex compiler and render_config prerequisite."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+import zipfile
+
+import numpy as np
+from PIL import Image
+
+from skyrim_to_hd2.config import ProjectConfig
+from skyrim_to_hd2.materials import (
+    MaterialCompiler,
+    build_hd2_custom_materials_batch_with_gpu,
+)
+from skyrim_to_hd2.native_shader_mat import (
+    LatexShaderParams,
+    QUEUE_THUMB_FALLBACK,
+    QUEUE_THUMB_PREREQ,
+    QUEUE_UI_FALLBACK,
+    QUEUE_UI_PREREQ,
+    QUEUE_WORLD_FALLBACK,
+    QUEUE_WORLD_PREREQ,
+    _SJsonInt,
+    _scan_sub_groups,
+    build_translucent_prerequisite_zip,
+    compile_hlsl,
+    decode_render_config_sjson,
+    disassemble_dxbc,
+    dxbc_checksum,
+    encode_render_config_sjson,
+    load_carrier_material,
+    parse_dxbc_chunks,
+    pass_hash32,
+    patch_carrier_toc_and_gpu,
+    patch_render_config_toc,
+    rebuild_dxbc_chunks,
+    validate_pixel_shader_dxbc,
+)
+from skyrim_to_hd2.nif_reader import NifShader, NifShape
+
+
+def _build_synthetic_render_config() -> bytes:
+    """Create a minimal valid SJSON render_config tree matching HD2 queue names."""
+    tree = {
+        "default_shaders": ["foo"],
+        "layer_configs": {
+            "default": [
+                {
+                    "name": "hdr_transparent",
+                    "render_targets": ["hdr1", "wboit_weights_transparency", "dof_and_taa_no_history_buffer"],
+                    "depth_stencil_target": "depth_stencil_buffer",
+                    "sort": "BACK_FRONT",
+                    "max_resolve_count": _SJsonInt(1),
+                    "input_resources": ["linear_depth", "light_probe_diffuse", "light_probe_specular"],
+                },
+                {
+                    "name": "hdr_screen_effects",
+                    "render_targets": ["hdr0_fullres"],
+                    "depth_stencil_target": "stable_depth_buffer_fullres",
+                    "sort": "BACK_FRONT",
+                    "max_resolve_count": _SJsonInt(1),
+                },
+                {
+                    "resource_generator": "post_low_pass",
+                    "profiling_scope": "low_pass",
+                },
+            ],
+            "ui_3d": [
+                {"name": "ui_3d_pre", "render_targets": ["output_rt"], "depth_stencil_target": "output_dst", "sort": "BACK_FRONT"},
+                {
+                    "name": "ui_3d",
+                    "render_targets": ["output_rt"],
+                    "depth_stencil_target": "output_dst",
+                    "sort": "BACK_FRONT",
+                    "input_resources": ["ui_3d_shadows"],
+                },
+            ],
+            "thumbnail_ui_3d": [
+                {"name": "thumbnail_ui_3d_pre", "render_targets": ["output_rt"], "depth_stencil_target": "output_dst", "sort": "BACK_FRONT"},
+                {"name": "thumbnail_ui_3d", "render_targets": ["output_rt"], "depth_stencil_target": "output_dst", "sort": "BACK_FRONT"},
+            ],
+        },
+    }
+    return encode_render_config_sjson(tree)
+
+
+class TestNativeShaderMaterial(unittest.TestCase):
+    def test_dxbc_checksum_and_warp_validation_both_branches(self) -> None:
+        # Short shader (<56 mod 64 tail) and longer shader (>=56 mod 64 or multi-block)
+        for src in (
+            "float4 main() : SV_TARGET { return float4(0.1, 0.2, 0.3, 0.4); }",
+            (
+                "Texture2D t0 : register(t0); SamplerState s0 : register(s0); "
+                "float4 main(float4 p : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET { "
+                "float4 c = t0.Sample(s0, uv); return float4(c.rgb * c.a, c.a * 0.5 + 0.123); }"
+            ),
+        ):
+            dxbc = compile_hlsl(src, target="ps_5_0")
+            self.assertEqual(dxbc_checksum(dxbc), dxbc[4:20])
+            rebuilt = rebuild_dxbc_chunks(parse_dxbc_chunks(dxbc))
+            self.assertEqual(dxbc_checksum(rebuilt), rebuilt[4:20])
+            ok, msg = validate_pixel_shader_dxbc(rebuilt)
+            self.assertTrue(ok, msg)
+            asm = disassemble_dxbc(rebuilt)
+            self.assertIn("ps_5_0", asm)
+
+    def test_render_config_sjson_roundtrip_and_queue_insertion(self) -> None:
+        raw = _build_synthetic_render_config()
+        patched = patch_render_config_toc(raw)
+        # Re-patching must be idempotent
+        self.assertEqual(len(decode_render_config_sjson(patched)["layer_configs"]["default"]), 4)
+        self.assertEqual(
+            len(decode_render_config_sjson(patch_render_config_toc(patched))["layer_configs"]["default"]),
+            4,
+        )
+        tree = decode_render_config_sjson(patched)
+        names_def = [p.get("name") for p in tree["layer_configs"]["default"] if isinstance(p, dict)]
+        self.assertEqual(names_def, ["hdr_transparent", "hdr_screen_effects", QUEUE_WORLD_PREREQ, None])
+        q_w = tree["layer_configs"]["default"][2]
+        self.assertEqual(q_w["render_targets"], ["hdr0_fullres"])
+        self.assertEqual(q_w["depth_stencil_target"], "stable_depth_buffer_fullres")
+        self.assertEqual(q_w["input_resources"], ["linear_depth", "light_probe_diffuse", "light_probe_specular"])
+
+        names_ui = [p.get("name") for p in tree["layer_configs"]["ui_3d"]]
+        self.assertEqual(names_ui, ["ui_3d_pre", "ui_3d", QUEUE_UI_PREREQ])
+        names_th = [p.get("name") for p in tree["layer_configs"]["thumbnail_ui_3d"]]
+        self.assertEqual(names_th, ["thumbnail_ui_3d_pre", "thumbnail_ui_3d", QUEUE_THUMB_PREREQ])
+
+        with tempfile.TemporaryDirectory() as td:
+            zpath = Path(td) / "prereq.zip"
+            build_translucent_prerequisite_zip(
+                output_zip=zpath,
+                game_data_dir=Path(td),
+                raw_render_config_toc=raw,
+                header_prefix=struct.pack("<I", 0xF0000011) + b"\x00" * 68,
+            )
+            self.assertTrue(zpath.is_file())
+            with zipfile.ZipFile(zpath, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("manifest.json", names)
+                self.assertIn("ee6b1ba7e22d71ed.patch_0", names)
+                mf = json.loads(zf.read("manifest.json"))
+                self.assertEqual(mf["Version"], 1)
+
+    def test_material_compiler_auto_and_explicit_native_latex_config_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            img = np.zeros((64, 64, 4), dtype=np.uint8)
+            img[:, :, :3] = [14, 18, 22]
+            img[:, :, 3] = 92
+            p_png = td_p / "latex_sheer.png"
+            Image.fromarray(img, mode="RGBA").save(p_png)
+
+            op_img = np.full((64, 64, 4), [35, 10, 40, 255], dtype=np.uint8)
+            op_png = td_p / "latex_opaque.png"
+            Image.fromarray(op_img, mode="RGBA").save(op_png)
+
+            class _FakeVfs:
+                def resolve(self, rel: str):
+                    return op_png if "opaque" in rel else p_png
+
+            cfg = ProjectConfig()
+            cfg.materials.native_translucent_latex = True
+            cfg.materials.include_normal_maps = False
+            cfg.materials.latex_shapes = ["CustomOpaqueSuit"]
+            cfg.materials.latex_base_alpha_scale = 0.42
+            cfg.materials.latex_edge_alpha = 0.88
+            cfg_path = td_p / "cfg.json"
+            cfg.save(cfg_path)
+            cfg2 = ProjectConfig.load(cfg_path)
+            self.assertEqual(cfg2.materials.latex_shapes, ["CustomOpaqueSuit"])
+            self.assertAlmostEqual(cfg2.materials.latex_base_alpha_scale, 0.42, places=3)
+
+            verts = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32)
+            norms = np.tile([0, 1, 0], (4, 1)).astype(np.float32)
+            uvs = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)
+            tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+            comp = MaterialCompiler(cfg2, _FakeVfs(), "test_nl", td_p / "cache")
+
+            # Auto-detected has_alpha_blend garment
+            s_auto = NifShape(
+                name="EFR_Jacket.j", source_nif="j.nif", vertices=verts, normals=norms, uvs=uvs, colors=None,
+                triangles=tris, bone_names=[], bone_indices=None, bone_weights=None,
+                shader=NifShader(textures=["latex_sheer.png"], alpha_flags=0x10ED),
+            )
+            cm_auto = comp.compile_shape_material(s_auto, "outfit_jacket")
+            self.assertIsNotNone(cm_auto.translucent_spec)
+            assert cm_auto.translucent_spec is not None
+            self.assertEqual(cm_auto.translucent_spec["kind"], "native_latex")
+
+            # Explicit latex_shapes override on opaque NIF
+            s_exp = NifShape(
+                name="CustomOpaqueSuit", source_nif="s.nif", vertices=verts, normals=norms, uvs=uvs, colors=None,
+                triangles=tris, bone_names=[], bone_indices=None, bone_weights=None,
+                shader=NifShader(textures=["latex_opaque.png"], alpha_flags=0),
+            )
+            cm_exp = comp.compile_shape_material(s_exp, "outfit_body")
+            self.assertIsNotNone(cm_exp.translucent_spec)
+            assert cm_exp.translucent_spec is not None
+            self.assertEqual(cm_exp.translucent_spec["kind"], "native_latex")
+
+    def test_real_carrier_0x26f45179d9fce2b7_splice_if_game_data_present(self) -> None:
+        cfg = ProjectConfig()
+        gd_str = cfg.paths.hd2_game_data or os.environ.get("SKYRIM_TO_HD2_HD2_GAME_DATA", "")
+        if not gd_str or not Path(gd_str).is_dir():
+            self.skipTest("Helldivers 2 game data directory not configured on this host")
+        gd = Path(gd_str)
+        c_toc, c_gpu = load_carrier_material(gd)
+        params_prereq = LatexShaderParams(base_alpha_scale=0.38, edge_alpha=0.88, use_prereq_queues=True)
+        n_toc, n_gpu = patch_carrier_toc_and_gpu(
+            c_toc,
+            c_gpu,
+            {0: 0xAA, 1: 0xBB, 2: 0xCC, 3: 0xDD, 5: 0xEE},
+            params_prereq,
+        )
+        self.assertEqual(len(n_toc), len(c_toc))
+        self.assertEqual(struct.unpack_from("<I", n_toc, 16)[0], len(n_gpu))
+        self.assertEqual(struct.unpack_from("<I", n_gpu, 8)[0], len(n_gpu) - 8)
+        prog_off = struct.unpack_from("<I", n_gpu, 20)[0]
+        self.assertEqual(struct.unpack_from("<I", n_gpu, 24)[0], len(n_gpu) - prog_off - 8)
+        self.assertEqual(len(_scan_sub_groups(n_gpu[prog_off:])), 39)
+        # Queue hashes routed cleanly to prereq queues
+        self.assertIn(struct.pack("<I", pass_hash32(QUEUE_WORLD_PREREQ)), n_gpu[:prog_off])
+        self.assertIn(struct.pack("<I", pass_hash32(QUEUE_UI_PREREQ)), n_gpu[:prog_off])
+        self.assertIn(struct.pack("<I", pass_hash32(QUEUE_THUMB_PREREQ)), n_gpu[:prog_off])
+
+        # Also check zero-prereq fallback route
+        params_fb = LatexShaderParams(use_prereq_queues=False)
+        _t2, g2 = patch_carrier_toc_and_gpu(c_toc, c_gpu, {0: 1, 1: 2, 2: 3, 3: 4, 5: 5}, params_fb)
+        self.assertIn(struct.pack("<I", pass_hash32(QUEUE_WORLD_FALLBACK)), g2[:prog_off])
+        self.assertIn(struct.pack("<I", pass_hash32(QUEUE_UI_FALLBACK)), g2[:prog_off])
+        self.assertIn(struct.pack("<I", pass_hash32(QUEUE_THUMB_FALLBACK)), g2[:prog_off])
+
+
+if __name__ == "__main__":
+    unittest.main()

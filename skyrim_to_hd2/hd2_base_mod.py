@@ -75,10 +75,12 @@ from .materials import (
     MaterialCompiler,
     TextureDecoder,
     build_hd2_custom_materials_batch,
+    build_hd2_custom_materials_batch_with_gpu,
     patch_hd2_material_emissive,
     sanitize_mat_name,
 )
 from .mo2 import Mo2Vfs
+from .native_shader_mat import build_translucent_prerequisite_zip
 from .nif_reader import NifFile, NifShader, NifShape, read_nif
 from .preview import render_hd2_units_preview_sheet
 from .selector import apply_outfit_texture_selection
@@ -1251,31 +1253,33 @@ def _compile_outfit_materials_to_hd2(
             emissive_by_mid[mid] = (cm.emissive_color, cm.emissive_intensity)
 
     texconv_exe = Path(cfg.paths.hd2_manager_root) / "third_party" / "hd2sdk" / "deps" / "texconv.exe"
+    game_data_dir = Path(cfg.paths.hd2_game_data) if cfg.paths.hd2_game_data else None
     asset_entries: list[PatchEntryPayload] = []
     extra_tex_entries: list[PatchEntryPayload] = []
     emissive_patched = 0
     translucent_patched = 0
-    custom_results = build_hd2_custom_materials_batch(
+    custom_results = build_hd2_custom_materials_batch_with_gpu(
         translucent_by_mid,
         texconv_exe=texconv_exe if texconv_exe.is_file() else None,
         cache_dir=tex_cache,
+        game_data_dir=game_data_dir if (game_data_dir and game_data_dir.is_dir()) else None,
     )
     for e in mat_entries:
         if e.type_id == TYPE_UNIT:
             continue
         if e.type_id == TYPE_MATERIAL and e.file_id in custom_results:
-            new_mat_toc, new_tex_list = custom_results[e.file_id]
+            new_mat_toc, new_mat_gpu, new_tex_list = custom_results[e.file_id]
             translucent_patched += 1
             e = PatchEntryPayload(
                 file_id=e.file_id,
                 type_id=TYPE_MATERIAL,
                 toc_data=new_mat_toc,
                 stream_data=b"",
-                gpu_data=b"",
+                gpu_data=new_mat_gpu,
                 unk1=e.unk1,
                 unk2=e.unk2,
-                unk3=e.unk3,
-                unk4=e.unk4,
+                unk3=e.unk3 or 16,
+                unk4=e.unk4 or 64,
             )
             for new_tex_id, new_tex_toc, new_tex_gpu in new_tex_list:
                 extra_tex_entries.append(PatchEntryPayload(

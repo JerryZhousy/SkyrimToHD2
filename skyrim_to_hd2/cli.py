@@ -95,6 +95,11 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
     p.add_argument("--flip-normal-green", dest="flip_normal_green", action="store_const", const=True, default=None, help="Flip normal map green channel Y")
     p.add_argument("--no-alpha-dither", dest="semi_transparent_dither", action="store_const", const=False, default=None, help="Disable alpha_test dithering for translucent parts")
     p.add_argument("--alpha-test-threshold", type=float, default=None, help="Alpha test threshold (default: 0.45)")
+    p.add_argument("--no-native-latex", dest="native_translucent_latex", action="store_const", const=False, default=None, help="Fallback to legacy WBOIT translucent.material instead of native DXBC latex")
+    p.add_argument("--latex-shapes", nargs="+", default=None, help="Explicit shape/material substrings to render as semi-transparent native latex")
+    p.add_argument("--latex-alpha-scale", type=float, default=None, help="Base alpha multiplier for translucent latex [0..1] (default: 1.0)")
+    p.add_argument("--latex-edge-alpha", type=float, default=None, help="Grazing-angle Fresnel edge opacity ceiling [0..1] (default: 0.85)")
+    p.add_argument("--no-translucent-prereq", dest="latex_translucent_prereq_zip", action="store_const", const=False, default=None, help="Skip exporting shared render_config prerequisite ZIP")
 
     # Step 7: Export, Paths & Preview
     p.add_argument("--name", default="skyrim_erin_outfit" if is_init else "", help="Output mod name")
@@ -313,6 +318,16 @@ def _load_or_make_config(args: argparse.Namespace) -> ProjectConfig:
         cfg.materials.semi_transparent_dither = args.semi_transparent_dither
     if getattr(args, "alpha_test_threshold", None) is not None:
         cfg.materials.alpha_test_threshold = float(args.alpha_test_threshold)
+    if getattr(args, "native_translucent_latex", None) is not None:
+        cfg.materials.native_translucent_latex = args.native_translucent_latex
+    if getattr(args, "latex_shapes", None) is not None:
+        cfg.materials.latex_shapes = list(args.latex_shapes)
+    if getattr(args, "latex_alpha_scale", None) is not None:
+        cfg.materials.latex_base_alpha_scale = float(args.latex_alpha_scale)
+    if getattr(args, "latex_edge_alpha", None) is not None:
+        cfg.materials.latex_edge_alpha = float(args.latex_edge_alpha)
+    if getattr(args, "latex_translucent_prereq_zip", None) is not None:
+        cfg.materials.latex_translucent_prereq_zip = args.latex_translucent_prereq_zip
 
     # Step 7: Export & Paths
     if getattr(args, "name", ""):
@@ -363,6 +378,8 @@ def _print_build_report(report) -> None:
         print(f"     [Native ZIP] HD2ModManager importable native: {report.native_zip_path}")
     elif report.native_patch_dir:
         print(f"     [Native DIR] HD2ModManager patch dir: {report.native_patch_dir}")
+    if getattr(report, "translucent_prereq_zip_path", None):
+        print(f"     [Prereq ZIP] Shared translucent renderer prerequisite: {report.translucent_prereq_zip_path}")
     if report.source_preview_path:
         print(f"     Source T-pose preview: {report.source_preview_path}")
     if report.hd2_preview_path:

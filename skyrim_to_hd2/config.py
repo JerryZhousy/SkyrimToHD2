@@ -191,6 +191,21 @@ class MaterialConfig:
     bake_vertex_colors: bool = True
     bake_hair_tint: bool = True
     bake_facetint: bool = True
+    # Native DXBC premultiplied-alpha translucent latex renderer
+    native_translucent_latex: bool = True  # Auto-upgrade continuous alpha_blend latex/PVC parts to native premultiplied shader
+    latex_translucent_prereq_zip: bool = True  # Export shared render_config (0xee6b1ba7e22d71ed) prerequisite ZIP when native_latex is built
+    latex_use_prereq_queues: bool = True  # Route to s2h_translucent_{world,ui,thumb} (False -> zero-prereq fallback queues)
+    latex_shapes: list[str] = field(default_factory=list)  # Explicit shape/material substrings to force native_latex
+    latex_base_alpha_scale: float = 1.0  # Multiplier on continuous alpha texture [0..1]
+    latex_edge_alpha: float = 0.85  # Grazing-angle Fresnel optical thickness ceiling
+    latex_fresnel_power: float = 2.6  # Fresnel edge rolloff exponent
+    latex_fresnel_strength: float = 1.0  # Strength of grazing-angle opaquing [0..1]
+    latex_specular_boost: float = 0.90  # Un-attenuated dielectric clearcoat specular intensity
+    latex_specular_preserve: float = 0.92  # How strongly bright reflections resist alpha darkening [0..1]
+    latex_clearcoat_roughness: float = 0.10  # Clearcoat highlight tightness (~0.06 wet .. 0.25 satin)
+    latex_rim_boost: float = 0.14  # Grazing rim sheen intensity
+    latex_rim_power: float = 3.2  # Grazing rim sheen exponent
+    latex_double_sided: bool = True  # Disable backface culling for semi-transparent latex shells
 
 
 @dataclass

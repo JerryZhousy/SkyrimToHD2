@@ -28,8 +28,13 @@ try:
 except ImportError:
     _imagecodecs = None
 
-from .config import ProjectConfig
+from .config import MaterialConfig, ProjectConfig
 from .mo2 import Mo2Vfs
+from .native_shader_mat import (
+    LatexShaderParams,
+    load_carrier_material,
+    patch_carrier_toc_and_gpu,
+)
 from .nif_reader import NifShape, NifShader, _compute_vertex_normals
 
 # DXGI formats carrying explicit sRGB transfer function (preserve stored sRGB bytes when linear=False)
@@ -1318,6 +1323,7 @@ class MaterialCompiler:
         use_uniform_selfillum = False
         emissive_color_out: tuple[float, float, float] | None = None
         emissive_intensity_out: float = 0.0
+        glow_rgba_for_native: np.ndarray | None = None
         low_glow = (sh.glow_or_sk_path or "").lower()
         if (
             not is_eye_shape
@@ -1332,6 +1338,7 @@ class MaterialCompiler:
                     glow_rgba = self.decoder.decode(glow_path, linear=False)
                     glow_rgba = _resize_rgba(glow_rgba, min(mcfg.max_texture_size, 1024))
                     if float(glow_rgba[:, :, :3].max()) > 20:
+                        glow_rgba_for_native = glow_rgba
                         glow_stem = f"{mat_name}_g"
                         textures[glow_stem] = encode_vtf_rgba8888(glow_rgba)
                         ec = np.array(sh.emissive_color, dtype=np.float32)
@@ -1391,8 +1398,145 @@ class MaterialCompiler:
         #      with balanced smoky-frosted PVC sheen visible cleanly through the honeycomb holes!
         #   3) Ultra-sparse binary cutout decals (`low_frac >= 0.94`, e.g. `EFR_Jacket.j2`/`g2`) ->
         #      full-RGB depth-writing zero-dirt `alphaclip.material` sitting cleanly above the jacket!
+        #   4) Native DXBC premultiplied-alpha translucent latex (`native_latex`):
+        #      continuous semi-transparent albedo + sharp un-attenuated clearcoat/specular + edge Fresnel!
         translucent_spec: dict[str, object] | None = None
-        if is_sheer_weave_cup and not is_face and sh.shader_type != 5:
+        shape_low = (shape.name or "").lower()
+        mat_low = mat_name.lower()
+        matches_latex_cfg = bool(
+            mcfg.latex_shapes
+            and any(pat.strip().lower() in shape_low or pat.strip().lower() in mat_low for pat in mcfg.latex_shapes if pat.strip())
+        )
+        can_native_latex = bool(mcfg.native_translucent_latex and not is_face and sh.shader_type != 5)
+        is_continuous_translucent = bool(
+            sh.has_alpha_blend
+            and not sh.has_alpha_test
+            and not wants_alpha
+            and not is_special_alpha
+            and not is_translucent_net
+            and samp_min_a < 245
+            and samp_p50_a <= 225.0
+        )
+
+        if can_native_latex and is_sheer_weave_cup:
+            # Split smooth dark sheer panels (`__sheer`, e.g. EFR_MainSuit.t__sheer):
+            # Render as smooth obsidian continuous semi-transparent latex over skin!
+            sh_a_u8 = int(np.clip(round(samp_p50_a), 52, 200)) if samp_p50_a < 245 else 96
+            albedo_64 = np.full((64, 64, 4), [10, 11, 13, 255], dtype=np.uint8)
+            rmo_64 = np.full((64, 64, 4), [34, 0, 255, 255], dtype=np.uint8)
+            norm_64 = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
+            em_64 = np.full((64, 64, 4), [0, 0, 0, 255], dtype=np.uint8)
+            alpha_64 = np.full((64, 64, 4), [sh_a_u8, sh_a_u8, sh_a_u8, sh_a_u8], dtype=np.uint8)
+            translucent_spec = {
+                "kind": "native_latex",
+                "albedo_rgba": albedo_64,
+                "rmo_rgba": rmo_64,
+                "normal_rgba": norm_64,
+                "emissive_rgba": em_64,
+                "alpha_rgba": alpha_64,
+                "params": _make_latex_params(mcfg),
+            }
+            emissive_color_out = None
+            emissive_intensity_out = 0.0
+            glow_stem = None
+            use_uniform_selfillum = False
+            diag.append(
+                f"HD2 native_latex premultiplied shader queued (sheer_cup, alpha_u8={sh_a_u8}, "
+                f"edge={mcfg.latex_edge_alpha:.2f}, coat_r={mcfg.latex_clearcoat_roughness:.2f})"
+            )
+        elif can_native_latex and not is_translucent_net and (matches_latex_cfg or is_continuous_translucent):
+            raw_alb = diff_rgba
+            if diff_path is not None and not is_sheer_weave_cup:
+                try:
+                    raw_alb = self.decoder.decode(diff_path, linear=False)
+                except Exception:
+                    raw_alb = diff_rgba
+            t_cap = min(mcfg.max_texture_size, 2048)
+            th, tw = raw_alb.shape[:2]
+            tw2, th2 = _pow2_fit(tw, th, t_cap)
+            if (tw2, th2) != (tw, th):
+                alb_res = np.array(
+                    Image.fromarray(raw_alb, mode="RGBA").resize((tw2, th2), Image.Resampling.LANCZOS),
+                    dtype=np.uint8,
+                )
+            else:
+                alb_res = raw_alb.copy()
+            alb_res[:, :, 3] = 255
+
+            if samp_min_a < 245:
+                a_src = orig_alpha_u8
+            elif matches_latex_cfg:
+                # Explicit latex_shapes override on an opaque texture -> smooth semi-transparent coat
+                default_a = 90 if mcfg.latex_base_alpha_scale >= 0.99 else int(np.clip(round(255.0 * mcfg.latex_base_alpha_scale), 16, 255))
+                a_src = np.full((th2, tw2), default_a, dtype=np.uint8)
+            else:
+                a_src = orig_alpha_u8
+
+            ah, aw = a_src.shape[:2]
+            if (aw, ah) != (tw2, th2):
+                a_res = np.array(
+                    Image.fromarray(a_src, mode="L").resize((tw2, th2), Image.Resampling.LANCZOS),
+                    dtype=np.uint8,
+                )
+            else:
+                a_res = a_src
+
+            alpha_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
+            alpha_rgba[:, :, 0] = a_res
+            alpha_rgba[:, :, 1] = a_res
+            alpha_rgba[:, :, 2] = a_res
+            alpha_rgba[:, :, 3] = a_res
+
+            if norm_clean_for_translucent is not None:
+                nh, nw = norm_clean_for_translucent.shape[:2]
+                ntw, nth = _pow2_fit(nw, nh, min(mcfg.max_texture_size, 1024))
+                n_res = (
+                    np.array(
+                        Image.fromarray(norm_clean_for_translucent, mode="RGBA").resize((ntw, nth), Image.Resampling.LANCZOS),
+                        dtype=np.uint8,
+                    )
+                    if (ntw, nth) != (nw, nh)
+                    else norm_clean_for_translucent.copy()
+                )
+                n_res[:, :, 3] = 255
+            else:
+                n_res = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
+
+            rmo_rgba = np.full((64, 64, 4), [42, 0, 255, 255], dtype=np.uint8)
+            if glow_rgba_for_native is not None:
+                gh, gw = glow_rgba_for_native.shape[:2]
+                gtw, gth = _pow2_fit(gw, gh, 1024)
+                em_rgba = (
+                    np.array(
+                        Image.fromarray(glow_rgba_for_native, mode="RGBA").resize((gtw, gth), Image.Resampling.LANCZOS),
+                        dtype=np.uint8,
+                    )
+                    if (gtw, gth) != (gw, gh)
+                    else glow_rgba_for_native.copy()
+                )
+                em_rgba[:, :, 3] = 255
+            else:
+                em_rgba = np.full((64, 64, 4), [0, 0, 0, 255], dtype=np.uint8)
+
+            eff_scale = 1.0 if (matches_latex_cfg and samp_min_a >= 245 and mcfg.latex_base_alpha_scale >= 0.99) else mcfg.latex_base_alpha_scale
+            translucent_spec = {
+                "kind": "native_latex",
+                "albedo_rgba": alb_res,
+                "rmo_rgba": rmo_rgba,
+                "normal_rgba": n_res,
+                "emissive_rgba": em_rgba,
+                "alpha_rgba": alpha_rgba,
+                "params": _make_latex_params(mcfg, base_alpha_override=eff_scale),
+            }
+            emissive_color_out = None
+            emissive_intensity_out = 0.0
+            glow_stem = None
+            use_uniform_selfillum = False
+            diag.append(
+                f"HD2 native_latex premultiplied shader queued ({tw2}x{th2}, p50_a={samp_p50_a:.0f}, "
+                f"min_a={samp_min_a}, edge={mcfg.latex_edge_alpha:.2f}, coat_r={mcfg.latex_clearcoat_roughness:.2f})"
+            )
+        elif is_sheer_weave_cup and not is_face and sh.shader_type != 5:
             translucent_spec = {
                 "kind": "glossy_latex",
                 "base_color_rgb": (10, 11, 13),
@@ -1988,26 +2132,160 @@ def build_hd2_glossy_latex_material_and_textures(
     ]
 
 
+def _make_latex_params(
+    mcfg: MaterialConfig,
+    base_alpha_override: float | None = None,
+) -> LatexShaderParams:
+    return LatexShaderParams(
+        base_alpha_scale=float(mcfg.latex_base_alpha_scale if base_alpha_override is None else base_alpha_override),
+        edge_alpha=float(mcfg.latex_edge_alpha),
+        fresnel_power=float(mcfg.latex_fresnel_power),
+        fresnel_strength=float(mcfg.latex_fresnel_strength),
+        specular_boost=float(mcfg.latex_specular_boost),
+        specular_preserve=float(mcfg.latex_specular_preserve),
+        clearcoat_roughness=float(mcfg.latex_clearcoat_roughness),
+        rim_boost=float(mcfg.latex_rim_boost),
+        rim_power=float(mcfg.latex_rim_power),
+        double_sided=bool(mcfg.latex_double_sided),
+        use_prereq_queues=bool(mcfg.latex_use_prereq_queues),
+    )
+
+
+def build_hd2_native_latex_material_and_textures(
+    mat_id: int,
+    spec: dict[str, object],
+    texconv_exe: Path | None = None,
+    cache_dir: Path | None = None,
+    game_data_dir: Path | None = None,
+) -> tuple[bytes, bytes, list[tuple[int, bytes, bytes]]]:
+    """Compile native DXBC premultiplied-alpha translucent latex `(mat_toc, mat_gpu, textures)`."""
+    albedo_rgba = spec["albedo_rgba"]  # type: ignore[assignment]
+    rmo_rgba = spec["rmo_rgba"]  # type: ignore[assignment]
+    normal_rgba = spec["normal_rgba"]  # type: ignore[assignment]
+    emissive_rgba = spec["emissive_rgba"]  # type: ignore[assignment]
+    alpha_rgba = spec["alpha_rgba"]  # type: ignore[assignment]
+    params_obj = spec.get("params")
+    params = params_obj if isinstance(params_obj, LatexShaderParams) else LatexShaderParams()
+
+    def _tid(suffix: str) -> int:
+        return int.from_bytes(
+            hashlib.blake2b(f"hd2_native_latex_{suffix}|{mat_id:016x}".encode("utf-8"), digest_size=8).digest(),
+            "little",
+        )
+
+    alb_id = _tid("alb")
+    rmo_id = _tid("rmo")
+    nrm_id = _tid("nrm")
+    ems_id = _tid("ems")
+    alp_id = _tid("alp")
+
+    # Encode all 5 native carrier texture slots (`TOC[0..3, 5]`)
+    alb_toc, alb_gpu = _encode_rgba_to_hd2_texture(albedo_rgba, texconv_exe, cache_dir, f"nl_{mat_id:016x}_alb", srgb=True)  # type: ignore[arg-type]
+    rmo_toc, rmo_gpu = _encode_rgba_to_hd2_texture(rmo_rgba, texconv_exe, cache_dir, f"nl_{mat_id:016x}_rmo", srgb=False)  # type: ignore[arg-type]
+    nrm_toc, nrm_gpu = _encode_rgba_to_hd2_texture(normal_rgba, texconv_exe, cache_dir, f"nl_{mat_id:016x}_nrm", srgb=False)  # type: ignore[arg-type]
+    ems_toc, ems_gpu = _encode_rgba_to_hd2_texture(emissive_rgba, texconv_exe, cache_dir, f"nl_{mat_id:016x}_ems", srgb=True)  # type: ignore[arg-type]
+    alp_toc, alp_gpu = _encode_rgba_to_hd2_texture(alpha_rgba, texconv_exe, cache_dir, f"nl_{mat_id:016x}_alp", srgb=False)  # type: ignore[arg-type]
+
+    carrier_cache = (cache_dir / "_carrier_cache") if cache_dir is not None else None
+    gd_resolved = game_data_dir
+    if gd_resolved is None:
+        env_gd = os.environ.get("SKYRIM_TO_HD2_HD2_GAME_DATA", "").strip()
+        if env_gd:
+            gd_resolved = Path(env_gd)
+    c_toc, c_gpu = load_carrier_material(game_data_dir=gd_resolved, cache_dir=carrier_cache)
+    mat_toc, mat_gpu = patch_carrier_toc_and_gpu(
+        c_toc,
+        c_gpu,
+        tex_ids={
+            0: alb_id,
+            1: rmo_id,
+            2: nrm_id,
+            3: ems_id,
+            5: alp_id,
+        },
+        params=params,
+    )
+    return mat_toc, mat_gpu, [
+        (alb_id, alb_toc, alb_gpu),
+        (rmo_id, rmo_toc, rmo_gpu),
+        (nrm_id, nrm_toc, nrm_gpu),
+        (ems_id, ems_toc, ems_gpu),
+        (alp_id, alp_toc, alp_gpu),
+    ]
+
+
+def build_hd2_custom_material_with_gpu(
+    mat_id: int,
+    spec: dict[str, object],
+    texconv_exe: Path | None = None,
+    cache_dir: Path | None = None,
+    game_data_dir: Path | None = None,
+) -> tuple[bytes, bytes, list[tuple[int, bytes, bytes]]]:
+    """Dispatch `translucent_spec` returning `(mat_toc, mat_gpu, new_tex_list)`."""
+    kind = str(spec.get("kind", "translucent"))
+    if kind == "native_latex":
+        return build_hd2_native_latex_material_and_textures(
+            mat_id=mat_id,
+            spec=spec,
+            texconv_exe=texconv_exe,
+            cache_dir=cache_dir,
+            game_data_dir=game_data_dir,
+        )
+    if kind == "glossy_latex":
+        mat_toc, texs = build_hd2_glossy_latex_material_and_textures(
+            mat_id=mat_id, spec=spec, texconv_exe=texconv_exe, cache_dir=cache_dir
+        )
+        return mat_toc, b"", texs
+    if kind == "alphaclip":
+        mat_toc, texs = build_hd2_alphaclip_material_and_textures(
+            mat_id=mat_id, spec=spec, texconv_exe=texconv_exe, cache_dir=cache_dir
+        )
+        return mat_toc, b"", texs
+    mat_toc, tex_id, tex_toc, tex_gpu = build_hd2_translucent_material_and_texture(
+        mat_id=mat_id, spec=spec, texconv_exe=texconv_exe, cache_dir=cache_dir
+    )
+    return mat_toc, b"", [(tex_id, tex_toc, tex_gpu)]
+
+
+def build_hd2_custom_materials_batch_with_gpu(
+    specs_by_mid: dict[int, dict[str, object]],
+    texconv_exe: Path | None = None,
+    cache_dir: Path | None = None,
+    game_data_dir: Path | None = None,
+    max_workers: int | None = None,
+) -> dict[int, tuple[bytes, bytes, list[tuple[int, bytes, bytes]]]]:
+    """Build custom HD2 materials (including native DXBC shaders) + BC7 textures concurrently."""
+    if len(specs_by_mid) <= 1:
+        return {
+            mid: build_hd2_custom_material_with_gpu(
+                mid, sp, texconv_exe=texconv_exe, cache_dir=cache_dir, game_data_dir=game_data_dir
+            )
+            for mid, sp in specs_by_mid.items()
+        }
+    workers = max_workers or min(8, os.cpu_count() or 4, len(specs_by_mid))
+    out: dict[int, tuple[bytes, bytes, list[tuple[int, bytes, bytes]]]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {
+            ex.submit(build_hd2_custom_material_with_gpu, mid, sp, texconv_exe, cache_dir, game_data_dir): mid
+            for mid, sp in specs_by_mid.items()
+        }
+        for fut, mid in futs.items():
+            out[mid] = fut.result()
+    return out
+
+
 def build_hd2_custom_material_and_textures(
     mat_id: int,
     spec: dict[str, object],
     texconv_exe: Path | None = None,
     cache_dir: Path | None = None,
+    game_data_dir: Path | None = None,
 ) -> tuple[bytes, list[tuple[int, bytes, bytes]]]:
-    """Dispatch `translucent_spec` to `translucent.material`, `alphaclip.material`, or `glossy_latex`."""
-    kind = str(spec.get("kind", "translucent"))
-    if kind == "glossy_latex":
-        return build_hd2_glossy_latex_material_and_textures(
-            mat_id=mat_id, spec=spec, texconv_exe=texconv_exe, cache_dir=cache_dir
-        )
-    if kind == "alphaclip":
-        return build_hd2_alphaclip_material_and_textures(
-            mat_id=mat_id, spec=spec, texconv_exe=texconv_exe, cache_dir=cache_dir
-        )
-    mat_toc, tex_id, tex_toc, tex_gpu = build_hd2_translucent_material_and_texture(
-        mat_id=mat_id, spec=spec, texconv_exe=texconv_exe, cache_dir=cache_dir
+    """Backward-compatible 2-tuple wrapper dispatching `translucent_spec`."""
+    mat_toc, _mat_gpu, texs = build_hd2_custom_material_with_gpu(
+        mat_id=mat_id, spec=spec, texconv_exe=texconv_exe, cache_dir=cache_dir, game_data_dir=game_data_dir
     )
-    return mat_toc, [(tex_id, tex_toc, tex_gpu)]
+    return mat_toc, texs
 
 
 def build_hd2_custom_materials_batch(
@@ -2016,19 +2294,8 @@ def build_hd2_custom_materials_batch(
     cache_dir: Path | None = None,
     max_workers: int | None = None,
 ) -> dict[int, tuple[bytes, list[tuple[int, bytes, bytes]]]]:
-    """Build multiple HD2 custom `translucent` / `alphaclip` materials & BC7 textures concurrently."""
-    if len(specs_by_mid) <= 1:
-        return {
-            mid: build_hd2_custom_material_and_textures(mid, sp, texconv_exe=texconv_exe, cache_dir=cache_dir)
-            for mid, sp in specs_by_mid.items()
-        }
-    workers = max_workers or min(8, os.cpu_count() or 4, len(specs_by_mid))
-    out: dict[int, tuple[bytes, list[tuple[int, bytes, bytes]]]] = {}
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {
-            ex.submit(build_hd2_custom_material_and_textures, mid, sp, texconv_exe, cache_dir): mid
-            for mid, sp in specs_by_mid.items()
-        }
-        for fut, mid in futs.items():
-            out[mid] = fut.result()
-    return out
+    """Backward-compatible 2-tuple batch builder for non-GPU custom materials."""
+    res = build_hd2_custom_materials_batch_with_gpu(
+        specs_by_mid, texconv_exe=texconv_exe, cache_dir=cache_dir, max_workers=max_workers
+    )
+    return {mid: (mt, texs) for mid, (mt, _mg, texs) in res.items()}

@@ -57,10 +57,12 @@ from .materials import (
     MaterialCompiler,
     TextureDecoder,
     build_hd2_custom_materials_batch,
+    build_hd2_custom_materials_batch_with_gpu,
     patch_hd2_material_emissive,
     sanitize_mat_name,
 )
 from .mo2 import Mo2Vfs
+from .native_shader_mat import build_translucent_prerequisite_zip
 from .nif_reader import NifFile, NifShape, read_nif
 from .preview import render_hd2_units_preview_sheet, render_source_preview_sheet
 from .selector import apply_outfit_texture_selection
@@ -81,6 +83,7 @@ class BuildReport:
     native_patch_dir: str | None = None
     native_zip_path: str | None = None
     hd2_patch_path: str | None = None
+    translucent_prereq_zip_path: str | None = None
     ias_armor: str | None = None
     ias_patch_dir: str | None = None
     ias_patch_zip_path: str | None = None
@@ -300,21 +303,23 @@ def _activate_emissive_and_translucent_materials(
         new_m_ents: list[PatchEntryPayload] = []
         extra_tex_ents: list[PatchEntryPayload] = []
         texconv_exe = Path(cfg.paths.hd2_manager_root) / "third_party" / "hd2sdk" / "deps" / "texconv.exe"
+        game_data_dir = Path(cfg.paths.hd2_game_data) if cfg.paths.hd2_game_data else None
         type_mat = 0xEAC0B497876ADEDF
         type_tex = 0xCD4238C6A0C69E32
-        custom_results = build_hd2_custom_materials_batch(
+        custom_results = build_hd2_custom_materials_batch_with_gpu(
             tr_by_mid,
             texconv_exe=texconv_exe if texconv_exe.is_file() else None,
             cache_dir=work_dir / "_tex_cache",
+            game_data_dir=game_data_dir if (game_data_dir and game_data_dir.is_dir()) else None,
         )
         for e in m_ents:
             if e.type_id == type_mat and e.file_id in custom_results:
-                n_mtoc, n_tex_list = custom_results[e.file_id]
+                n_mtoc, n_mgpu, n_tex_list = custom_results[e.file_id]
                 tr_patched_n += 1
                 e = PatchEntryPayload(
                     file_id=e.file_id, type_id=type_mat,
-                    toc_data=n_mtoc, stream_data=b"", gpu_data=b"",
-                    unk1=e.unk1, unk2=e.unk2, unk3=e.unk3, unk4=e.unk4,
+                    toc_data=n_mtoc, stream_data=b"", gpu_data=n_mgpu,
+                    unk1=e.unk1, unk2=e.unk2, unk3=e.unk3 or 16, unk4=e.unk4 or 64,
                 )
                 for n_tid, n_ttoc, n_tgpu in n_tex_list:
                     extra_tex_ents.append(PatchEntryPayload(
@@ -1095,6 +1100,30 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
             ias_res = exports.ias_res
             ias_preview_path = exports.ias_preview_path
 
+    translucent_prereq_zip_path: Path | None = None
+    has_native_latex = any(
+        cm.translucent_spec is not None and cm.translucent_spec.get("kind") == "native_latex"
+        for cm in compiled_materials
+    )
+    if (
+        has_native_latex
+        and cfg.materials.latex_translucent_prereq_zip
+        and cfg.materials.latex_use_prereq_queues
+        and cfg.paths.hd2_game_data
+    ):
+        try:
+            prereq_out = out_dir / f"{model_folder}_prereq_ee6b1ba7e22d71ed.zip"
+            translucent_prereq_zip_path = build_translucent_prerequisite_zip(
+                output_zip=prereq_out,
+                game_data_dir=Path(cfg.paths.hd2_game_data),
+                hd2mod_exe=Path(cfg.paths.hd2mod_exe) if cfg.paths.hd2mod_exe else None,
+                cache_dir=work_dir / "_tex_cache" / "_carrier_cache",
+            )
+            if hd2_res is not None:
+                hd2_res.logs.append(f"Built shared translucent prerequisite ZIP: {translucent_prereq_zip_path}")
+        except Exception as exc:
+            warnings.append(f"Translucent render_config prerequisite ZIP export failed: {exc}")
+
     # ── 10. Save Build Report ────────────────────────────────────────────
     all_hd2_logs = list(armpit_diag_logs) + list(jslot_diag_logs) + list(hd2_res.logs if hd2_res else [])
     if ias_res:
@@ -1112,6 +1141,7 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
         native_patch_dir=str(native_out_dir) if native_out_dir else (str(hd2_res.patch_file.parent) if (hd2_res and hd2_res.patch_file and output_mode in ("both", "native")) else None),
         native_zip_path=str(native_zip_path) if native_zip_path else None,
         hd2_patch_path=str(hd2_res.patch_file) if (hd2_res and hd2_res.patch_file) else None,
+        translucent_prereq_zip_path=str(translucent_prereq_zip_path) if translucent_prereq_zip_path else None,
         ias_armor=ias_res.armor_code if ias_res else None,
         ias_patch_dir=str(ias_res.ias_patch_dir) if (ias_res and ias_res.ias_patch_dir) else None,
         ias_patch_zip_path=str(ias_res.ias_patch_zip_path) if (ias_res and ias_res.ias_patch_zip_path) else None,
