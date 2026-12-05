@@ -383,6 +383,7 @@ def _fit_outfit_mesh_to_hd2_body(
     is_boot_v: np.ndarray | None = None,
     breast_attach_out_deg: float = 0.0,
     breast_attach_down_deg: float = 0.0,
+    breast_attach_protrusion_mm: float = 8.0,
 ) -> tuple[np.ndarray, int, list[dict[str, Any]]]:
     """Deform a posed Skyrim outfit mesh onto the HD2 base body while preserving multi-layer garment
     spacing, loose jacket/sleeve drape volume, and rigid head-accessory geometry.
@@ -756,7 +757,7 @@ def _fit_outfit_mesh_to_hd2_body(
             tgt_x = float(h_nip[0])
             tgt_z = float(h_nip[2])
             tgt_surf_y = float(h_nip[1])
-            cap_protrusion = 0.0080
+            cap_protrusion = breast_attach_protrusion_mm * 0.001
             if np.any(non_rigid_suit):
                 sv_nr = out_v[non_rigid_suit]
                 suit_bm = ((sv_nr[:, 0] < -0.03) if sign_x < 0.0 else (sv_nr[:, 0] > 0.03)) & (sv_nr[:, 2] >= 1.22) & (sv_nr[:, 2] <= 1.46)
@@ -769,7 +770,7 @@ def _fit_outfit_mesh_to_hd2_body(
                 near_nip = (np.abs(sv_nr[:, 0] - tgt_x) < 0.030) & (np.abs(sv_nr[:, 2] - tgt_z) < 0.030) & (sv_nr[:, 1] > h_nip[1] - 0.010)
                 if np.any(near_nip):
                     tgt_surf_y = max(tgt_surf_y, float(np.percentile(sv_nr[near_nip, 1], 95)))
-                    cap_protrusion = 0.0065
+                    cap_protrusion = max(breast_attach_protrusion_mm * 0.001 - 0.0015, 0.002)
 
             # Rigid re-orientation: swing the piece's own protrusion axis onto the target direction
             # (breast normal, optionally tilted outward/down by config). Pivot on the front cap (the part
@@ -1732,6 +1733,7 @@ def main() -> None:
     clearance_m = float(job.get("clearance_mm", 3.2)) * 0.001
     breast_attach_out_deg = float(job.get("breast_attach_out_deg", 0.0))
     breast_attach_down_deg = float(job.get("breast_attach_down_deg", 0.0))
+    breast_attach_protrusion_mm = float(job.get("breast_attach_protrusion_mm", 8.0))
 
     fitted_preview_parts: list[tuple[str, np.ndarray, np.ndarray]] = []
     group_reports: list[dict] = []
@@ -1784,6 +1786,7 @@ def main() -> None:
             is_boot_v=is_boot_v,
             breast_attach_out_deg=breast_attach_out_deg,
             breast_attach_down_deg=breast_attach_down_deg,
+            breast_attach_protrusion_mm=breast_attach_protrusion_mm,
         )
         if is_boot:
             if is_boot_v is not None:

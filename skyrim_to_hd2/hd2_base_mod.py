@@ -2513,6 +2513,7 @@ def _run_blender_worker_stage(build: _RouteBBuild) -> None:
         "clearance_mm": cfg.body.clearance_mm,
         "breast_attach_out_deg": cfg.rig.breast_attach_out_deg,
         "breast_attach_down_deg": cfg.rig.breast_attach_down_deg,
+        "breast_attach_protrusion_mm": cfg.rig.breast_attach_protrusion_mm,
         "outfit_groups": payload_stage.outfit_group_specs,
     }
     job_json_path = work_dir / "_blender_worker_job.json"

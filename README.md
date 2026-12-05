@@ -140,6 +140,7 @@ python -m unittest discover -s tests -v
 | `rig.ias_body_colliders` | `true` | 写入头、胸、大腿球形防穿模碰撞体 |
 | `rig.breast_attach_out_deg` | `0.0` | 刚性胸饰（乳头玩具/罩杯）静息朝向：相对乳尖法线向外张开的角度；`0` 表示贴着乳尖法线朝前 |
 | `rig.breast_attach_down_deg` | `0.0` | 刚性胸饰向下低垂的角度（与上一项叠加） |
+| `rig.breast_attach_protrusion_mm` | `8.0` | 刚性胸饰贴合面相对乳房皮肤的前凸距离（mm）；胸饰较长/被乳肉埋住时调大即可露出杯体 |
 | `materials.native_translucent_latex` | `true` | 自动将连续 `alpha_blend` 半透服装/乳胶编译为原生 DXBC 预乘 Alpha 着色器（含 Fresnel 轮廓实化与清漆高光）；加 `--no-native-latex` 可退回旧 WBOIT |
 | `materials.latex_shapes` | `[]` | 显式强制走 `native_latex` 的部件/材质名子串（可用 `--latex-shapes Suit Stockings`）；配合 `latex_base_alpha_scale` / `latex_edge_alpha` 调透光度 |
 | `hd2.output_mode` | `"both"` | `"both"` / `"ias"` / `"native"` |

@@ -183,6 +183,7 @@ class RigConfig:
     # which is what Skyrim 3BA-authored cups usually need on a rounder, forward-facing HD2 bust.
     breast_attach_out_deg: float = 0.0  # Swing each side outward (away from the sternum) in degrees
     breast_attach_down_deg: float = 0.0  # Pitch each side downward in degrees
+    breast_attach_protrusion_mm: float = 8.0  # How far the attachment face stands off the breast skin
 
 
 @dataclass
