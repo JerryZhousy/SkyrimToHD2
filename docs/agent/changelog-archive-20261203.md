@@ -45,6 +45,7 @@
 
 | 日期 | 涉及文件 | 摘要 |
 | --- | --- | --- |
+| 2026-12-05 | `ias_exporter.py`, `hd2_base_mod.py` | 继续拆分超长函数：`export_ias_dual_packages` 294 -> 60 行（新增 `_Vpk2PatchInputs`/`_IasExportContext`/`_process_ias_domain` 六段阶段函数）、`run_hd2_base_mod_pipeline` 566 -> 18 行（新增 `_RouteBBuild` 上下文与 13 个阶段函数）；路线 B 重建指标与基线逐项一致（210,758 顶点 / 360,919 三角面 / profiles=23 / physics=17） |
 | 2026-12-05 | `tests\test_optional_fallbacks.py` | 新增无可选依赖回退对照测试：mock 禁用 `imagecodecs`/`bethkit`/`moderngl`/`meshopt`/`libigl` 后验证未压缩 DDS 快路径、`meshopt` 空操作、`moderngl`→CPU 逐像素一致、`bethkit`→内置 BSA 路由与 `libigl`→`scipy` LSCM 均不退化 |
 | 2026-12-05 | `native_shader_mat.py`, `config.py`, `materials.py`, `pipeline.py`, `hd2_base_mod.py`, `cli.py`, `tests\test_native_shader_mat.py`, `README.md`, `docs\agent\*` | 净室新增原生 DXBC 预乘 Alpha 半透明乳胶管线：自动/显式升级 `has_alpha_blend` / `latex_shapes` 为 `native_latex`（基于 `0x26f45179d9fce2b7` 编译含 `AlphaFresnel` + 未衰减清漆高光的 World/LOD/Thumb/UI 12 变体 PS 并经 D3D11 WARP 校验）与 `render_config` (`0xee6b1ba7e22d71ed`) 共享前提 ZIP，并预留无前提 `hdr_screen_effects` TODO；54 项 `unittest`（3.62 s）、`evilfall_re_b_milltina`（9 材质 GPU + prereq）及 `dark_rebel_self_use` 双路线全过 `IAS DLL` 与 `hd2mod import inspect` |
 | 2026-12-03 | `pyproject.toml`, `body_cull.py`, `hd2_base_ias_rig.py`, `tests\test_pipeline_regressions.py` | 完成阶段 3：`body_cull.py` 接入 `libigl` C++ `point_mesh_squared_distance` 精确三角面遮挡剔除与 `igl.lscm`（保留翻转率保护与 `scipy` 回退）；`hd2_base_ias_rig.py` 为基底皮肤同步采集三角面拓扑并将肩腋权重锁定升级为表面最近点 + 重心坐标连续插值（保留 `cKDTree` 回退）；50 项 `unittest`（0.51 s）、路线 A（50.51 s）与 EvilFall 重建及 `IAS DLL`/`hd2mod import inspect` 全通 |

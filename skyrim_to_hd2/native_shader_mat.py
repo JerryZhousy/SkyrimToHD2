@@ -555,13 +555,13 @@ class LatexShaderParams:
     """Parameters baked into compiled native semi-transparent latex HLSL."""
 
     base_alpha_scale: float = 1.0
-    edge_alpha: float = 0.85
+    edge_alpha: float = 0.90
     fresnel_power: float = 2.6
     fresnel_strength: float = 1.0
     specular_boost: float = 0.90
     specular_preserve: float = 0.92
     clearcoat_roughness: float = 0.10
-    rim_boost: float = 0.14
+    rim_boost: float = 0.05
     rim_power: float = 3.2
     double_sided: bool = True
     use_prereq_queues: bool = True
@@ -656,8 +656,8 @@ float4 main(
     float coat_f = 0.04 + 0.96 * pow(saturate(1.0 - ndh), 5.0);
     float3 coat_spec = v4.xyz * (ggx_d * coat_f * coat_ndl * {max(0.0, params.specular_boost):.6f} * 0.22 * hole_mask);
 
-    float rim_s = pow(one_m_ndv, {max(0.25, params.rim_power):.6f}) * {max(0.0, params.rim_boost):.6f} * (0.04 + 0.96 * clamp(lum, 0.20, 1.50)) * hole_mask;
-    float spec_preserve = saturate(lum * 0.85) * {max(0.0, min(1.0, params.specular_preserve)):.6f};
+    float rim_s = pow(one_m_ndv, {max(0.25, params.rim_power):.6f}) * {max(0.0, params.rim_boost):.6f} * (0.015 + 0.985 * clamp(lum, 0.0, 1.50)) * hole_mask;
+    float spec_preserve = saturate((lum - 0.14) * 1.15) * {max(0.0, min(1.0, params.specular_preserve)):.6f};
 
     float3 out_rgb = lit_color * lerp(alpha_eff, 1.0, spec_preserve)
                    + coat_spec
