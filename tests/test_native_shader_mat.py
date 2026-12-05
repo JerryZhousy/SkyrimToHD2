@@ -243,6 +243,21 @@ class TestNativeShaderMaterial(unittest.TestCase):
         self.assertEqual(cb_len, 528)
         cb_off = len(n_toc) - cb_len
         self.assertEqual(struct.unpack_from("<3f", n_toc, cb_off + 17 * 16 + 4), (1.0, 1.0, 1.0))
+        self.assertEqual(struct.unpack_from("<f", n_toc, cb_off + 31 * 16)[0], 1.0)
+
+        # Verify texture slots [0..3, 5] wrote to [184..224] (resolved via usage hashes)
+        # while slots [6..11] at [232..272] remained untouched carrier blood/wound IDs.
+        tex_cnt = struct.unpack_from("<I", n_toc, 64)[0]
+        self.assertEqual(tex_cnt, 12)
+        texs_patched = struct.unpack_from("<12Q", n_toc, 184)
+        texs_carrier = struct.unpack_from("<12Q", c_toc, 184)
+        self.assertEqual(texs_patched[0], 0xAA)
+        self.assertEqual(texs_patched[1], 0xBB)
+        self.assertEqual(texs_patched[2], 0xCC)
+        self.assertEqual(texs_patched[3], 0xDD)
+        self.assertEqual(texs_patched[4], texs_carrier[4])
+        self.assertEqual(texs_patched[5], 0xEE)
+        self.assertEqual(texs_patched[6:], texs_carrier[6:])
 
         # Verify single-RT states across LOD/World/Thumb/UI (Cull=state 1, Stencil OFF=state 13, RT1/2=0)
         _, _, parsed_blocks, _ = _parse_and_verify_gpu_blocks(n_gpu)

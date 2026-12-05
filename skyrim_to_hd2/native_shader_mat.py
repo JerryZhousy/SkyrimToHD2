@@ -1520,17 +1520,43 @@ def patch_carrier_toc_and_gpu(
     new_gpu = bytes(out)
     verify_gpu_program_layout(new_gpu)
 
-    # 3. Patch carrier Material TOC (`toc+232 + slot*8`, `toc+16 = len(new_gpu)`, and cb8[17].yzw)
+    # 3. Patch carrier Material TOC:
+    #    - Scalar block (`cb8`, 528B): neutralize `cb8[17].yzw` red tint -> `(1, 1, 1)` and enable normal maps `cb8[31].x = 1.0`.
+    #    - Texture slots: resolve `usage_hash` table at `toc+136` (12 entries -> `tex_ids_off = 136 + 12*4 = 184`)
+    #      so slots `0..5` write to `[184..224]` instead of corrupting blood/wound slots `6..11` at `[232..272]`.
+    slot_usage_hashes = {
+        0: 0xE67AC0C7,  # Albedo (`__tex_ultra_albedo` / `__tex_albedo_emissive`)
+        1: 0xFE1B13E1,  # RMO (`__tex_ultra_rmo` / `__tex_illuminate_data`)
+        2: 0x6DAF643A,  # Normal (`__tex_ultra_nsv` / `__tex_nar`)
+        3: 0xD9A8ED0B,  # Emissive (`__tex_ultra_multicolor`)
+        4: 0x89BBCEC2,  # Cutout (`__tex_lens_cutout_texture`)
+        5: 0x2738FFEA,  # Alpha (`__tex_ultra_alpha`)
+    }
     new_toc = bytearray(carrier_toc)
     if len(new_toc) >= 0x80:
         cb_len = struct.unpack_from("<I", new_toc, 0x78)[0]
         if cb_len == 528 and len(new_toc) >= cb_len:
             cb_off = len(new_toc) - cb_len
             struct.pack_into("<3f", new_toc, cb_off + 17 * 16 + 4, 1.0, 1.0, 1.0)
-    for slot_idx, tex_fid in tex_ids.items():
-        if not (0 <= slot_idx <= 5):
-            raise ValueError(f"Texture slot index out of range 0..5: {slot_idx}")
-        struct.pack_into("<Q", new_toc, 232 + slot_idx * 8, tex_fid)
+            struct.pack_into("<f", new_toc, cb_off + 31 * 16, 1.0)
+
+    tex_cnt = struct.unpack_from("<I", new_toc, 64)[0] if len(new_toc) >= 136 else 0
+    if tex_cnt > 0 and 136 + tex_cnt * 12 <= len(new_toc):
+        usages = struct.unpack_from(f"<{tex_cnt}I", new_toc, 136)
+        tex_ids_off = 136 + tex_cnt * 4
+        usage_to_idx = {u: idx for idx, u in enumerate(usages)}
+        for slot_idx, tex_fid in tex_ids.items():
+            if slot_idx not in slot_usage_hashes:
+                raise ValueError(f"Texture slot index out of range 0..5: {slot_idx}")
+            uhash = slot_usage_hashes[slot_idx]
+            if uhash not in usage_to_idx:
+                raise ValueError(f"Carrier TOC missing texture usage hash 0x{uhash:08x} for slot {slot_idx}")
+            struct.pack_into("<Q", new_toc, tex_ids_off + usage_to_idx[uhash] * 8, tex_fid)
+    else:
+        for slot_idx, tex_fid in tex_ids.items():
+            if not (0 <= slot_idx <= 5):
+                raise ValueError(f"Texture slot index out of range 0..5: {slot_idx}")
+            struct.pack_into("<Q", new_toc, 184 + slot_idx * 8, tex_fid)
     struct.pack_into("<I", new_toc, 16, len(new_gpu))
 
     return bytes(new_toc), new_gpu
