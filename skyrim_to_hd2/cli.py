@@ -69,7 +69,13 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
     p.add_argument("--exclude-nifs", nargs="+", default=None, help="Exclude matching outfit NIF substrings/labels")
     p.add_argument("--exclude-shapes", nargs="+", default=None, help="Exclude matching NIF shape name substrings")
     p.add_argument("--no-dedup-body", dest="deduplicate_embedded_body", action="store_const", const=False, default=None, help="Keep embedded body shapes inside outfit NIFs")
-    p.add_argument("--toggleable-parts", nargs="+", default=None, help="Part/shape substrings exported as toggleable bodygroups")
+    p.add_argument(
+        "--toggleable-parts",
+        nargs="+",
+        default=None,
+        help="Part/shape substrings exported as toggleable bodygroups and, for IAS packages, as in-game "
+             "hd2free_*.difference.ini switches (one two-state switch per equipment slot)",
+    )
     p.add_argument("--texture-override", action="append", default=None, metavar="PART=TEX", help="Per-part override: PART=DDS_PATH or PART=esp:ARMA_EDID (repeatable)")
 
     # Step 5: Rig, Posture & Physics

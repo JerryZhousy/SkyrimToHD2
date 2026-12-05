@@ -66,6 +66,12 @@ from .ias_exporter import (
     validate_irpack_with_ias_dll,
     write_patch_triad,
 )
+from .ias_difference import (
+    build_difference_manifest,
+    difference_manifest_path,
+    free_manifest_id,
+    plan_free_parts,
+)
 from .joint_reweight import (
     align_route_b_units_knee_depth,
     apply_native_joint_weights,
@@ -1401,6 +1407,8 @@ def _export_ias_for_merged_base_mod(
         rig_profiles: list[tuple[int, int, list[RigTargetSpec]]] = []
         member_paths: list[str] = []
         extra_unit_ids: list[int] = []
+        # source hex -> (published hex, slot) for Units that carry a real rig (difference manifest input)
+        toggle_published: dict[str, tuple[str, str]] = {}
 
         known_src_hexes = {u.lower() for ul in slots_map.values() for u in ul}
         all_closure_units = _load_ias_stock_closure_units(cfg, domain, archive_hex, equip_hex)
@@ -1462,6 +1470,7 @@ def _export_ias_for_merged_base_mod(
                     )
                     rig_profiles.append((pub_int, palette_slots, targets))
                     iso_profile_lines.append(f"rig_profile=0x{pub_hex.upper()}")
+                    toggle_published[src_hex.lower()] = (pub_hex, clean_slot)
 
                     if cfg.rig.export_jigglebones and jiggle_hashes:
                         phys_bytes = build_hd2phys_bytes(
@@ -1517,6 +1526,28 @@ def _export_ias_for_merged_base_mod(
         iso_rel = f"HD2IndependentRig/{iso_id}.isolation.ini"
         irpack_files[iso_rel] = ("\n".join(iso_lines) + "\n").encode("utf-8")
         member_paths.append(iso_rel)
+
+        # `hd2free_*.difference.ini`: in-game detach switches for `outfit.toggleable_parts`
+        free_parts = plan_free_parts(
+            cfg.outfit.toggleable_parts,
+            toggle_published,
+            labels_by_source=unit_roles or {},
+        )
+        diff_body = build_difference_manifest(
+            project_id=project_id,
+            archive_hex=archive_hex,
+            equip_hex=equip_hex,
+            domain=domain,
+            parts=free_parts,
+        )
+        if diff_body:
+            diff_rel = difference_manifest_path(free_manifest_id(project_id, archive_hex, domain))
+            irpack_files[diff_rel] = diff_body.encode("utf-8")
+            member_paths.append(diff_rel)
+            res.logs.append(
+                f"Wrote IAS {domain} difference manifest: {diff_rel} "
+                f"({len(free_parts)} toggle(s): {', '.join(p.display_name for p in free_parts)})"
+            )
 
         members_meta.append({
             "archive": archive_hex,
