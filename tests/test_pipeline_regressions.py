@@ -1164,6 +1164,7 @@ class TestConfigAndCli(unittest.TestCase):
 
             cfg = ProjectConfig()
             cfg.materials.include_normal_maps = False
+            cfg.materials.native_translucent_latex = False
             comp = MaterialCompiler(cfg, _FakeVfs(), "test_tr", td_p / "cache")
 
             s_pvc = NifShape(
@@ -1451,6 +1452,7 @@ class TestConfigAndCli(unittest.TestCase):
 
             cfg = ProjectConfig()
             cfg.materials.include_normal_maps = True
+            cfg.materials.native_translucent_latex = False
             comp = MaterialCompiler(cfg, _Vfs(), "test_net", td_p / "cache")
 
             cm_base = comp.compile_shape_material(out_s[0], "outfit_jacket")
