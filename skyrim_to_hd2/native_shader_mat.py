@@ -1054,12 +1054,6 @@ def patch_render_config_toc(raw_toc: bytes) -> bytes:
     lc = tree["layer_configs"]
 
     default_passes: list[Any] = lc["default"]
-    hdr_trans = next(
-        (p for p in default_passes if isinstance(p, dict) and p.get("name") == "hdr_transparent"),
-        None,
-    )
-    world_inputs = list(hdr_trans.get("input_resources", [])) if hdr_trans else []
-
     if not any(isinstance(p, dict) and p.get("name") == QUEUE_WORLD_PREREQ for p in default_passes):
         idx_hse = next(
             (i for i, p in enumerate(default_passes) if isinstance(p, dict) and p.get("name") == "hdr_screen_effects"),
@@ -1067,18 +1061,15 @@ def patch_render_config_toc(raw_toc: bytes) -> bytes:
         )
         if idx_hse is None:
             raise ValueError("Vanilla render_config missing default.hdr_screen_effects")
-        default_passes.insert(
-            idx_hse + 1,
-            {
-                "sort": "BACK_FRONT",
-                "max_resolve_count": _SJsonInt(1),
-                "name": QUEUE_WORLD_PREREQ,
-                "render_targets": ["hdr0_fullres"],
-                "profiling_scope": QUEUE_WORLD_PREREQ,
-                "depth_stencil_target": "stable_depth_buffer_fullres",
-                "input_resources": world_inputs,
-            },
-        )
+        # Clone `hdr_screen_effects` cleanly: it executes post-`checkerboard_resolve`
+        # on `hdr0_fullres` + `stable_depth_buffer_fullres` and MUST NOT inherit
+        # pre-resolve `hdr_transparent` `input_resources` (`linear_depth`, `dynamic_dof_lookup`, etc.),
+        # which cause DXGI_ERROR_DEVICE_REMOVED at boot/shader initialization.
+        world_pass = dict(default_passes[idx_hse])
+        world_pass["name"] = QUEUE_WORLD_PREREQ
+        world_pass["profiling_scope"] = QUEUE_WORLD_PREREQ
+        world_pass["sort"] = "BACK_FRONT"
+        default_passes.insert(idx_hse + 1, world_pass)
 
     for layer_key, base_name, custom_name in (
         ("ui_3d", "ui_3d", QUEUE_UI_PREREQ),
@@ -1146,18 +1137,10 @@ def _extract_vanilla_render_config(
 
 
 def _find_clean_header_prefix(game_data_dir: Path) -> bytes:
-    """Read a valid 72-byte Stingray `.patch_0` TOC header prefix from HD2 `data`."""
-    candidates = sorted(game_data_dir.glob(f"{CARRIER_SOURCE_ARCHIVE}.patch_*"))
-    for p in candidates:
-        if p.name.endswith((".gpu_resources", ".stream")):
-            continue
-        try:
-            hdr, _toff, _ents = parse_patch_toc(p)
-            if len(hdr) >= 60:
-                return hdr
-        except Exception:
-            continue
-    # Standard 72-byte Stingray patch header fallback (magic 0xF0000011 + zeros)
+    """Return a clean zeroed 72-byte Stingray `.patch_0` TOC header prefix."""
+    del game_data_dir
+    # Standalone single-asset patches (`ee6b1ba7e22d71ed.patch_0`) must NOT inherit
+    # another archive's stream/gpu byte sizes or hashes in bytes [12..72].
     return struct.pack("<I", 0xF0000011) + b"\x00" * 68
 
 
@@ -1189,11 +1172,16 @@ def build_translucent_prerequisite_zip(
                     gpu_data=b"",
                     unk1=0,
                     unk2=0,
-                    unk3=16,
+                    unk3=0,
                     unk4=64,
                 )
             ],
         )
+        # Ensure empty .gpu_resources and .stream triad sidecars are present
+        for suffix in (".gpu_resources", ".stream"):
+            sidecar = patch_dir / f"{p0.name}{suffix}"
+            if not sidecar.exists():
+                sidecar.write_bytes(b"")
         manifest = {
             "Version": 1,
             "Guid": str(uuid.uuid5(uuid.NAMESPACE_DNS, "skyrim2hd2.prereq.translucent_render_config")),

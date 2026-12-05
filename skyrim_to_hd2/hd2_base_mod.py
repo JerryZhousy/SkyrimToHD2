@@ -2979,7 +2979,6 @@ def _build_translucent_prereq_zip(build: _RouteBBuild) -> Path | None:
             game_data_dir=Path(cfg.paths.hd2_game_data),
             hd2mod_exe=Path(cfg.paths.hd2mod_exe) if cfg.paths.hd2mod_exe else None,
             cache_dir=build.work_dir / "_tex_cache" / "_carrier_cache",
-            header_prefix=build.hdr_prefix,
         )
         build.hd2_logs.append(f"Built shared translucent prerequisite ZIP: {prereq}")
         return prereq

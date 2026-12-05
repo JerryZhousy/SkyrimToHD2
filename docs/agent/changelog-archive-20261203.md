@@ -41,3 +41,14 @@
 | 2026-11-29 | `jslot_head.py`, `materials.py`, `body_cull.py` | 接入 `MuErinRace` 动态 3D 眼球睫毛重建、`SkinTone` 全身提亮曲线、成年鹅蛋脸比例预设与 `head_scale = 1.19` 含物理骨同步缩放 |
 | 2026-11-28 | `skyrim_to_hd2\*.py` | 完成路线 A 初版纯 Python NIF → BodySlide `Vanta Luxe` → Source VPK → `vpk2patch` → 原生单组替换包与 IAS 双包基础导出、部件配色选择器 `select` 及 `Ramune` 肩臂对齐 |
 
+## 2026-12-03 其余一行摘要归档（2026-12-05 从活文档移入）
+
+| 日期 | 涉及文件 | 摘要 |
+| --- | --- | --- |
+| 2026-12-03 | `pyproject.toml`, `body_cull.py`, `hd2_base_ias_rig.py`, `tests\test_pipeline_regressions.py` | 完成阶段 3：`body_cull.py` 接入 `libigl` C++ `point_mesh_squared_distance` 精确三角面遮挡剔除与 `igl.lscm`（保留翻转率保护与 `scipy` 回退）；`hd2_base_ias_rig.py` 为基底皮肤同步采集三角面拓扑并将肩腋权重锁定升级为表面最近点 + 重心坐标连续插值（保留 `cKDTree` 回退）；50 项 `unittest`（0.51 s）、路线 A（50.51 s）与 EvilFall 重建及 `IAS DLL`/`hd2mod import inspect` 全通 |
+| 2026-12-03 | `body_cull.py`, `blender_worker.py`, `hd2_base_ias_rig.py`, `hd2_base_mod.py`, `tests\test_pipeline_regressions.py` | 修 `evilfall_re_b_milltina` 胸前玩具角度与不随胸摆动：新增 `is_smp_mover_shape` 剔除 HDT-SMP `.mover` 碰撞代理（此前被当可见网格导出并按 `spine2` 重新落位，与真胸饰错角重叠）；Pass 3 在刚体平移前按"后→前弦长轴 → HD2 乳尖法线"对每侧做 `≤45°` 刚体旋正（`edge_max` 仍 `1.000`），并把落位后的胸饰以世界空间胶囊写入 `_blender_worker_result.json`；IAS 侧新增 `_capsule_mask` + `rigid_attach_capsules`，把胶囊内且原权重纯 `chest` 的顶点整体锁 `100% phys_breast_l/r`（实测每侧 `1760` 顶点），胸饰自此随胸弹簧链刚性摆动；48 项 `unittest`（0.53 s）、EvilFall 重建 `warnings` 为空且两 ZIP `manifeststrict` |
+| 2026-12-03 | `pyproject.toml`, `preview.py`, `source_writer.py`, `tests\test_pipeline_regressions.py`, `tests\test_binary_contracts.py` | 完成阶段 2：`preview.py` 新增 `moderngl` 无头 GPU 光栅化（35.1 万面 4 视角 `26.2 ms`、与 CPU 像素差为 0，含无 GL 自动回退）；`source_writer.py` 接入 `meshopt.reorder_mesh` 优化顶点/三角面缓存并剔除死顶点（保留 CW 绕序与 60k 分块红线）；46 项 `unittest`（0.47 s）、路线 A（50.39 s）与路线 B 44 材质重型用例（104.16 s）及 `IAS DLL`/`hd2mod import inspect` 全通 |
+| 2026-12-03 | `pyproject.toml`, `materials.py`, `mo2.py`, `jslot_head.py`, `tests\test_pipeline_regressions.py` | 接入 `[fast]` 可选开源依赖（`imagecodecs>=2024.1` 内存解码 BC1–BC7/BC4U/BC5/Cubemap DDS 并保留 `linear+_SRGB` 守卫回退 `texconv`；`bethkit>=2.6` 接管 `.bsa` 解包与 `.esp` 记录遍历，解除 `mo2.py`/`jslot_head.py` 对 `bsa_extractor.py` 硬绑定并保留无头测试流回退）；43 项 `unittest`（0.28 s）、路线 A 冷态（54.61 s）与路线 B 44 材质重型用例（109.36 s）及 `IAS DLL`/`hd2mod import inspect` 全通 |
+| 2026-12-03 | `hd2_base_mod.py` | `run_hd2_base_mod_pipeline` 741 → 529 行：抽出 `_load_skyrim_reference_shapes`、`_load_and_morph_outfit_nifs`、`_filter_outfit_shapes`、`_build_outfit_group_payload`（+ `_OutfitPayloadStage`）；用同一 `--name` 重建路线 B，`build_report.json` 全部指标（顶点/面/骨骼/材质含 ID/parts/morphed sets）与基线完全一致，两 ZIP `manifeststrict` |
+| 2026-12-03 | `materials.py` | `compile_shape_material` 741 → 501 行：抽出 `_resolve_diffuse_and_tints`（阶段 1-5）、`_resolve_alpha_mode`（阶段 6）、`_composite_coplanar_overlays`（阶段 6B）、`_build_vmt_text`（阶段 9）与 `_DiffuseStage`/`_AlphaStage`/`_OverlayStage` 三个 dataclass；路线 A 19 个材质与基线 `materials` 数组（名称/贴图集/诊断串）逐字节一致，EvilFall 重建材质数与名称、几何、IAS 校验全一致 |
+

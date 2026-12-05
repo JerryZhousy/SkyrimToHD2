@@ -125,7 +125,7 @@ class TestNativeShaderMaterial(unittest.TestCase):
         q_w = tree["layer_configs"]["default"][2]
         self.assertEqual(q_w["render_targets"], ["hdr0_fullres"])
         self.assertEqual(q_w["depth_stencil_target"], "stable_depth_buffer_fullres")
-        self.assertEqual(q_w["input_resources"], ["linear_depth", "light_probe_diffuse", "light_probe_specular"])
+        self.assertNotIn("input_resources", q_w)
 
         names_ui = [p.get("name") for p in tree["layer_configs"]["ui_3d"]]
         self.assertEqual(names_ui, ["ui_3d_pre", "ui_3d", QUEUE_UI_PREREQ])
@@ -133,18 +133,29 @@ class TestNativeShaderMaterial(unittest.TestCase):
         self.assertEqual(names_th, ["thumbnail_ui_3d_pre", "thumbnail_ui_3d", QUEUE_THUMB_PREREQ])
 
         with tempfile.TemporaryDirectory() as td:
+            # Place a dirty 9ba626afa44a3aa3.patch_10 with non-zero header bytes in game_data_dir
+            # to verify the prereq builder ignores unrelated archive headers and keeps bytes [12..72] zeroed.
+            dirty_hdr = bytearray(struct.pack("<I", 0xF0000011) + b"\x00" * 68)
+            struct.pack_into("<2I", dirty_hdr, 32, 55945216, 6707712)
+            (Path(td) / "9ba626afa44a3aa3.patch_10").write_bytes(bytes(dirty_hdr) + b"\x00" * 112)
+
             zpath = Path(td) / "prereq.zip"
             build_translucent_prerequisite_zip(
                 output_zip=zpath,
                 game_data_dir=Path(td),
                 raw_render_config_toc=raw,
-                header_prefix=struct.pack("<I", 0xF0000011) + b"\x00" * 68,
             )
             self.assertTrue(zpath.is_file())
             with zipfile.ZipFile(zpath, "r") as zf:
                 names = set(zf.namelist())
                 self.assertIn("manifest.json", names)
                 self.assertIn("ee6b1ba7e22d71ed.patch_0", names)
+                self.assertIn("ee6b1ba7e22d71ed.patch_0.gpu_resources", names)
+                self.assertIn("ee6b1ba7e22d71ed.patch_0.stream", names)
+                p0_bytes = zf.read("ee6b1ba7e22d71ed.patch_0")
+                self.assertEqual(p0_bytes[12:72], b"\x00" * 60)
+                entry0 = struct.unpack_from("<7Q6I", p0_bytes, 72 + 32)
+                self.assertEqual((entry0[10], entry0[11]), (0, 64))
                 mf = json.loads(zf.read("manifest.json"))
                 self.assertEqual(mf["Version"], 1)
 
