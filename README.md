@@ -173,8 +173,53 @@ python -m unittest discover -s tests -v
 | `<name>_diag_fit.png` / `<name>_diag_normals.png` | 可选诊断图（`--preview-diagnostics fit normals`）：贴合距离热力图与法线绕序检查 |
 | `build_report.json` | 完整构建报告（滑条、骨骼跨度、IAS C++ DLL 实时帧与装配校验结果） |
 
-> [!TIP]
-> 同一护甲槽位请勿同时启用 `*_native.zip` 与 IAS 双包；每次重新构建后由于发布 Unit ID 与隔离清单会同步刷新，请成对移除旧版 `*_patch.zip` 与 `*.hd2irpack.zip` 后再重新导入部署。
+### 构建后入库（HD2ModManager + IAS 库）
+
+构建完直接入库，不要手工拷贝目录。产物去向固定为：
+
+| 产物 | 导入目标 | 何时需要 |
+| --- | --- | --- |
+| `<name>_<护甲>_patch.zip` | HD2ModManager | 走 IAS 时必需（替换护甲 Unit 并挂上自定义骨骼） |
+| `<name>_<护甲>_native.zip` | HD2ModManager | 未装 IAS 的原生替换方案 |
+| `<name>_prereq_ee6b1ba7e22d71ed.zip` | HD2ModManager | 含半透乳胶时必需，多个半透服装共用一份 |
+| `<name>_<护甲>.hd2irpack.zip` | HD2IntegratedArmorSystem 的 Mod 库 | 走 IAS 时必需（骨骼 / `.rigbin` / `.hd2phys`） |
+
+同一护甲槽位不要同时启用 `*_native.zip` 与 IAS 双包。
+
+#### 更新已存在的同名 Mod
+
+**不需要先删旧版。** 两个管理器都按固定身份识别 Mod，同一份配置重新构建后身份不变，再导入就是覆盖升级：
+
+- HD2ModManager：`manifest.json` 的 `Guid = uuid5("skyrim2hd2." + "<name>.<护甲>.<角色>")`，同名同护甲重建得到同一个 `Guid`，导入即替换为新版本。
+- IAS 库：条目 id = `sdkgroup.<md5("group|" + project_id)>`，`project_id = md5("skyrim2hd2_base|<name>|<护甲>")`，同样保持稳定；重导入后条目的内容 `version` 会刷新，`enabled` 状态与排序保留。
+
+会变成「另一个新 Mod」的三种情况，遇到时先把旧版停用或删除：
+
+1. 改了配置里的 `name`（身份直接变化，最容易被忽略）；
+2. 换了目标护甲（`hd2.ias_armor`）；
+3. 改了 `hd2.output_dir`（IAS 库条目记录的是绝对路径，旧条目会指向已不存在的文件）。
+
+#### 自动入库（路线 A）
+
+```powershell
+# 校验后写入 Mod 库；--add-to-profile active 顺手加进当前配置
+python -m skyrim_to_hd2 build -c configs\my_outfit.json --import-apply --add-to-profile active
+```
+
+等价于在配置里写 `"hd2": { "auto_import": true, "confirm_import": true }`。执行前必须关闭 `HD2ModManager.exe` 与 `helldivers2.exe`，否则会跳过入库并在日志里说明原因。
+
+#### 手动入库（路线 B / 任何情况）
+
+路线 B 目前没有自动入库，按下面四步走（`plan` 只读，`apply` 才写库）：
+
+```powershell
+hd2mod import inspect  "out\<name>\<name>_<护甲>_patch.zip" --manager-root "<HD2_MANAGER_ROOT>" --json
+hd2mod import plan     "out\<name>\<name>_<护甲>_patch.zip" --output "out\<name>\hd2_import_plan.json" --manager-root "<HD2_MANAGER_ROOT>" --add-to-profile active --json
+hd2mod import validate --plan "out\<name>\hd2_import_plan.json" --manager-root "<HD2_MANAGER_ROOT>" --json
+hd2mod import apply    --plan "out\<name>\hd2_import_plan.json" --manager-root "<HD2_MANAGER_ROOT>" --confirm --json
+```
+
+`*_native.zip` 与 `*_prereq_*.zip` 同理各跑一遍。IAS 库没有命令行入口，只能把 `.hd2irpack.zip` 拖进「HD2综合护甲系统」的 Mod 库；同一个 irpack 重复导入会按上面的 `sdkgroup.<id>` 覆盖更新，不会堆出两份。
 
 面向开发者的模块拓扑、基线指标与底层协议契约见 [docs/agent/README.md](docs/agent/README.md)。
 
