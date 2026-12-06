@@ -312,7 +312,7 @@ def build_base_mod_ias_custom_rig(
             # From the ribcage the whole bust swings as a pendulum — base ~2 cm, apex ~4 cm at the
             # same joint angle — while `_2` at the bust centre only adds a little tip lag.
             for sgn, side in ((-1.0, "l"), (+1.0, "r")):
-                b_root = chest_p + np.array([sgn * 0.050, +0.005, -0.010])
+                b_root = chest_p + np.array([sgn * 0.050, -0.200, -0.010])
                 b_centre = chest_p + np.array([sgn * 0.076, +0.108, -0.005])
                 b_out = np.array([sgn * 0.006, +0.055, -0.015])
                 add_chain(
@@ -741,7 +741,8 @@ def _apply_spatial_physics_weights(
             eb = extra_by_name.get(b_nm)
             if eb is None:
                 continue
-            apex = _measure_bust_apex(pts_w, eb.world_pos, sgn)
+            _ref = extra_by_name.get(f"{b_nm}_2")
+            apex = _measure_bust_apex(pts_w, _ref.world_pos if _ref is not None else eb.world_pos, sgn)
             if apex is not None:
                 found[side_key] = apex
         # Only accept a symmetric pair from one and the same mesh, otherwise keep looking: a
@@ -826,14 +827,17 @@ def _apply_spatial_physics_weights(
                 if is_jacket_unit:
                     continue
                 if b_nm in extra_by_name:
-                    bp = extra_by_name[b_nm].world_pos
+                    # `bp` here is the BUST CENTRE (`_2`), not the joint origin: the proximal joint
+                    # sits far behind the chest so the bust translates instead of hinging, and the
+                    # weight field must stay anchored to the anatomy, not to that virtual pivot.
+                    _b2_eb = extra_by_name.get(f"{b_nm}_2")
+                    bp = _b2_eb.world_pos if _b2_eb is not None else extra_by_name[b_nm].world_pos
                     # Legacy fixed-offset ellipsoid: fallback for synthetic rigs AND a faint medial
                     # tail, so cleavage / under-bust pieces keep a (weak) chain instead of going
                     # rigid. It is centred on `_2` (the bust centre) rather than on the proximal
                     # joint — that joint now sits at the chest wall, and centring the tail there
                     # would drag the sternum along with the bust.
-                    b2_eb = extra_by_name.get(f"{b_nm}_2")
-                    bp_tail = b2_eb.world_pos if b2_eb is not None else bp
+                    bp_tail = bp
                     d2 = (
                         ((pts_w[:, 0] - bp_tail[0]) / 0.082) ** 2
                         + ((pts_w[:, 1] - (bp_tail[1] + 0.025)) / 0.088) ** 2

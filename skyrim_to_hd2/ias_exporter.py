@@ -723,7 +723,7 @@ def build_hd2phys_bytes(
     breast_stiffness: float = 7.0,
     breast_drag: float = 0.10,
     breast_gravity: float = -2.20,
-    breast_limit_deg: float = 26.0,
+    breast_limit_deg: float = 14.0,
     breast_radius: float = 0.035,
 ) -> bytes | None:
     """Serialize an HD2PHY1 `.hd2phys` file from custom physics chains (+ optional body sphere colliders) inside `targets`.

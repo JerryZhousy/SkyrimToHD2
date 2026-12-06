@@ -140,7 +140,7 @@ python -m unittest discover -s tests -v
 | `rig.breast_physics_stiffness` | `7.0` | 乳摇链弹簧刚度（仅 `phys_breast_*`；发丝/裙摆仍走 `jiggle_stiffness`） |
 | `rig.breast_physics_damping` | `0.10` | 乳摇链阻尼，越小越活；`0.22` 以上会明显发闷 |
 | `rig.breast_physics_gravity` | `-2.20` | 乳摇链重力（链空间 Z 分量） |
-| `rig.breast_physics_limit_deg` | `26.0` | 胸链根关节锥角半角（°），直接决定最大摆幅 |
+| `rig.breast_physics_limit_deg` | `14.0` | 胸链根关节锥角半角（°），直接决定最大摆幅 |
 | `rig.breast_physics_radius` | `0.035` | 胸链各关节自碰撞球半径（m） |
 | `rig.breast_physics_weight` | `0.85` | 每顶点最多从 `chest`/`spine2` 抢走的权重比例（越大胸面跟随越彻底） |
 | `rig.ias_body_colliders` | `true` | 写入头、胸、大腿球形防穿模碰撞体 |
