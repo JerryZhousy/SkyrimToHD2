@@ -243,7 +243,9 @@ class TestIasBinaryContracts(unittest.TestCase):
         self.assertEqual((p_ver, p_hdr, p_tot), (1, 80, len(phys_bytes)))
         self.assertEqual(p_crc, zlib.crc32(phys_bytes[80:]) & 0xFFFFFFFF)
         self.assertEqual(p_fp, compute_skeleton_fingerprint(9, targets))
-        self.assertEqual(p_caps, 0x001)  # Hard IAS contract: 0x001 without filter table
+        # 0x081 = 0x001 standard chains | 0x080 "chains carry a substep count"; the DLL rejects
+        # substeps=8 under 0x001, and accepts-but-freezes the chain when substeps are 0.
+        self.assertEqual(p_caps, 0x081)
         self.assertEqual((p_nc, p_nn), (2, 6))
         # Verify chains are strictly sorted in UTF-8 ascending order (phys_a_chain before phys_z_chain)
         c0_name = phys_bytes[80 : 80 + 64].split(b"\x00", 1)[0].decode("utf-8")

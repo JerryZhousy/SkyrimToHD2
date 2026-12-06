@@ -40,7 +40,7 @@ python -m skyrim_to_hd2 build -c configs\my_outfit.json
 
 几何、UV 与材质侧，`.dx90.vtx` 索引必须写顺时针 CW `(0, 2, 1)`，`hd2mod.exe vpk2patch` 必须显式传 `--head-scale 1.0` 和 `--manager-root`；`body.cull_hidden_triangles` 默认保持 `False`；原始 `_msn.dds` 禁止直写 `$bumpmap`；路线 B（`blender_worker.py`）写出 UV 必须翻转为 `(u, 1 - v_nif)`，遇到露趾或绑带高跟靴时严禁裁删基底裸脚面片，必须用靴内 `feetShape` 鞋楦做双铰链踮脚重摆与实心皮面内侧 `1.6 mm` 收拢，且路线 B 的 IAS 自定义骨骼（`hd2_base_ias_rig.py`）必须对全部视觉 Unit 共用同一个 $C^\infty$ 空间微分同胚场以维持零接缝误差。
 
-原生替换包与 IAS 协议侧，`*_native.zip` 必须把目标护甲全部原版 Unit（替换可见 + `hide-unit` 隐藏多余层）连同材质合入单组 `9ba626afa44a3aa3.patch_0`。IAS 伴随包的 `isolation_id` 必须用 `owned_` + `blake2s(project_id + "\0" + archive_hex, digest_size=12)`（禁用 `sha256`），隐藏 `sdk_point` 的 `published` ID 必须用小端 64 位 `blake2b("HD2ArmorPoint1\0...", digest_size=8, person=b"HD2Point")` 并归零为 `validated_point`；`.rigbin` 锁定 `boss` 于 `source_block_63['boss']`；`.hd2phys` 无碰撞过滤表时 capabilities 恒为 `0x001`，每条物理链根部必须挂 `+Y` 轴指向首节模拟骨的独立 `*_rt` 非模拟锚点骨（单节链补 `*_tp`）。
+原生替换包与 IAS 协议侧，`*_native.zip` 必须把目标护甲全部原版 Unit（替换可见 + `hide-unit` 隐藏多余层）连同材质合入单组 `9ba626afa44a3aa3.patch_0`。IAS 伴随包的 `isolation_id` 必须用 `owned_` + `blake2s(project_id + "\0" + archive_hex, digest_size=12)`（禁用 `sha256`），隐藏 `sdk_point` 的 `published` ID 必须用小端 64 位 `blake2b("HD2ArmorPoint1\0...", digest_size=8, person=b"HD2Point")` 并归零为 `validated_point`；`.rigbin` 锁定 `boss` 于 `source_block_63['boss']`；`.hd2phys` 头部 capabilities 必须是 `0x081` 且每条链 `+112` 子步数必须是 `8`（写 `0x001`+`0` 能过校验但求解器近乎冻结，实测胸链偏角只有 `1.08°` 而非 `6.89°`），每条物理链根部必须挂 `+Y` 轴指向首节模拟骨的独立 `*_rt` 非模拟锚点骨（单节链补 `*_tp`）。
 
 ## 文档放哪与每次同步规则
 

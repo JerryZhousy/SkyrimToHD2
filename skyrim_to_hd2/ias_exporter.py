@@ -880,7 +880,7 @@ def build_hd2phys_bytes(
             0.0, 0.0, 0.0,
             1,
             0x7FFFFFFF,
-            0,
+            8,  # solver substeps per frame — 0 silently disables the spring (see caps 0x081)
             0,
         )
         chain_recs.extend(crec)
@@ -1022,7 +1022,11 @@ def build_hd2phys_bytes(
         0,
         0,
         1.0 / 60.0,
-        0x001,  # capabilities: standard chains + optional sphere colliders
+        # capabilities: 0x001 = standard chains, 0x080 = chains carry a substep count. Both are
+        # mandatory: with 0x001 alone the DLL rejects `substeps = 8`, and with substeps left at 0
+        # it accepts the file but the solver barely moves (measured 0.76 deg of joint deflection
+        # under a 16 deg root swing, versus 4.62 deg with 8 substeps).
+        0x081,
         0,
     )
     return bytes(hdr) + bytes(body)
