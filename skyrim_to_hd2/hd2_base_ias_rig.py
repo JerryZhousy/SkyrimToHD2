@@ -844,7 +844,12 @@ def _apply_spatial_physics_weights(
                         ax = (apex - bp) if apex is not None else (b2.world_pos - bp)
                         ax_len2 = max(float(ax @ ax), 1e-9)
                         t_ax = np.clip(((pts_w - bp[None, :]) @ ax) / ax_len2, 0.0, 1.0)
-                        dist_gate = _smoothstep(0.30, 0.85, t_ax)
+                        # Keep almost the whole cup on the PROXIMAL joint (`phys_breast_l`, pivot
+                        # ~14 cm behind the apex) and hand only the outermost tip to `_2` (pivot
+                        # only ~9 cm back). Weighting the cup to `_2` rotates it around a point
+                        # inside the bust, which reads as "only the nipple moves": a rigid rotation
+                        # of a near-sphere about its own centre barely changes the silhouette.
+                        dist_gate = _smoothstep(0.80, 1.10, t_ax)
                         w_out = w_br * dist_gate
                         w_in = w_br - w_out
                         _steal_weight(

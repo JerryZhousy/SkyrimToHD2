@@ -723,7 +723,7 @@ def build_hd2phys_bytes(
     breast_stiffness: float = 7.0,
     breast_drag: float = 0.10,
     breast_gravity: float = -2.20,
-    breast_limit_deg: float = 30.0,
+    breast_limit_deg: float = 34.0,
     breast_radius: float = 0.035,
 ) -> bytes | None:
     """Serialize an HD2PHY1 `.hd2phys` file from custom physics chains (+ optional body sphere colliders) inside `targets`.
@@ -820,8 +820,11 @@ def build_hd2phys_bytes(
         is_tape = "tape" in low_cn or "strap" in low_cn or "ribbon" in low_cn
         is_loose_cloth = any(k in low_cn for k in ("jacket", "sleeve", "skirt", "cloak", "cape"))
         # Per-joint cone ramp as a fraction of the chain half-angle. Shipped VRChat-PhysBone IAS
-        # busts ramp 1.00 / 0.183 / 0.363 / 0.547 across root -> Breast_1 -> Breast_2 -> tip, so
-        # the outer cup keeps most of its freedom; the generic ramp is the older 1.00/0.25/0.75.
+        # busts ramp 1.00 / 0.183 / 0.363 / 0.547 across root -> Breast_1 -> Breast_2 -> tip, but
+        # their mesh rides the OUTER segment. Ours rides the proximal joint (pivot deep in the
+        # chest = long lever), so the ramp is inverted: the first simulated joint gets the most
+        # travel and the tip only a little, otherwise the bust hinges at the areola instead of
+        # swinging as a whole. The generic ramp stays 1.00/0.25/0.75.
         limit_factors: tuple[float, ...] = (1.0, 0.25, 0.75)
         if is_breast:
             c_stiff = max(0.5, min(16.0, float(breast_stiffness)))
@@ -829,7 +832,7 @@ def build_hd2phys_bytes(
             c_grav_z = float(breast_gravity)
             c_lim_rad = float(np.radians(max(5.0, min(85.0, float(breast_limit_deg)))))
             j_radius = max(0.008, min(0.080, float(breast_radius)))
-            limit_factors = (1.0, 0.183, 0.363, 0.547)
+            limit_factors = (1.0, 0.62, 0.25, 0.13)
         elif is_soft_body:
             c_stiff = max(6.5, float(stiffness) * 1.50)
             c_drag = max(0.22, float(drag) * 1.40)

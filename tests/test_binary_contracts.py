@@ -304,12 +304,13 @@ class TestIasBinaryContracts(unittest.TestCase):
             _h, _n, rad, _sim, lo, lim = struct.unpack_from("<QIfIff", phys, jp + j * 164 + 64)
             joints[nm] = (lo * 57.29577951308232, lim * 57.29577951308232, rad)
 
-        # Cone ramp 1.00 / 0.183 / 0.363 / 0.547 of the 30 deg half-angle, joint radius 35 mm
-        self.assertAlmostEqual(joints["phys_breast_l_rt"][0], 30.0, places=2)
-        self.assertAlmostEqual(joints["phys_breast_l"][0], 5.5, places=1)
-        self.assertAlmostEqual(joints["phys_breast_l_2"][0], 10.9, places=1)
-        self.assertAlmostEqual(joints["phys_breast_l_tp"][0], 16.4, places=1)
-        self.assertAlmostEqual(joints["phys_breast_l_2"][1], 30.0, places=2)
+        # Cone ramp 1.00 / 0.62 / 0.25 / 0.13 of the 34 deg half-angle (proximal joint swings the
+        # whole cup around a deep pivot), joint radius 35 mm
+        self.assertAlmostEqual(joints["phys_breast_l_rt"][0], 34.0, places=2)
+        self.assertAlmostEqual(joints["phys_breast_l"][0], 21.1, places=1)
+        self.assertAlmostEqual(joints["phys_breast_l_2"][0], 8.5, places=1)
+        self.assertAlmostEqual(joints["phys_breast_l_tp"][0], 4.4, places=1)
+        self.assertAlmostEqual(joints["phys_breast_l_2"][1], 34.0, places=2)
         self.assertAlmostEqual(joints["phys_breast_l_2"][2], 0.035, places=4)
         # Legacy route A chain untouched: 18 deg half-angle, 22 mm radius, 4.5 deg first joint
         self.assertAlmostEqual(joints["L_Breast01_rt"][0], 18.0, places=2)
