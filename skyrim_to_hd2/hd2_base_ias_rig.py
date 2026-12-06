@@ -101,17 +101,21 @@ def _bust_field(
     bp: np.ndarray,
     cap: float,
 ) -> np.ndarray:
-    """Depth-normalised bust ellipsoid centred on the measured apex (plateau core, soft rim)."""
+    """Column-shaped bust footprint: full weight from the chest wall out to the apex.
+
+    A depth-falloff ellipsoid centred on the apex gives the whole cup a gradient — the root keeps
+    most of its weight on `chest` while the tip sits on the spring bone, so the bust hinges at the
+    areola (root frozen, tip flailing). What we want is a rigid pendulum: the entire mound has to
+    ride the joint, with the falloff only at the footprint edges (sternum / flank / collarbone) and
+    at the ribcage plane. Hence: lateral + vertical gates for the footprint, one anterior gate for
+    the chest wall, and no depth term at all.
+    """
     depth = max(float(apex[1] - bp[1]), 0.04)
-    rx = float(np.clip(depth * 0.70, 0.075, 0.115))
-    ry = depth * 0.60 + 0.015
-    rz = float(np.clip(depth * 0.66, 0.070, 0.100))
-    d2 = (
-        ((pts_w[:, 0] - apex[0]) / rx) ** 2
-        + ((pts_w[:, 1] - apex[1]) / ry) ** 2
-        + ((pts_w[:, 2] - apex[2]) / rz) ** 2
-    )
-    return float(cap) * (1.0 - _smoothstep(0.55, 1.55, d2))
+    k = float(np.clip(depth / 0.131, 0.60, 1.20))
+    lat = 1.0 - _smoothstep(0.065 * k, 0.115 * k, np.abs(pts_w[:, 0] - apex[0]))
+    ver = 1.0 - _smoothstep(0.080 * k, 0.125 * k, np.abs(pts_w[:, 2] - apex[2]))
+    ant = _smoothstep(0.065, 0.100, pts_w[:, 1])
+    return float(cap) * lat * ver * ant
 
 
 def _decode_oct_normals_vec(u32_vals: np.ndarray) -> np.ndarray:
@@ -702,9 +706,10 @@ def _apply_spatial_physics_weights(
             if np.any(cap_mask):
                 for cap, side_m in zip(rigid_capsules, per_side):
                     base_nm = "phys_breast_l" if int(cap.get("side", -1)) < 0 else "phys_breast_r"
-                    # Ride the distal bust segment when present: the attachment sits on the nipple,
-                    # so it must follow the lagging cup rather than the proximal chest-side joint.
-                    bone_nm = f"{base_nm}_2" if f"{base_nm}_2" in extra_names else base_nm
+                    # Ride the SAME joint the surrounding cup rides (the proximal one). Locking the
+                    # piece to `_2` gave it the tip's extra rotation on top of an 8 cm lever, which
+                    # is what made the nipple look like it was flailing while the bust stood still.
+                    bone_nm = base_nm
                     rigid_side_masks.append((side_m & pure_chest, bone_nm))
                 rigid_mask = cap_mask
 

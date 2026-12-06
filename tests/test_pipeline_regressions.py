@@ -1100,8 +1100,9 @@ class TestConfigAndCli(unittest.TestCase):
         )
         np.testing.assert_allclose(out_w.sum(axis=1), 1.0, atol=1e-6)
         breast_l_h = extra_by_name["phys_breast_l"].name_hash
-        # The bust chain now has a distal `phys_breast_l_2` segment; a nipple-mounted rigid piece
-        # must ride that segment (it lags behind the ribcage), not the proximal chest-side joint.
+        # A nipple-mounted rigid piece rides the SAME joint as the surrounding cup (the proximal
+        # one). Locking it to `_2` gave it the tip's extra rotation on an 8 cm lever, which is what
+        # made the nipple flail while the bust itself stood still.
         self.assertIn("phys_breast_l_2", extra_by_name)
         breast_l2_h = extra_by_name["phys_breast_l_2"].name_hash
 
@@ -1109,12 +1110,12 @@ class TestConfigAndCli(unittest.TestCase):
             return float(np.sum(np.where(out_h[row] == bone_h, out_w[row], 0.0)))
 
         def _breast_l_weight(row: int) -> float:
-            return _breast_weight(row, breast_l2_h)
+            return _breast_weight(row, breast_l_h)
 
         # Inside the capsule & pure chest -> exactly one 100% breast spring-bone influence
         for row in (0, 1):
             self.assertAlmostEqual(_breast_l_weight(row), 1.0, places=6)
-            self.assertAlmostEqual(_breast_weight(row, breast_l_h), 0.0, places=6)
+            self.assertAlmostEqual(_breast_weight(row, breast_l2_h), 0.0, places=6)
         # Pure-chest vertex far outside the capsule keeps the smooth spatial blend, never the rigid lock
         self.assertLess(_breast_l_weight(3), 0.999)
         # Soft-blended (non-pure-chest) vertex inside the capsule is left alone by the rigid lock
