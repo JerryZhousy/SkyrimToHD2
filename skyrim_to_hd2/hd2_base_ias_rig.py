@@ -312,21 +312,22 @@ def build_base_mod_ias_custom_rig(
             ))
 
         if cfg.rig.ias_breast_butt_physics:
-            # Left & Right Breast chains (shared by Torso skin + Bodysuit + Dress, skipped on Jackets!)
-            # The proximal pivot `phys_breast_l/r` sits in the posterior ribcage (`-0.055 m` behind
-            # `chest`, `~27 cm` behind the bust apex) so the whole mound moves cohesively (`~0.47x`
-            # root-to-apex travel) without back-of-spine yaw overshoot, while `phys_breast_l/r_2` at
-            # the anatomical bust centre adds subtle secondary jiggle to the outer dome.
-            for sgn, side in ((-1.0, "l"), (+1.0, "r")):
-                b_root = chest_p + np.array([sgn * 0.060, -0.055, -0.010])
-                b_centre = chest_p + np.array([sgn * 0.105, +0.125, -0.005])
-                b_out = np.array([sgn * 0.006, +0.055, -0.015])
-                add_chain(
-                    "chest", f"phys_breast_{side}",
-                    [b_root, b_centre],
-                    b_out * 0.44,
-                    first_joint_bare=True,
-                )
+            if cfg.rig.ias_breast_physics and float(cfg.rig.breast_physics_weight) > 0.0:
+                # Left & Right Breast chains (shared by Torso skin + Bodysuit + Dress, skipped on Jackets!)
+                # The proximal pivot `phys_breast_l/r` sits in the posterior ribcage (`-0.055 m` behind
+                # `chest`, `~27 cm` behind the bust apex) so the whole mound moves cohesively (`~0.47x`
+                # root-to-apex travel) without back-of-spine yaw overshoot, while `phys_breast_l/r_2` at
+                # the anatomical bust centre adds subtle secondary jiggle to the outer dome.
+                for sgn, side in ((-1.0, "l"), (+1.0, "r")):
+                    b_root = chest_p + np.array([sgn * 0.060, -0.055, -0.010])
+                    b_centre = chest_p + np.array([sgn * 0.105, +0.125, -0.005])
+                    b_out = np.array([sgn * 0.006, +0.055, -0.015])
+                    add_chain(
+                        "chest", f"phys_breast_{side}",
+                        [b_root, b_centre],
+                        b_out * 0.44,
+                        first_joint_bare=True,
+                    )
             # Left & Right Glute chains (shared by Hips/Legs + Bodysuit + Panties + Dress!)
             add_chain(
                 "hips", "phys_butt_l",
@@ -453,7 +454,11 @@ def build_base_mod_ias_custom_rig(
         z_ground_shift=z_ground,
         posture_strength=s_post,
         has_boots=has_boots,
-        breast_weight=float(cfg.rig.breast_physics_weight),
+        breast_weight=(
+            float(cfg.rig.breast_physics_weight)
+            if (cfg.rig.ias_breast_butt_physics and cfg.rig.ias_breast_physics)
+            else 0.0
+        ),
         diagnostics=diags,
     )
 

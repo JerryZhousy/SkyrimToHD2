@@ -818,7 +818,8 @@ def build_hd2phys_bytes(
         is_soft_body = any(k in low_cn for k in ("breast", "boob", "butt"))
         is_tail = "tail" in low_cn
         is_tape = "tape" in low_cn or "strap" in low_cn or "ribbon" in low_cn
-        is_loose_cloth = any(k in low_cn for k in ("jacket", "sleeve", "skirt", "cloak", "cape"))
+        is_jacket_cloth = any(k in low_cn for k in ("jacket", "sleeve", "cloak", "cape"))
+        is_loose_cloth = "skirt" in low_cn
         # Per-joint cone ramp as a fraction of the chain half-angle. Shipped VRChat-PhysBone IAS
         # busts ramp 1.00 / 0.183 / 0.363 / 0.547 across root -> Breast_1 -> Breast_2 -> tip, but
         # their mesh rides the OUTER segment. Ours rides the proximal joint (pivot deep in the
@@ -840,11 +841,12 @@ def build_hd2phys_bytes(
             c_lim_rad = float(np.radians(min(base_limit_deg, 18.0)))
             j_radius = 0.022
         elif is_tape:
-            # Lively free-hanging jacket straps/ribbons: low stiffness + generous swing cone + crisp gravity
-            c_stiff = max(1.35, float(stiffness) * 0.45)
-            c_drag = max(0.07, float(drag) * 0.65)
-            c_grav_z = -2.60
-            c_lim_rad = float(np.radians(min(52.0, base_limit_deg * 1.45)))
+            # Controlled free-hanging jacket straps/ribbons: toned down from 50.8 deg / k=1.8
+            # to 24 deg / k=3.6 / d=0.20 so straps sway naturally without wild whipping.
+            c_stiff = max(3.6, float(stiffness) * 0.90)
+            c_drag = max(0.20, float(drag) * 1.33)
+            c_grav_z = -2.40
+            c_lim_rad = float(np.radians(min(24.0, base_limit_deg * 0.70)))
             j_radius = 0.020
         elif is_tail:
             c_stiff = max(2.2, float(stiffness) * 0.65)
@@ -852,6 +854,13 @@ def build_hd2phys_bytes(
             c_grav_z = -1.25
             c_lim_rad = float(np.radians(min(48.0, base_limit_deg * 1.25)))
             j_radius = 0.024
+        elif is_jacket_cloth:
+            # Gentle jacket hem & sleeve physics (20 deg cone / k=4.8 / d=0.24 vs old 43.8 deg / k=2.8)
+            c_stiff = max(4.8, float(stiffness) * 1.20)
+            c_drag = max(0.24, float(drag) * 1.60)
+            c_grav_z = -2.00
+            c_lim_rad = float(np.radians(min(20.0, base_limit_deg * 0.58)))
+            j_radius = 0.026
         elif is_loose_cloth:
             c_stiff = max(2.0, float(stiffness) * 0.70)
             c_drag = max(0.10, float(drag) * 0.85)

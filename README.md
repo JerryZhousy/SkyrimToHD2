@@ -137,6 +137,7 @@ python -m unittest discover -s tests -v
 | `rig.ias_custom_skeleton` | `true` | 为 IAS 双包启用自定义女性骨骼与体态 |
 | `rig.ias_posture_strength` | `1.0` | 女性静息体态修正强度（`0.0` ~ `1.5`） |
 | `rig.ias_breast_butt_physics` | `true` | 导出胸臀区域 `.hd2phys` 软体弹簧链 |
+| `rig.ias_breast_physics` | `true` | 是否启用胸部弹簧链（设为 `false` 可仅保留臀部物理、彻底关闭乳摇） |
 | `rig.breast_physics_stiffness` | `14.0` | 乳摇链弹簧刚度（仅 `phys_breast_*`；发丝/裙摆仍走 `jiggle_stiffness`） |
 | `rig.breast_physics_damping` | `0.48` | 乳摇链阻尼（`0.48` 区分慢走与冲刺且急停 2~3 次软弹收住） |
 | `rig.breast_physics_gravity` | `-0.45` | 乳摇链重力（链空间 Z 分量，仅作轻微自然垂感以免拖垮预塑胸型） |

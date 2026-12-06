@@ -168,7 +168,8 @@ class RigConfig:
     ias_scale: float = 1.0  # Metric scale multiplier on Skyrim skeleton for IAS custom rig (1.0 = exact Skyrim female height)
     ias_posture_strength: float = 1.0  # Strength (0.0..1.5) of Skyrim feminine lumbar poise & sleek leg stance in IAS custom rig
     ias_preserve_twist_bones: bool = True  # Map Skyrim UpperarmTwist1/2 & ForearmTwist1/2 to HD2 shoulder_twist & hand_twist in IAS
-    ias_breast_butt_physics: bool = True  # Preserve 3BA Breast & Butt bones as simulated .hd2phys spring chains in IAS
+    ias_breast_butt_physics: bool = True  # Preserve Breast & Butt bones as simulated .hd2phys spring chains in IAS
+    ias_breast_physics: bool = True  # Enable `phys_breast_l/r` chains when `ias_breast_butt_physics` is True
     ias_body_colliders: bool = True  # Emit head/chest/hips/thigh sphere colliders in IAS .hd2phys to prevent hair/skirt clipping
     export_jigglebones: bool = True  # Export HDT-SMP / physics bones as STUDIO_PROC_JIGGLE for HD2IntegratedArmorSystem
     jiggle_max_bones: int = 48  # Max extra jiggle bones (keeps HD2 unit palette safe)

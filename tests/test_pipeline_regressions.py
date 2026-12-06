@@ -1133,6 +1133,19 @@ class TestConfigAndCli(unittest.TestCase):
         # Soft-blended (non-pure-chest) vertex inside the capsule is left alone by the rigid lock
         self.assertLess(_breast_l_weight(2) + _breast_weight(2, breast_l2_h), 0.899)
 
+        # Disabling `ias_breast_physics` removes `phys_breast_*` while preserving `phys_butt_*`
+        cfg_no_bust = ProjectConfig()
+        cfg_no_bust.rig.ias_breast_physics = False
+        rig_no_bust = build_base_mod_ias_custom_rig(cfg_no_bust, bytes(buf), names, min_sole_z=0.0, has_boots=False)
+        eb_names = {eb.name for eb in rig_no_bust.extra_bones}
+        self.assertNotIn("phys_breast_l", eb_names)
+        self.assertNotIn("phys_breast_r", eb_names)
+        self.assertIn("phys_butt_l", eb_names)
+        out_h_nb, out_w_nb = _apply_spatial_physics_weights(
+            pts[:2], mh[:2], mw[:2], is_helmet=False, rig=rig_no_bust, rigid_capsules=capsules,
+        )
+        self.assertAlmostEqual(float(np.sum(np.where(out_h_nb[0] == chest_h, out_w_nb[0], 0.0))), 1.0, places=6)
+
     def test_translucent_material_synthesis_and_cutout_decal_preservation(self) -> None:
         from PIL import Image
         from skyrim_to_hd2.body_cull import deduplicate_coplanar_overlays_and_glass_sheaths
