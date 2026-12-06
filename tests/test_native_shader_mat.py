@@ -229,13 +229,13 @@ class TestNativeShaderMaterial(unittest.TestCase):
             self.assertEqual(cm_exp.translucent_spec["kind"], "native_latex")
 
             # Verified black translucent latex reference sample invariant
-            self.assertEqual(BLACK_TRANSLUCENT_LATEX_SAMPLE["albedo_rgba"], (6, 7, 9, 255))
-            self.assertEqual(BLACK_TRANSLUCENT_LATEX_SAMPLE["rmo_rgba"], (28, 0, 255, 0))
-            self.assertEqual(BLACK_TRANSLUCENT_LATEX_SAMPLE["alpha_default_u8"], 191)
+            self.assertEqual(BLACK_TRANSLUCENT_LATEX_SAMPLE["albedo_rgba"], (3, 4, 5, 255))
+            self.assertEqual(BLACK_TRANSLUCENT_LATEX_SAMPLE["rmo_rgba"], (26, 0, 255, 0))
+            self.assertEqual(BLACK_TRANSLUCENT_LATEX_SAMPLE["alpha_default_u8"], 217)
             sp = BLACK_TRANSLUCENT_LATEX_SAMPLE["shader_params"]
             assert isinstance(sp, LatexShaderParams)
-            self.assertAlmostEqual(sp.edge_alpha, 0.90, places=3)
-            self.assertAlmostEqual(sp.rim_boost, 0.05, places=3)
+            self.assertAlmostEqual(sp.edge_alpha, 0.94, places=3)
+            self.assertAlmostEqual(sp.rim_boost, 0.03, places=3)
 
     def test_real_carrier_0x26f45179d9fce2b7_splice_if_game_data_present(self) -> None:
         cfg = ProjectConfig()

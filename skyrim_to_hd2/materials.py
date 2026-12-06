@@ -12,7 +12,7 @@ Prevents the classic Skyrim->HD2 material bugs:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import math
 import os
@@ -40,27 +40,27 @@ from .nif_reader import NifShape, NifShader, _compute_vertex_normals
 # DXGI formats carrying explicit sRGB transfer function (preserve stored sRGB bytes when linear=False)
 _SRGB_DXGI_FORMATS: frozenset[int] = frozenset({29, 72, 75, 78, 91, 93, 99})
 
-# In-game verified (Helldivers 2 Ship + Armory, EvilFall Re EFR_MainSuit.t__sheer 2026-12-05)
-# black obsidian semi-transparent latex reference sample.
+# In-game verified (Helldivers 2 Ship + Armory, EvilFall Re EFR_MainSuit.t__sheer 2026-12-06)
+# dark carbon-black semi-transparent latex reference sample (retains depth under bright lighting).
 BLACK_TRANSLUCENT_LATEX_SAMPLE: dict[str, object] = {
     "name": "black_translucent_latex",
-    "albedo_rgba": (6, 7, 9, 255),
-    "rmo_rgba": (28, 0, 255, 0),
+    "albedo_rgba": (3, 4, 5, 255),
+    "rmo_rgba": (26, 0, 255, 0),
     "normal_rgba": (128, 128, 255, 255),
     "emissive_rgba": (0, 0, 0, 255),
-    "alpha_scale": 1.25,
-    "alpha_min_u8": 112,
-    "alpha_max_u8": 218,
-    "alpha_default_u8": 191,
+    "alpha_scale": 1.42,
+    "alpha_min_u8": 128,
+    "alpha_max_u8": 232,
+    "alpha_default_u8": 217,
     "shader_params": LatexShaderParams(
         base_alpha_scale=1.0,
-        edge_alpha=0.90,
+        edge_alpha=0.94,
         fresnel_power=2.6,
         fresnel_strength=1.0,
         specular_boost=0.90,
-        specular_preserve=0.92,
+        specular_preserve=0.82,
         clearcoat_roughness=0.10,
-        rim_boost=0.05,
+        rim_boost=0.03,
         rim_power=3.2,
         double_sided=True,
         use_prereq_queues=True,
@@ -1464,6 +1464,14 @@ class MaterialCompiler:
             norm_64 = np.full((64, 64, 4), list(bsamp["normal_rgba"]), dtype=np.uint8)  # type: ignore[arg-type]
             em_64 = np.full((64, 64, 4), list(bsamp["emissive_rgba"]), dtype=np.uint8)  # type: ignore[arg-type]
             alpha_64 = np.full((64, 64, 4), [sh_a_u8, sh_a_u8, sh_a_u8, sh_a_u8], dtype=np.uint8)
+            sample_sp = bsamp["shader_params"]
+            assert isinstance(sample_sp, LatexShaderParams)
+            sheer_params = replace(
+                sample_sp,
+                base_alpha_scale=float(mcfg.latex_base_alpha_scale),
+                double_sided=bool(mcfg.latex_double_sided),
+                use_prereq_queues=bool(mcfg.latex_use_prereq_queues),
+            )
             translucent_spec = {
                 "kind": "native_latex",
                 "albedo_rgba": albedo_64,
@@ -1471,7 +1479,7 @@ class MaterialCompiler:
                 "normal_rgba": norm_64,
                 "emissive_rgba": em_64,
                 "alpha_rgba": alpha_64,
-                "params": _make_latex_params(mcfg),
+                "params": sheer_params,
             }
             emissive_color_out = None
             emissive_intensity_out = 0.0
@@ -1479,7 +1487,7 @@ class MaterialCompiler:
             use_uniform_selfillum = False
             diag.append(
                 f"HD2 native_latex premultiplied shader queued (sheer_cup, alpha_u8={sh_a_u8}, "
-                f"edge={mcfg.latex_edge_alpha:.2f}, coat_r={mcfg.latex_clearcoat_roughness:.2f})"
+                f"edge={sheer_params.edge_alpha:.2f}, coat_r={sheer_params.clearcoat_roughness:.2f})"
             )
         elif can_native_latex and not is_translucent_net and (matches_latex_cfg or is_continuous_translucent):
             raw_alb = diff_rgba
