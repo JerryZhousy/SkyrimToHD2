@@ -114,7 +114,7 @@ def _bust_field(
     k = float(np.clip(depth / 0.131, 0.60, 1.20))
     lat = 1.0 - _smoothstep(0.065 * k, 0.115 * k, np.abs(pts_w[:, 0] - apex[0]))
     ver = 1.0 - _smoothstep(0.080 * k, 0.125 * k, np.abs(pts_w[:, 2] - apex[2]))
-    ant = _smoothstep(0.065, 0.100, pts_w[:, 1])
+    ant = _smoothstep(0.058, 0.095, pts_w[:, 1])
     return float(cap) * lat * ver * ant
 
 
@@ -312,7 +312,7 @@ def build_base_mod_ias_custom_rig(
             # From the ribcage the whole bust swings as a pendulum — base ~2 cm, apex ~4 cm at the
             # same joint angle — while `_2` at the bust centre only adds a little tip lag.
             for sgn, side in ((-1.0, "l"), (+1.0, "r")):
-                b_root = chest_p + np.array([sgn * 0.055, +0.030, -0.010])
+                b_root = chest_p + np.array([sgn * 0.050, +0.005, -0.010])
                 b_centre = chest_p + np.array([sgn * 0.076, +0.108, -0.005])
                 b_out = np.array([sgn * 0.006, +0.055, -0.015])
                 add_chain(
@@ -820,6 +820,11 @@ def _apply_spatial_physics_weights(
         # Body & Outfit shared spatial physics weights (skip head accessories & standalone tails!)
         if not is_head_accessory and not is_tail_unit:
             for col_i, b_nm, side_key in ((0, "phys_breast_l", "l"), (1, "phys_breast_r", "r")):
+                # Loose jackets/coats must NOT ride the bust: their chest panel is the largest
+                # visible surface, so weighting it made the whole front swing while the bodysuit
+                # underneath barely moved. They keep their own hem / sleeve / tape chains instead.
+                if is_jacket_unit:
+                    continue
                 if b_nm in extra_by_name:
                     bp = extra_by_name[b_nm].world_pos
                     # Legacy fixed-offset ellipsoid: fallback for synthetic rigs AND a faint medial

@@ -184,7 +184,7 @@ class RigConfig:
     breast_physics_stiffness: float = 7.0  # Spring stiffness of `phys_breast_l/r` chains
     breast_physics_damping: float = 0.10  # Damping (lower = livelier bounce, reference 0.10)
     breast_physics_gravity: float = -2.20  # Downward gravity on the bust (m/s^2 in chain space)
-    breast_physics_limit_deg: float = 30.0  # Cone half-angle of the root anchor joint
+    breast_physics_limit_deg: float = 26.0  # Cone half-angle of the root anchor joint
     breast_physics_radius: float = 0.035  # Self-collision sphere radius of each bust joint
     breast_physics_weight: float = 0.85  # Max weight fraction stolen from chest/spine2 per vertex
     uniform_scale: float = 0.0  # 0 = standard Skyrim-to-Source inches (0.5625); HD2 vpk2patch auto-scales height
