@@ -255,19 +255,44 @@ def close_manager_for_import(cfg: ProjectConfig) -> dict[str, Any]:
     return info
 
 
-def relaunch_manager(cfg: ProjectConfig) -> dict[str, Any]:
-    """Start HD2ModManager again after an import, detached from this build process."""
+def relaunch_manager(cfg: ProjectConfig, attempts: int = 3) -> dict[str, Any]:
+    """Start HD2ModManager again after an import, detached from this build process.
+
+    The manager is a single-instance app: relaunching right after a graceful close can hand it a
+    mutex that has not been released yet, in which case the new process exits within a second
+    without ever writing a log. So every attempt is polled and retried instead of trusting the
+    spawn to have worked.
+    """
+    import time
+
     exe = Path(cfg.paths.hd2_manager_root) / "HD2ModManager.exe"
     if not exe.is_file():
         return {"launched": False, "reason": f"missing {exe}"}
     flags = 0
     if os.name == "nt":
         flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    try:
-        subprocess.Popen([str(exe)], cwd=str(exe.parent), creationflags=flags, close_fds=True)
-    except Exception as exc:
-        return {"launched": False, "reason": str(exc)}
-    return {"launched": True, "exe": str(exe)}
+    info: dict[str, Any] = {"launched": False, "exe": str(exe), "attempts": []}
+    for i in range(max(1, attempts)):
+        # Give the previous instance a moment to release its single-instance mutex.
+        time.sleep(1.5 if i else 0.8)
+        try:
+            proc = subprocess.Popen([str(exe)], cwd=str(exe.parent), creationflags=flags, close_fds=True)
+        except Exception as exc:
+            info["attempts"].append({"error": str(exc)})
+            continue
+        alive = True
+        for _ in range(16):  # ~4 s
+            time.sleep(0.25)
+            if proc.poll() is not None:
+                alive = False
+                break
+        info["attempts"].append({"pid": proc.pid, "alive": alive, "exit": proc.returncode})
+        if alive:
+            info["launched"] = True
+            info["pid"] = proc.pid
+            return info
+    info["reason"] = "process exited right after start (single-instance mutex?)"
+    return info
 
 
 def _manifest_display_name(zip_path: Path) -> str | None:

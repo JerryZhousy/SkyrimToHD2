@@ -221,6 +221,7 @@ python -m skyrim_to_hd2 build -c configs\my_outfit.json --import-apply --add-to-
 1. 检测到 `HD2ModManager.exe` 在跑就先优雅关闭（`taskkill`，6 秒内没退再强制结束），没在跑就不动它；
 2. 执行删除旧节点 + 导入；
 3. 只有在第 1 步确实关掉了它的情况下，才把管理器重新拉起来（导入失败也会拉起来，不会把你晾在没有管理器的状态）。
+   管理器是单实例程序，刚关掉时互斥量可能还没释放，新进程会静默退出——所以重开后会轮询约 4 秒确认进程存活，失败自动重试（最多 3 次），结果写进 `build_report.json` 的 `import_result.relaunch`。
 
 `hd2.import_restart_manager = false` 可以关掉这个行为，退回「检测到管理器在跑就直接跳过」。
 `helldivers2.exe` 永远不会被结束——游戏在跑就直接跳过入库并在日志里说明。
