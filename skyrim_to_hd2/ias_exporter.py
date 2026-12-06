@@ -832,7 +832,7 @@ def build_hd2phys_bytes(
             c_grav_z = float(breast_gravity)
             c_lim_rad = float(np.radians(max(5.0, min(85.0, float(breast_limit_deg)))))
             j_radius = max(0.008, min(0.080, float(breast_radius)))
-            limit_factors = (1.0, 0.62, 0.25, 0.13)
+            limit_factors = (1.0, 0.70, 0.20, 0.08)
         elif is_soft_body:
             c_stiff = max(6.5, float(stiffness) * 1.50)
             c_drag = max(0.22, float(drag) * 1.40)

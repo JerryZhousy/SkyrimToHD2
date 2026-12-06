@@ -302,15 +302,18 @@ def build_base_mod_ias_custom_rig(
 
         if cfg.rig.ias_breast_butt_physics:
             # Left & Right Breast chains (shared by Torso skin + Bodysuit + Jacket + Dress!)
-            # Two simulated segments (`phys_breast_l` at the bust centre, `phys_breast_l_2` at the
-            # nipple) mirror the shipped `Breast_1 / Breast_2` VRChat-PhysBone IAS rigs, so the cup
-            # lags behind the ribcage instead of swinging as one rigid plate.
+            # The FIRST simulated joint sits at the chest wall, not inside the bust: a pivot buried
+            # in the breast turns every swing into a hinge at the areola (the base cannot move, and
+            # a near-spherical mound rotating about its own centre barely changes silhouette).
+            # From the ribcage the whole bust swings as a pendulum — base ~2 cm, apex ~4 cm at the
+            # same joint angle — while `_2` at the bust centre only adds a little tip lag.
             for sgn, side in ((-1.0, "l"), (+1.0, "r")):
+                b_root = chest_p + np.array([sgn * 0.055, +0.030, -0.010])
                 b_centre = chest_p + np.array([sgn * 0.076, +0.108, -0.005])
                 b_out = np.array([sgn * 0.006, +0.055, -0.015])
                 add_chain(
                     "chest", f"phys_breast_{side}",
-                    [b_centre, b_centre + b_out],
+                    [b_root, b_centre],
                     b_out * 0.44,
                     first_joint_bare=True,
                 )
@@ -815,13 +818,18 @@ def _apply_spatial_physics_weights(
                 if b_nm in extra_by_name:
                     bp = extra_by_name[b_nm].world_pos
                     # Legacy fixed-offset ellipsoid: fallback for synthetic rigs AND a faint medial
-                    # tail, so cleavage / under-bust pieces keep a (weak) chain instead of going rigid.
+                    # tail, so cleavage / under-bust pieces keep a (weak) chain instead of going
+                    # rigid. It is centred on `_2` (the bust centre) rather than on the proximal
+                    # joint — that joint now sits at the chest wall, and centring the tail there
+                    # would drag the sternum along with the bust.
+                    b2_eb = extra_by_name.get(f"{b_nm}_2")
+                    bp_tail = b2_eb.world_pos if b2_eb is not None else bp
                     d2 = (
-                        ((pts_w[:, 0] - bp[0]) / 0.082) ** 2
-                        + ((pts_w[:, 1] - (bp[1] + 0.025)) / 0.088) ** 2
-                        + ((pts_w[:, 2] - bp[2]) / 0.085) ** 2
+                        ((pts_w[:, 0] - bp_tail[0]) / 0.082) ** 2
+                        + ((pts_w[:, 1] - (bp_tail[1] + 0.025)) / 0.088) ** 2
+                        + ((pts_w[:, 2] - bp_tail[2]) / 0.085) ** 2
                     )
-                    front_gate = _smoothstep(bp[1] - 0.065, bp[1] + 0.010, pts_w[:, 1])
+                    front_gate = _smoothstep(bp_tail[1] - 0.065, bp_tail[1] + 0.010, pts_w[:, 1])
                     w_legacy = np.exp(-d2) * front_gate
                     apex = rig.bust_apex.get(side_key)
                     if apex is not None:
@@ -844,12 +852,12 @@ def _apply_spatial_physics_weights(
                         ax = (apex - bp) if apex is not None else (b2.world_pos - bp)
                         ax_len2 = max(float(ax @ ax), 1e-9)
                         t_ax = np.clip(((pts_w - bp[None, :]) @ ax) / ax_len2, 0.0, 1.0)
-                        # Keep almost the whole cup on the PROXIMAL joint (`phys_breast_l`, pivot
-                        # ~14 cm behind the apex) and hand only the outermost tip to `_2` (pivot
-                        # only ~9 cm back). Weighting the cup to `_2` rotates it around a point
-                        # inside the bust, which reads as "only the nipple moves": a rigid rotation
-                        # of a near-sphere about its own centre barely changes the silhouette.
-                        dist_gate = _smoothstep(0.80, 1.10, t_ax)
+                        # Keep essentially the whole cup on the PROXIMAL joint (`phys_breast_l`,
+                        # whose pivot now sits at the chest wall ~20 cm behind the apex) and hand
+                        # only the very tip to `_2`. Splitting the cup onto `_2` makes the outer
+                        # half rotate about a point inside the bust, which reads as "only the
+                        # nipple moves" — a near-sphere spinning about its own centre looks static.
+                        dist_gate = _smoothstep(1.00, 1.30, t_ax)
                         w_out = w_br * dist_gate
                         w_in = w_br - w_out
                         _steal_weight(

@@ -286,7 +286,8 @@ class TestBaseModIasRigAndPreview(unittest.TestCase):
         extra_by_name = {eb.name: eb for eb in rig.extra_bones}
 
         pts_test = np.array([
-            extra_by_name["phys_breast_l"].world_pos + np.array([0.0, 0.02, 0.0]),
+            # `phys_breast_l` now sits at the chest wall (the pivot), so sample the bust itself
+            extra_by_name["phys_breast_l_2"].world_pos + np.array([0.0, 0.02, 0.0]),
             extra_by_name["phys_butt_r"].world_pos + np.array([0.0, -0.02, 0.0]),
             extra_by_name["phys_skirt_l"].world_pos + np.array([-0.03, 0.0, -0.02]),
             extra_by_name["phys_skirt_r"].world_pos + np.array([+0.03, 0.0, -0.02]),
