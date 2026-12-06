@@ -1,6 +1,6 @@
 # 现行状态、模块拓扑与交接台账
 
-最后更新：2026-12-05。本文件属于活文档，每次改动 `skyrim_to_hd2/` 模块、配置或重新生成基线产物后必须同步更新。
+最后更新：2026-12-06。本文件属于活文档，每次改动 `skyrim_to_hd2/` 模块、配置或重新生成基线产物后必须同步更新。
 
 ## 1. 当前成品基线
 
@@ -84,7 +84,7 @@ HD2ModManager\mods 现成角色 (-本体 + -材质包/-material) + MO2 天际服
 | --- | --- | --- |
 | `Dark Rebel`（Erin + `Vanta Luxe`） | 路线 A → `DP-8` | 纯 Python 素体/颈环焊接、`.jslot` 成年比例头模与 IAS 真天际女性骨骼双包及原生包 |
 | `Dark Rebel`（Milltina 基底） | 路线 B → `DP-8` | 现成角色身体/4K-8K 材质提取、露趾高跟双铰链裸脚重摆与共享微分同胚 IAS 女性骨骼 |
-| `EvilFall Re`（B 版半透乳胶/PVC + 发光管线） | 路线 B → `DP-8` | 半透 `native_latex` 原生 DXBC 预乘乳胶/PVC 叠 2048px 全彩 `alphaclip` 网格壳与文字贴花、胸罩薄纱升级半透亮黑乳胶 + `*_prereq_ee6b1ba7e22d71ed.zip`、`3` 节前飘带物理、双段乳摇胸链（`phys_breast_l/r` + `phys_breast_l/r_2`，`k=7.0 / d=0.10 / 30°`）与胸饰刚性锁 `phys_breast_l/r_2` 远端节、面罩低于眼底 `8.0 mm`、封闭细高跟裸脚防穿底、SMP `.mover` 剔除 |
+| `EvilFall Re`（B 版半透乳胶/PVC + 发光管线） | 路线 B → `DP-8` | 半透 `native_latex` 原生 DXBC 预乘乳胶/PVC 叠 2048px 全彩 `alphaclip` 网格壳与文字贴花、胸罩薄纱升级半透亮黑乳胶 + `*_prereq_ee6b1ba7e22d71ed.zip`、`3` 节前飘带物理、后胸壁双段乳摇胸链（`phys_breast_l/r` + `phys_breast_l/r_2`，`k=14.0 / d=0.48 / g=-0.45 / 10°`）与胸饰等权刚性锁杯顶、面罩低于眼底 `8.0 mm`、封闭细高跟裸脚防穿底、SMP `.mover` 剔除 |
 | `Cat Walker`（跨护甲重映射 + Zap） | 路线 B → `O-3 → UF-16` | 跨护甲槽位重映射、`Hide Straps` Zap 剔除多余背带、封闭绑带高跟靴裸脚/小腿防穿袜与 `DXT5` 非 DX10 DDS 解码 |
 
 ## 4. 待实机确认项与后续迭代队列
@@ -99,13 +99,13 @@ HD2ModManager\mods 现成角色 (-本体 + -材质包/-material) + MO2 天际服
 
 | 日期 | 涉及文件 | 摘要 |
 | --- | --- | --- |
+| 2026-12-06 | `hd2_base_ias_rig.py`, `ias_exporter.py`, `config.py`, `README.md`, `tests\*`, `docs\agent\*` | 修复胸链 `*_rt` 锚点反向并重调后胸壁双段乳摇：多节链 `add_chain` 改沿 `j1 - j0` 布置 `*_rt` 消除静息 `+4.71 cm` 反向上浮，将 `phys_breast_l/r` 移至后胸壁 `chest+(±0.060,-0.055,-0.010)`、`phys_breast_l/r_2` 置回 `chest+(±0.105,+0.125,-0.005)` 并恢复 `24%` 外丘二次滞后与等权刚性胸饰同步，参数定标为 `k=14.0 / d=0.48 / g=-0.45 / 10° / weight=0.90`（`Core.frame` 实测 `idle=-0.75 cm`、`walk=6.12 cm`、`sprint=10.53 cm`、`stop=3.93 cm / 2` 次软弹）；`evilfall_re_b_milltina` 全构建 `warnings=[]`、`physics=14`、`live_frame_ok=True`、三包 `manifeststrict`、81 项 `unittest` 全通 |
 | 2026-12-06 | `hd2_base_ias_rig.py`, `ias_exporter.py`, `config.py`, `tests\*`, `docs\agent\*` | 乳摇改为「近平移」：单支点旋转的位移比恒为「到支点距离之比」，支点在胸壁时乳根只有乳尖的 `0.47` 位移，所以根部永远显得僵。把首节模拟骨 `phys_breast_l` 推到 `chest+(±0.050,-0.200,-0.010)`（胸后 `20 cm`，距胸峰 `44.5 cm`），乳根/乳尖比升到 `0.76`，再用小锥角 `14°`（递进 `1.00/0.70/0.20/0.08` → `14/9.8/2.8/1.1°`）把总幅度压回来；权重场与胸峰测量改用乳房中心 `_2` 作参考（支点已远离解剖位置）；`physics=14`、`warnings=[]`、81 项 `unittest` 全通 |
 | 2026-12-06 | `hd2_base_ias_rig.py`, `ias_exporter.py`, `config.py`, `tests\*`, `docs\agent\*` | 外套不再跟随胸链：`is_jacket_unit`（role 含 jacket/coat/cloak/cape/mantle）跳过胸面权重注入——外套前襟是最大可见面，挂上胸链后看起来就是「前襟在甩、里面紧身衣没动」。同时把胸链支点再后退到 `chest+(±0.050,+0.005,-0.010)`（距胸峰 `24.5 cm`，乳根:乳尖位移比 `0.47`）、前向门控放宽到 `0.058~0.095`（下乳褶 `0.16→` 纳入），锥角基准 `30°→26°`（递进 `1.00/0.70/0.20/0.08` → `26/18.2/5.2/2.1°`）；实测紧身衣乳根 `0.75`／中部 `0.87`／乳尖 `0.98`，外套胸面 `0.00`；`physics=14`、`warnings=[]`、81 项 `unittest` 全通 |
 | 2026-12-06 | `hd2_base_ias_rig.py`, `ias_exporter.py`, `tests\*`, `docs\agent\*` | 乳摇支点移到胸壁：此前 `phys_breast_l`（首节模拟骨）在乳房中心，距胸峰仅 `14 cm`，任何旋转都是「以乳根为铰链」，近球形胸面绕自身中心转、轮廓不变 → 实机只有乳尖在甩。改为 `phys_breast_l` 落在 `chest+(±0.055,+0.030,-0.010)`（距胸峰 `22 cm`）、`_2` 回到乳房中心，胸面权重门控收到 `smoothstep(1.00,1.30)`（几乎整块挂近端）、锥角递进 `1.00/0.70/0.20/0.08`（`34° → 34/23.8/6.8/2.7°`）；胸面权重 `0.85`（皮肤）/`0.92`（紧身衣）、胸骨 `0.21`；`physics=14`、`warnings=[]`、81 项 `unittest` 全通 |
 | 2026-12-05 | `config.py`, `blender_worker.py`, `hd2_base_mod.py`, `configs\evilfall_re_b_milltina.json`, `README.md`, `tests\*`, `docs\agent\*` | 刚性胸饰朝向可配：新增 `rig.breast_attach_out_deg` / `rig.breast_attach_down_deg` / `rig.breast_attach_protrusion_mm`，Pass 3 在乳尖法线基础上把每侧挂件整体刚体旋到指定朝向（`evilfall` 最终取 `30°` 外张 + `12°` 下俯 + `22 mm` 前凸；`0/0` 与 `60/30` 分别被实机判为“过于朝内朝上/朝外朝下”），并按挂件自身轴向（而非世界 `+Y`）做贴面落位，`edge_max` 仍 `1.000`、每侧 `1760` 顶点保持 `100% phys_breast_l/r`；`warnings` 空、两 ZIP `manifeststrict`、IAS 校验全过 |
 | 2026-12-05 | `native_shader_mat.py`, `materials.py`, `config.py`, `tests\test_native_shader_mat.py`, `docs\agent\*` | 定标并固化黑色半透乳胶基准样本（`materials.BLACK_TRANSLUCENT_LATEX_SAMPLE` 与 `constraints-and-protocols.md` §6.4）：`albedo=[6,7,9]`、`rmo=[28,0,255,0]`、`alpha=round(p50*1.25)∈[112,218]`（`EvilFall` `191/255`）、`edge_alpha=0.90`、`rim_boost=0.05`（清除 `0.20` 灰底噪），80 项 `unittest` 全通 |
 | 2026-12-05 | `native_shader_mat.py`, `materials.py`, `tests\test_native_shader_mat.py`, `docs\agent\*` | 根除 `native_latex` 9 材质（含 `EFR_MainSuit.t__sheer`）仍与原厂载体碰撞隐身并补齐 DLSS/超分场景深度别名：新增 `_isolate_carrier_gpu_identity` 将 `mat_id >> 32` 写入 `gpu+4`/`gpu[base+4]` 并为每材质隔离重写技术描述符与条件路由表（保持两端多重集一致），拼接 PS 的 `st.name` 改写为 `murmur64a(blob, 0)>>32 or 1`，且 `patch_render_config_toc` 的 `s2h_translucent_world` 在 `upscaling_method` `1..4` 且关闭 checkerboarding 时自动切绑原始 `depth_stencil_buffer`；80 项 `unittest`、`evilfall_re_b_milltina`（9 材质成对无碰撞/布局 39·119）与三包 `manifeststrict` 全通 |
-| 2026-12-05 | `native_shader_mat.py`, `materials.py`, `tests\test_native_shader_mat.py`, `docs\agent\*` | 根治 `native_latex`（含 `EFR_MainSuit.t__sheer`）全隐身缺陷：`patch_carrier_toc_and_gpu` 原误写 `toc+232`（后 6 槽血迹/创伤）致主贴图/Alpha（`toc+184`）始终走原厂全零空图，现改按 `usage_hash` 精确写入并置 `cb8[31].x=1.0`；前移修复 `CullMode` 键位（`1` 非 `10`）、关掉 `World/LOD` WBOIT 模板与多 RT 混合（`13:0, 18:1, 24:1, 29:0, 31:0, 32:0`）、重置 `cb8[17].yzw` 为 `(1,1,1)`（`__sheer` `rmo.w=0`）及 `UI` 改读 `v2`/`cb1[4]-v1`；80 项 `unittest`、`evilfall_re_b_milltina` 与三包 `manifeststrict` 全通 |
-| 2026-12-03 及更早 | 见归档 | 2026-11-28 建仓至 12-05 其余改动（含超长函数拆分、`test_optional_fallbacks`、12-05 初版 `native_latex` 实现、12-03 仓卫清理、阶段 2/3、`libigl`/`imagecodecs`/`bethkit` 与拆分记录），逐条原文见 `docs/agent/changelog-archive-20261203.md` |
+| 2026-12-03 及更早 | 见归档 | 2026-12-05 及更早其余改动已原文归档到 `docs/agent/changelog-archive-20261203.md` |
 
 维护约定：新改动只加一行摘要（不超过两句），详细根因、字节偏移与实测数字写进 commit message 或 `docs/agent/<主题>-<YYYYMMDD>.md` 快照；本表超过 8 行时把最旧的几行移入归档，保持表格可扫读。

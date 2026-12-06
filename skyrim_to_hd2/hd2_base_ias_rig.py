@@ -54,7 +54,7 @@ class BaseModIasCustomRig:
     z_ground_shift: float
     posture_strength: float
     has_boots: bool
-    breast_weight: float = 0.85
+    breast_weight: float = 0.90
     bust_apex: dict[str, np.ndarray] = field(default_factory=dict)
     diagnostics: list[str] = field(default_factory=list)
 
@@ -114,7 +114,7 @@ def _bust_field(
     k = float(np.clip(depth / 0.131, 0.60, 1.20))
     lat = 1.0 - _smoothstep(0.065 * k, 0.115 * k, np.abs(pts_w[:, 0] - apex[0]))
     ver = 1.0 - _smoothstep(0.080 * k, 0.125 * k, np.abs(pts_w[:, 2] - apex[2]))
-    ant = _smoothstep(0.058, 0.095, pts_w[:, 1])
+    ant = _smoothstep(0.048, 0.088, pts_w[:, 1])
     return float(cap) * lat * ver * ant
 
 
@@ -263,8 +263,15 @@ def build_base_mod_ias_custom_rig(
         ) -> None:
             par_p = canonical_world_col[parent_canon][:3, 3]
             j0 = joint_positions[0]
-            d0 = j0 - par_p
+            # For multi-joint chains, align `*_rt` behind `j0` along the chain's own outgoing segment
+            # (`j1 - j0`) rather than `j0 - par_p`. If `j0` sits behind its parent bone (e.g. a deep
+            # ribcage breast pivot behind `chest`), `j0 - par_p` points `-Y` and puts `*_rt` IN FRONT
+            # of `j0`, inverting gravity into an upward +4.8 cm lift!
+            d0 = (joint_positions[1] - j0) if len(joint_positions) >= 2 else (j0 - par_p)
             l0 = float(np.linalg.norm(d0))
+            if l0 <= 1e-6:
+                d0 = j0 - par_p
+                l0 = float(np.linalg.norm(d0))
             u0 = (d0 / l0) if l0 > 1e-6 else np.array([0.0, 1.0, 0.0])
             rt_nm = f"{base_name}_rt"
             rt_pos = j0 - u0 * 0.022
@@ -305,15 +312,14 @@ def build_base_mod_ias_custom_rig(
             ))
 
         if cfg.rig.ias_breast_butt_physics:
-            # Left & Right Breast chains (shared by Torso skin + Bodysuit + Jacket + Dress!)
-            # The FIRST simulated joint sits at the chest wall, not inside the bust: a pivot buried
-            # in the breast turns every swing into a hinge at the areola (the base cannot move, and
-            # a near-spherical mound rotating about its own centre barely changes silhouette).
-            # From the ribcage the whole bust swings as a pendulum — base ~2 cm, apex ~4 cm at the
-            # same joint angle — while `_2` at the bust centre only adds a little tip lag.
+            # Left & Right Breast chains (shared by Torso skin + Bodysuit + Dress, skipped on Jackets!)
+            # The proximal pivot `phys_breast_l/r` sits in the posterior ribcage (`-0.055 m` behind
+            # `chest`, `~27 cm` behind the bust apex) so the whole mound moves cohesively (`~0.47x`
+            # root-to-apex travel) without back-of-spine yaw overshoot, while `phys_breast_l/r_2` at
+            # the anatomical bust centre adds subtle secondary jiggle to the outer dome.
             for sgn, side in ((-1.0, "l"), (+1.0, "r")):
-                b_root = chest_p + np.array([sgn * 0.050, -0.200, -0.010])
-                b_centre = chest_p + np.array([sgn * 0.076, +0.108, -0.005])
+                b_root = chest_p + np.array([sgn * 0.060, -0.055, -0.010])
+                b_centre = chest_p + np.array([sgn * 0.105, +0.125, -0.005])
                 b_out = np.array([sgn * 0.006, +0.055, -0.015])
                 add_chain(
                     "chest", f"phys_breast_{side}",
@@ -866,12 +872,10 @@ def _apply_spatial_physics_weights(
                         ax = (apex - bp) if apex is not None else (b2.world_pos - bp)
                         ax_len2 = max(float(ax @ ax), 1e-9)
                         t_ax = np.clip(((pts_w - bp[None, :]) @ ax) / ax_len2, 0.0, 1.0)
-                        # Keep essentially the whole cup on the PROXIMAL joint (`phys_breast_l`,
-                        # whose pivot now sits at the chest wall ~20 cm behind the apex) and hand
-                        # only the very tip to `_2`. Splitting the cup onto `_2` makes the outer
-                        # half rotate about a point inside the bust, which reads as "only the
-                        # nipple moves" — a near-sphere spinning about its own centre looks static.
-                        dist_gate = _smoothstep(1.00, 1.30, t_ax)
+                        # Keep the main mound on the proximal chest-wall joint (`phys_breast_l/r`) and
+                        # blend up to 24% of the outer dome onto `phys_breast_l/r_2` for soft secondary
+                        # phase lag without turning the areola into a wooden hinge.
+                        dist_gate = 0.24 * _smoothstep(0.25, 0.95, t_ax)
                         w_out = w_br * dist_gate
                         w_in = w_br - w_out
                         _steal_weight(
@@ -1032,23 +1036,41 @@ def _apply_spatial_physics_weights(
                 allow_inboard_arm_gain=False,
             )
 
-    # Rigid breast attachments: overwrite everything with a single 100% spring-bone influence so the
-    # piece follows the bust 1:1 (no soft skin smear, no `chest` lag, no per-side shear).
+    # Rigid breast attachments: overwrite every vertex inside the capsule with identical weights
+    # matching the underlying cup apex (`(1 - dist_frac) * cap` on `phys_breast_l/r`, `dist_frac * cap`
+    # on `_2`, and `1 - cap` on `chest`) so the piece stays 100% rigid with zero cup slip.
     if np.any(rigid_mask):
+        b_cap = float(np.clip(rig.breast_weight, 0.0, 1.0))
         for side_m, bone_nm in rigid_side_masks:
             if bone_nm not in extra_by_name:
                 continue
             b_h = extra_by_name[bone_nm].name_hash
+            b2_eb = extra_by_name.get(f"{bone_nm}_2")
             m = side_m & rigid_mask
             if not np.any(m):
                 continue
             ext_h[m, :] = -1
             ext_w[m, :] = 0.0
-            ext_h[m, 0] = b_h
-            ext_w[m, 0] = 1.0
+            if b2_eb is not None:
+                w2_val = b_cap * 0.24
+                w1_val = b_cap - w2_val
+                wc_val = max(0.0, 1.0 - b_cap)
+                ext_h[m, 0] = b_h
+                ext_w[m, 0] = w1_val
+                ext_h[m, 1] = b2_eb.name_hash
+                ext_w[m, 1] = w2_val
+                if wc_val > 1e-6:
+                    ext_h[m, 2] = chest_h
+                    ext_w[m, 2] = wc_val
+            else:
+                ext_h[m, 0] = b_h
+                ext_w[m, 0] = b_cap if b_cap < 0.999 else 1.0
+                if b_cap < 0.999:
+                    ext_h[m, 1] = chest_h
+                    ext_w[m, 1] = 1.0 - b_cap
             if diag is not None:
                 diag.append(
-                    f"Rigid breast attachment: {int(np.count_nonzero(m))} vertices locked 100% to `{bone_nm}`"
+                    f"Rigid breast attachment: {int(np.count_nonzero(m))} vertices locked uniformly to `{bone_nm}`"
                 )
 
     # Merge duplicate hashes across columns

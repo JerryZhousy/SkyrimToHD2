@@ -720,10 +720,10 @@ def build_hd2phys_bytes(
     limit_angle_deg: float = 30.0,
     include_body_colliders: bool = True,
     slot_name: str = "",
-    breast_stiffness: float = 7.0,
-    breast_drag: float = 0.10,
-    breast_gravity: float = -2.20,
-    breast_limit_deg: float = 14.0,
+    breast_stiffness: float = 14.0,
+    breast_drag: float = 0.48,
+    breast_gravity: float = -0.45,
+    breast_limit_deg: float = 10.0,
     breast_radius: float = 0.035,
 ) -> bytes | None:
     """Serialize an HD2PHY1 `.hd2phys` file from custom physics chains (+ optional body sphere colliders) inside `targets`.
@@ -832,7 +832,7 @@ def build_hd2phys_bytes(
             c_grav_z = float(breast_gravity)
             c_lim_rad = float(np.radians(max(5.0, min(85.0, float(breast_limit_deg)))))
             j_radius = max(0.008, min(0.080, float(breast_radius)))
-            limit_factors = (1.0, 0.70, 0.20, 0.08)
+            limit_factors = (1.0, 0.68, 0.42, 0.12)
         elif is_soft_body:
             c_stiff = max(6.5, float(stiffness) * 1.50)
             c_drag = max(0.22, float(drag) * 1.40)

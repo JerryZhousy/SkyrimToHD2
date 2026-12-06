@@ -1112,14 +1112,26 @@ class TestConfigAndCli(unittest.TestCase):
         def _breast_l_weight(row: int) -> float:
             return _breast_weight(row, breast_l_h)
 
-        # Inside the capsule & pure chest -> exactly one 100% breast spring-bone influence
+        # Verify `phys_breast_l_rt -> phys_breast_l -> phys_breast_l_2` is collinear (not inverted!)
+        p_rt = np.array(extra_by_name["phys_breast_l_rt"].world_pos)
+        p_b1 = np.array(extra_by_name["phys_breast_l"].world_pos)
+        p_b2 = np.array(extra_by_name["phys_breast_l_2"].world_pos)
+        v0 = (p_b1 - p_rt) / np.linalg.norm(p_b1 - p_rt)
+        v1 = (p_b2 - p_b1) / np.linalg.norm(p_b2 - p_b1)
+        self.assertGreater(float(v0 @ v1), 0.999)
+
+        # Inside the capsule & pure chest -> locked uniformly to the cup-apex spring blend (0.90 total)
+        # with identical weights across every vertex so the rigid piece moves 1:1 with the cup tip.
         for row in (0, 1):
-            self.assertAlmostEqual(_breast_l_weight(row), 1.0, places=6)
-            self.assertAlmostEqual(_breast_weight(row, breast_l2_h), 0.0, places=6)
+            w_b1 = _breast_l_weight(row)
+            w_b2 = _breast_weight(row, breast_l2_h)
+            self.assertAlmostEqual(w_b1 + w_b2, float(cfg.rig.breast_physics_weight), delta=0.002)
+            self.assertAlmostEqual(w_b2, float(cfg.rig.breast_physics_weight) * 0.24, delta=0.002)
+        np.testing.assert_allclose(out_w[0], out_w[1], atol=1e-6)
         # Pure-chest vertex far outside the capsule keeps the smooth spatial blend, never the rigid lock
-        self.assertLess(_breast_l_weight(3), 0.999)
+        self.assertLess(_breast_l_weight(3) + _breast_weight(3, breast_l2_h), 0.899)
         # Soft-blended (non-pure-chest) vertex inside the capsule is left alone by the rigid lock
-        self.assertLess(_breast_l_weight(2), 0.999)
+        self.assertLess(_breast_l_weight(2) + _breast_weight(2, breast_l2_h), 0.899)
 
     def test_translucent_material_synthesis_and_cutout_decal_preservation(self) -> None:
         from PIL import Image
