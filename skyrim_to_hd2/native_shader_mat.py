@@ -35,6 +35,8 @@ TYPE_RENDER_CONFIG = 0x27862FE24795319C
 
 CARRIER_MATERIAL_FILE_ID = 0x26F45179D9FCE2B7
 CARRIER_SOURCE_ARCHIVE = "9ba626afa44a3aa3"
+OPAQUE_EMISSIVE_CARRIER_FILE_ID = 0x8798DA02F15CEB89
+OPAQUE_EMISSIVE_CARRIER_ARCHIVE = "9ba626afa44a3aa3"
 RENDER_CONFIG_FILE_ID = 0xEE6B1BA7E22D71ED
 
 # Prerequisite custom queue names inserted into render_config
@@ -549,6 +551,225 @@ def _src_reg_w_broadcast(op_type: int, reg_idx: int) -> list[int]:
     return [op0, reg_idx]
 
 
+def _src_reg_swizzle(
+    op_type: int,
+    reg_idx: int,
+    s0: int = 0,
+    s1: int = 1,
+    s2: int = 2,
+    s3: int = 3,
+) -> list[int]:
+    """2-dword SM5.0 source operand `rN.<s0><s1><s2><s3>` (component ids: x=0, y=1, z=2, w=3)."""
+    swz = (s0 & 3) | ((s1 & 3) << 2) | ((s2 & 3) << 4) | ((s3 & 3) << 6)
+    op0 = 2 | (1 << 2) | (swz << 4) | (op_type << 12) | (1 << 20)
+    return [op0, reg_idx]
+
+
+def _src_cb_reg_w(cb_slot: int, cb_vec: int) -> list[int]:
+    """3-dword SM5.0 source operand `cb{cb_slot}[{cb_vec}].wwww`."""
+    op0 = 2 | (1 << 2) | (0xFF << 4) | (8 << 12) | (2 << 20)
+    return [op0, cb_slot, cb_vec]
+
+
+def _imm_tokens(values: tuple[float, ...]) -> list[int]:
+    """SM5.0 IMM32 operand tokens for 1..4 float components (padded to 4 dwords)."""
+    vals = list(values)[:4] or [0.0]
+    num_comp = len(vals) - 1  # SM5 encodes `num_comp` as components-1
+    op0 = 2 | (0 << 2) | (0 << 4) | (_OP_TYPE_IMM32 << 12) | (num_comp & 0x3)
+    if num_comp == 0:
+        return [op0, struct.unpack("<I", struct.pack("<f", float(vals[0])))[0]]
+    packed = [struct.unpack("<I", struct.pack("<f", float(v)))[0] for v in vals]
+    while len(packed) < 4:
+        packed.append(0)
+    return [op0] + packed
+
+
+def _find_sample_span(
+    tokens: list[int],
+    spans: list[tuple[int, int]],
+    res_reg: int,
+) -> tuple[int, int] | None:
+    """Locate a `sample`/`sample_l` instruction reading resource register `res_reg`.
+
+    Prefers an instruction whose destination write-mask covers all of `.xyz` so the sampled
+    emissive texel is a full RGB triple rather than a single-channel auxiliary fetch.
+    """
+    fallback: tuple[int, int] | None = None
+    for s, e in spans:
+        if (tokens[s] & 0x7FF) != 0x45:  # D3D11_SB_OPCODE_SAMPLE
+            continue
+        dwords = tokens[s:e]
+        hit = False
+        for k in range(len(dwords) - 1):
+            if ((dwords[k] >> 12) & 0xFF) == 7 and dwords[k + 1] == res_reg:  # RESOURCE operand
+                hit = True
+                break
+        if not hit:
+            continue
+        if fallback is None:
+            fallback = (s, e)
+        for k in range(1, len(dwords) - 1):
+            if (
+                ((dwords[k] >> 12) & 0xFF) == _OP_TYPE_TEMP
+                and ((dwords[k] >> 20) & 0x3) == 1
+                and ((dwords[k] >> 4) & 0xF) == 0x7
+            ):
+                return (s, e)
+    return fallback
+
+
+def _retarget_sample_dst(dwords: list[int], new_temp: int) -> list[int]:
+    """Copy a sampled instruction, redirecting its TEMP destination to `new_temp` (`.xyz`)."""
+    out = list(dwords)
+    for k in range(1, len(out) - 1):
+        if ((out[k] >> 12) & 0xFF) == _OP_TYPE_TEMP and ((out[k] >> 20) & 0x3) == 1:
+            out[k] = (out[k] & ~(0xF << 4)) | (0x7 << 4)  # force `.xyz` write mask
+            out[k + 1] = new_temp
+            return out
+    return out
+
+
+# Carrier register layouts already verified in-game for the emissive slot-3 texture
+# (`__tex_ultra_multicolor`, usage hash `0xd9a8ed0b`) and UV0:
+#   latex `0x26f45179d9fce2b7`: World `t20/s9` + `v7.xy` + `cb0[43].w`;
+#                               LOD   `t19/s8` + `v7.xy` + `cb0[43].w`;
+#                               UI31  `t19/s8` + `v3.xy` + `cb0[43].w`;
+#                               Thumb has no `global_viewport` (`CB0[36]`) -> static peak `t = 0`.
+#   opaque `0x8798da02f15ceb89`: gbuffer_emissive `t16/s3` + `v3.xy` + `cb0[43].w`;
+#                                ui_3d/thumbnail `t19/s7` + `v3.xy` + `cb0[43].w`.
+_LATEX_ANIM_BINDINGS: dict[str, tuple[int | None, int | None, bool]] = {
+    "world": (20, 7, True),
+    "lod": (19, 7, True),
+    "ui": (19, 3, True),
+    "thumb": (None, None, False),
+}
+_OPAQUE_ANIM_BINDINGS: dict[str, tuple[int | None, int | None, bool]] = {
+    "world": (16, 3, True),
+    "ui": (19, 3, True),
+    "thumb": (19, 3, False),
+}
+
+
+def _make_anim_inputs_instr(
+    tokens: list[int],
+    spans: list[tuple[int, int]],
+    variant_kind: str,
+    temp_base: int,
+    family: str = "latex",
+) -> list[int]:
+    """Fill the helper's extra `em_rgb` (v5) and `uv_time` (v6) input aliases.
+
+    The emissive texel is fetched by cloning the carrier's own `sample` instruction (so the exact
+    resource/sampler pair, LOD controls and swizzles stay byte-identical) and only retargeting its
+    destination temp. Variants without a bound emissive texture or without `global_viewport`
+    fall back to `l(1, 1, 1)` / `t = 0.0`, which yields the static brightest wave crest.
+    """
+    table = _OPAQUE_ANIM_BINDINGS if family == "opaque" else _LATEX_ANIM_BINDINGS
+    if variant_kind not in table:
+        raise ValueError(f"Unknown anim carrier variant: {variant_kind}")
+    em_res, uv_reg, has_time = table[variant_kind]
+
+    out: list[int] = []
+    span = _find_sample_span(tokens, spans, em_res) if em_res is not None else None
+    if span is not None:
+        out += _retarget_sample_dst(tokens[span[0] : span[1]], temp_base + 5)
+    else:
+        out += _make_mov_instr(temp_base + 5, 0x7, _imm_tokens((1.0, 1.0, 1.0)))
+    if uv_reg is not None:
+        out += _make_mov_instr(temp_base + 6, 0x3, _src_reg_swizzle(_OP_TYPE_INPUT, uv_reg, 0, 1, 0, 0))
+        if has_time:
+            out += _make_mov_instr(temp_base + 6, 0x4, _src_cb_reg_w(0, 43))
+        else:
+            out += _make_mov_instr(temp_base + 6, 0x4, _imm_tokens((0.0,)))
+    else:
+        out += _make_mov_instr(temp_base + 6, 0xF, _imm_tokens((0.0, 0.0, 0.0, 0.0)))
+    return out
+
+
+# ── Realtime Emissive Animation (breathing pulse + flowing wave) ─────────────
+_EMISSIVE_ANIM_MODES = ("none", "pulse", "wave", "pulse_wave")
+
+
+@dataclass(frozen=True)
+class EmissiveAnimParams:
+    """Parameters baked into the realtime self-emissive animation HLSL.
+
+    The waveform is evaluated per-pixel from `global_viewport.time` (`cb0[43].w`) and the
+    interpolated UV0, so the effect runs entirely on the GPU with zero CPU per-frame cost.
+    Thumbnail/static cards pass `t = 0.0`, which lands exactly on the brightest wave crest.
+    """
+
+    mode: str = "pulse_wave"
+    pulse_speed: float = 2.2  # rad/s breathing frequency
+    pulse_min: float = 0.28  # Breathing floor as a fraction of full emissive [0..1]
+    wave_speed: float = 0.75  # cycles/s flowing wave speed
+    wave_freq: float = 4.5  # Spatial ripple frequency along `wave_dir`
+    wave_dir: tuple[float, float] = (0.25, 1.0)  # UV-space wave direction
+    wave_strength: float = 0.65  # Flowing wave blend strength [0..1]
+    emissive_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)  # Multiplied into the sampled emissive texel
+    emissive_intensity: float = 0.0  # Additive HDR scale (0.0 keeps the carrier's own emissive untouched)
+    has_emissive_tex: bool = True  # False -> treat the emissive texel as `l(1, 1, 1)`
+    cutout_threshold: float = 0.0  # > 0 discards alpha below this threshold (sharp decal silhouette)
+
+    def normalized_mode(self) -> str:
+        mode = str(self.mode or "none").strip().lower()
+        return mode if mode in _EMISSIVE_ANIM_MODES else "pulse_wave"
+
+    def animated(self) -> bool:
+        return self.normalized_mode() != "none"
+
+    def cache_key(self) -> tuple[Any, ...]:
+        return (
+            self.normalized_mode(),
+            round(float(self.pulse_speed), 4),
+            round(float(self.pulse_min), 4),
+            round(float(self.wave_speed), 4),
+            round(float(self.wave_freq), 4),
+            round(float(self.wave_dir[0]), 4) if len(self.wave_dir) > 0 else 0.25,
+            round(float(self.wave_dir[1]), 4) if len(self.wave_dir) > 1 else 1.0,
+            round(float(self.wave_strength), 4),
+            tuple(round(float(c), 4) for c in self.emissive_rgb),
+            round(float(self.emissive_intensity), 4),
+            bool(self.has_emissive_tex),
+            round(float(self.cutout_threshold), 4),
+        )
+
+
+def _build_anim_mod_hlsl_expr(
+    anim: EmissiveAnimParams,
+    t_expr: str = "t",
+    uv_expr: str = "uv",
+) -> str:
+    """Generate the SM5.0 HLSL multiplier expression for one emissive animation mode.
+
+    `pulse`      : pure radial breathing (`breath * 1.15`)
+    `wave`       : flowing UV ripple (`lerp(pulse_min, 1.35, band)`)
+    `pulse_wave` : breathing carrier modulated by the flowing ripple
+    """
+    mode = anim.normalized_mode()
+    if mode == "none":
+        return "1.0"
+    pmin = max(0.0, min(1.0, float(anim.pulse_min)))
+    pulse_speed = max(1e-4, float(anim.pulse_speed))
+    wave_speed = max(1e-4, float(anim.wave_speed))
+    wave_freq = max(0.0, float(anim.wave_freq))
+    strength = max(0.0, min(1.0, float(anim.wave_strength)))
+    dir_x = float(anim.wave_dir[0]) if len(anim.wave_dir) > 0 else 0.25
+    dir_y = float(anim.wave_dir[1]) if len(anim.wave_dir) > 1 else 1.0
+
+    breath = f"lerp({pmin:.6f}, 1.0, 0.5 + 0.5 * sin({t_expr} * {pulse_speed:.6f}))"
+    if mode == "pulse":
+        return f"({breath} * 1.15)"
+    phase = (
+        f"(dot({uv_expr}, float2({dir_x:.6f}, {dir_y:.6f})) * {wave_freq:.6f}"
+        f" - {t_expr} * {wave_speed:.6f} * 6.2831853)"
+    )
+    band = f"pow(0.5 + 0.5 * cos({phase}), 3.0)"
+    if mode == "wave":
+        return f"lerp({pmin:.6f}, 1.35, {band})"
+    return f"({breath} * lerp(0.70, 1.45, {band} * {strength:.6f}))"
+
+
 # ── Parameterized Latex HLSL Exit Shader ─────────────────────────────────────
 @dataclass(frozen=True)
 class LatexShaderParams:
@@ -565,6 +786,17 @@ class LatexShaderParams:
     rim_power: float = 3.2
     double_sided: bool = True
     use_prereq_queues: bool = True
+    # Realtime emissive animation (None keeps the legacy pure-latex behaviour byte-for-byte).
+    emissive_anim: EmissiveAnimParams | None = None
+    # > 0 turns the material into a depth-writing cutout decal (back lettering / tech decals):
+    # alpha below the threshold is discarded and every surviving pixel becomes fully opaque.
+    cutout_alpha_threshold: float = 0.0
+
+    def wants_anim_inputs(self) -> bool:
+        """True when the compiled helper needs the `em_rgb` + `uv_time` extra inputs."""
+        if float(self.cutout_alpha_threshold) > 0.0:
+            return True
+        return self.emissive_anim is not None and self.emissive_anim.animated()
 
     def cache_key(self) -> tuple[Any, ...]:
         return (
@@ -579,6 +811,8 @@ class LatexShaderParams:
             round(self.rim_power, 4),
             bool(self.double_sided),
             bool(self.use_prereq_queues),
+            self.emissive_anim.cache_key() if self.emissive_anim is not None else None,
+            round(float(self.cutout_alpha_threshold), 4),
         )
 
 
@@ -596,6 +830,11 @@ def _build_latex_exit_hlsl(params: LatexShaderParams, has_ndv_direct: bool = Fal
     Outputs:
       o0.xyz = premultiplied radiance (`lit * alpha_or_spec + clearcoat + rim`)
       o0.w   = effective edge-fresnel alpha
+
+    When `params.wants_anim_inputs()` is true two extra inputs are appended (filled by the
+    splice preamble from the carrier's already-declared registers):
+      v5.xyz = emissive texel sampled from texture slot 3 (`__tex_ultra_multicolor`, t20/t19)
+      v6.xyz = (UV0.xy, global_viewport.time, 0)
     """
     ndv_expr = (
         "saturate(v1.x)"
@@ -616,6 +855,44 @@ def _build_latex_exit_hlsl(params: LatexShaderParams, has_ndv_direct: bool = Fal
     float coat_ndl = saturate(abs(dot(Nn, Ln)));
     """
     )
+
+    want_anim = params.wants_anim_inputs()
+    cutout = max(0.0, min(1.0, float(params.cutout_alpha_threshold)))
+    anim = params.emissive_anim
+
+    extra_params = (
+        ",\n    float3 em_rgb : TEXCOORD5,\n    float3 uv_t   : TEXCOORD6"
+        if want_anim
+        else ""
+    )
+    # `clip()` compiles to a branchless `discard_nz`, which `_remap_compiled_helper_body` can remap
+    # (opcode 0x0D is not a declaration opcode and its TEMP operand is rewritten like any other).
+    cutout_clip = f"    clip(alpha_tex - {cutout:.6f});\n" if cutout > 0.0 else ""
+
+    em_block = ""
+    em_add = ""
+    em_alpha_lift = ""
+    if anim is not None and anim.animated():
+        mod_expr = _build_anim_mod_hlsl_expr(anim, t_expr="atime", uv_expr="auv")
+        em_src = "em_rgb" if anim.has_emissive_tex else "float3(1.0, 1.0, 1.0)"
+        er, eg, eb = (float(anim.emissive_rgb[0]), float(anim.emissive_rgb[1]), float(anim.emissive_rgb[2]))
+        ei = max(0.0, float(anim.emissive_intensity))
+        em_block = (
+            f"\n    float2 auv = uv_t.xy;\n"
+            f"    float atime = uv_t.z;\n"
+            f"    float anim_mod = {mod_expr};\n"
+            f"    float3 em_glow = {em_src} * float3({er:.6f}, {eg:.6f}, {eb:.6f})"
+            f" * {ei:.6f} * anim_mod * hole_mask;\n"
+        )
+        # Premultiplied additive glow; never attenuated by the translucent `base_alpha`.
+        em_add = "                   + em_glow\n"
+        if cutout <= 0.0:
+            em_alpha_lift = (
+                "    alpha_eff = max(alpha_eff, saturate(max(em_glow.x, max(em_glow.y, em_glow.z)) * 0.85));\n"
+            )
+
+    cutout_alpha = "    alpha_eff = 1.0;\n" if cutout > 0.0 else ""
+
     return f"""
 struct PSIn {{
     float4 lit_alpha : TEXCOORD0;
@@ -630,12 +907,12 @@ float4 main(
     float3 v1 : TEXCOORD1,
     float3 v2 : TEXCOORD2,
     float3 v3 : TEXCOORD3,
-    float3 v4 : TEXCOORD4
+    float3 v4 : TEXCOORD4{extra_params}
 ) : SV_TARGET {{
     float3 lit_color = max(lit_alpha.xyz, float3(0.0, 0.0, 0.0));
     float alpha_tex = saturate(lit_alpha.w);
     float hole_mask = saturate(alpha_tex * 16.0);
-
+{cutout_clip}
     float3 Nn = (dot(v1, v1) > 1e-6) ? normalize(v1) : float3(0.0, 0.0, 1.0);
     float3 Vn = (dot(v2, v2) > 1e-6) ? normalize(v2) : float3(0.0, 0.0, 1.0);
     float ndv = {ndv_expr};
@@ -646,7 +923,7 @@ float4 main(
     float edge_a = saturate({max(0.0, min(1.0, params.edge_alpha)):.6f});
     float alpha_eff = lerp(alpha_base, max(alpha_base, edge_a), saturate(f_edge * {max(0.0, params.fresnel_strength):.6f}));
     alpha_eff *= hole_mask;
-
+{cutout_alpha}{em_block}{em_alpha_lift}
     float lum = dot(lit_color, float3(0.2126, 0.7152, 0.0722));
     {coat_expr}
     float r2 = max(0.012, {max(0.04, min(0.95, params.clearcoat_roughness)):.6f} * {max(0.04, min(0.95, params.clearcoat_roughness)):.6f});
@@ -661,7 +938,8 @@ float4 main(
 
     float3 out_rgb = lit_color * lerp(alpha_eff, 1.0, spec_preserve)
                    + coat_spec
-                   + float3(rim_s, rim_s, rim_s);
+                   + float3(rim_s, rim_s, rim_s)
+{em_add}                   ;
     out_rgb *= hole_mask;
     out_rgb = clamp(out_rgb, float3(0.0, 0.0, 0.0), float3(65504.0, 65504.0, 65504.0));
     return float4(out_rgb, alpha_eff);
@@ -669,7 +947,12 @@ float4 main(
 """
 
 
-def _splice_world_or_lod_ps(dxbc: bytes, helper_dxbc: bytes, variant_kind: str) -> bytes:
+def _splice_world_or_lod_ps(
+    dxbc: bytes,
+    helper_dxbc: bytes,
+    variant_kind: str,
+    params: LatexShaderParams | None = None,
+) -> bytes:
     """Splice premultiplied HLSL latex exit into World (`W*`) or LOD (`LOD*`) PS DXBC.
 
     Original shader computes lit HDR PBR + alpha in `r1.xyzw` right before WBOIT output:
@@ -714,7 +997,10 @@ def _splice_world_or_lod_ps(dxbc: bytes, helper_dxbc: bytes, variant_kind: str) 
         raise ValueError(f"Unknown world/lod kind: {variant_kind}")
 
     temp_base = orig_temps
-    out_temp = temp_base + 5
+    want_anim = bool(params is not None and params.wants_anim_inputs())
+    # Inputs occupy `temp_base + 0..6` (v0..v6) when animation is compiled in, so the helper
+    # output temp must move above them; scratch always starts at `temp_base + 8`.
+    out_temp = temp_base + 7 if want_anim else temp_base + 5
     # Map helper body with scratch starting after `out_temp` (`temp_base + 8`)
     body_toks, max_temp = _remap_compiled_helper_body(helper_dxbc, temp_base, out_temp)
 
@@ -725,6 +1011,8 @@ def _splice_world_or_lod_ps(dxbc: bytes, helper_dxbc: bytes, variant_kind: str) 
     preamble += _make_mov_instr(temp_base + 2, 0xF, _src_reg_xyz(_OP_TYPE_TEMP, v_reg))
     preamble += _make_mov_instr(temp_base + 3, 0xF, _src_cb_reg_xyz(2, 0))
     preamble += _make_mov_instr(temp_base + 4, 0xF, _src_cb_reg_xyz(3, 0))
+    if want_anim:
+        preamble += _make_anim_inputs_instr(tokens, spans, variant_kind, temp_base, "latex")
 
     # Epilogue: output premultiplied RGBA to o0 (`ret` terminates shader)
     epilogue = _make_mov_out_from_temp(0, out_temp, mask=0xF) + [(_OP_RET | (1 << 24))]
@@ -741,7 +1029,12 @@ def _splice_world_or_lod_ps(dxbc: bytes, helper_dxbc: bytes, variant_kind: str) 
     return rebuild_dxbc_chunks(new_chunks)
 
 
-def _splice_thumb_or_ui_ps(dxbc: bytes, helper_dxbc: bytes, variant_kind: str) -> bytes:
+def _splice_thumb_or_ui_ps(
+    dxbc: bytes,
+    helper_dxbc: bytes,
+    variant_kind: str,
+    params: LatexShaderParams | None = None,
+) -> bytes:
     """Splice premultiplied HLSL latex exit into Thumbnail (`thumb`) or Armory (`ui`) PS DXBC.
 
     Thumb (`b=26..30, p=4`):
@@ -812,7 +1105,8 @@ def _splice_thumb_or_ui_ps(dxbc: bytes, helper_dxbc: bytes, variant_kind: str) -
         raise ValueError(f"Unknown thumb/ui kind: {variant_kind}")
 
     temp_base = orig_temps
-    out_temp = temp_base + 5
+    want_anim = bool(params is not None and params.wants_anim_inputs())
+    out_temp = temp_base + 7 if want_anim else temp_base + 5
     body_toks, max_temp = _remap_compiled_helper_body(helper_dxbc, temp_base, out_temp)
 
     # Also grab any sample instruction between div_sat and ret (UI's `sample r27.x, v3.xy, t20, s7`)
@@ -841,6 +1135,8 @@ def _splice_thumb_or_ui_ps(dxbc: bytes, helper_dxbc: bytes, variant_kind: str) -
         preamble += _make_mov_instr(temp_base + 2, 0xF, v_src)
     preamble += _make_mov_instr(temp_base + 3, 0xF, l_src)
     preamble += _make_mov_instr(temp_base + 4, 0xF, lcol_src)
+    if want_anim:
+        preamble += _make_anim_inputs_instr(tokens, spans, variant_kind, temp_base, "latex")
 
     # Copy `r{out_temp}.xyz` (which already contains premultiplied+coated HDR!) back into `r0.xyz` for tonemapping!
     # Wait: tonemap(premultiplied_hdr) keeps highlights bright while darkening diffuse cleanly into LDR output_rt!
@@ -886,9 +1182,9 @@ def splice_latex_ps(orig_dxbc: bytes, variant_kind: str, params: LatexShaderPara
     helper_dxbc = compile_hlsl(hlsl_src, entry="main", target="ps_5_0")
 
     if variant_kind in ("world", "lod"):
-        out_dxbc = _splice_world_or_lod_ps(orig_dxbc, helper_dxbc, variant_kind)
+        out_dxbc = _splice_world_or_lod_ps(orig_dxbc, helper_dxbc, variant_kind, params)
     elif variant_kind in ("thumb", "ui"):
-        out_dxbc = _splice_thumb_or_ui_ps(orig_dxbc, helper_dxbc, variant_kind)
+        out_dxbc = _splice_thumb_or_ui_ps(orig_dxbc, helper_dxbc, variant_kind, params)
     else:
         raise ValueError(f"Unsupported shader variant_kind: {variant_kind}")
 
@@ -1260,24 +1556,28 @@ def build_translucent_prerequisite_zip(
     return output_zip
 
 
-# ── Vanilla Carrier `0x26f45179d9fce2b7` Loader & GPU Stream Patcher ─────────
-def load_carrier_material(
+# ── Vanilla Carriers (`0x26f45179` & `0x8798da02`) Loader & GPU Stream Patchers ─
+def _load_material_carrier_pair(
+    material_file_id: int,
+    source_archive: str,
+    preferred_patch_suffix: str,
     game_data_dir: Path | None = None,
     cache_dir: Path | None = None,
 ) -> tuple[bytes, bytes]:
-    """Load vanilla Stingray transparent PBR carrier `0x26f45179d9fce2b7` `(toc, gpu)`."""
+    """Load `(toc, gpu_resources)` for a vanilla compiled Stingray carrier material."""
     if cache_dir is not None:
-        tpath = cache_dir / f"material_0x{CARRIER_MATERIAL_FILE_ID:016x}.toc"
-        gpath = cache_dir / f"material_0x{CARRIER_MATERIAL_FILE_ID:016x}.gpu_resources"
+        tpath = cache_dir / f"material_0x{material_file_id:016x}.toc"
+        gpath = cache_dir / f"material_0x{material_file_id:016x}.gpu_resources"
         if tpath.is_file() and gpath.is_file() and tpath.stat().st_size > 500 and gpath.stat().st_size > 10000:
             return tpath.read_bytes(), gpath.read_bytes()
 
     if game_data_dir is None:
-        raise FileNotFoundError("game_data_dir required when carrier 0x26f45179d9fce2b7 is not cached")
+        raise FileNotFoundError(
+            f"game_data_dir required when carrier 0x{material_file_id:016x} is not cached"
+        )
 
-    patches = sorted(game_data_dir.glob(f"{CARRIER_SOURCE_ARCHIVE}.patch_*"))
-    # Prefer patch_55 first where carrier normally lives
-    patches.sort(key=lambda p: (0 if p.name.endswith(".patch_55") else 1, p.name))
+    patches = sorted(game_data_dir.glob(f"{source_archive}.patch_*"))
+    patches.sort(key=lambda p: (0 if p.name.endswith(preferred_patch_suffix) else 1, p.name))
     for p in patches:
         if p.name.endswith((".gpu_resources", ".stream")):
             continue
@@ -1286,15 +1586,43 @@ def load_carrier_material(
         except Exception:
             continue
         for e in entries:
-            if e.file_id == CARRIER_MATERIAL_FILE_ID and e.type_id == TYPE_MATERIAL:
+            if e.file_id == material_file_id and e.type_id == TYPE_MATERIAL:
                 if cache_dir is not None:
                     cache_dir.mkdir(parents=True, exist_ok=True)
-                    (cache_dir / f"material_0x{CARRIER_MATERIAL_FILE_ID:016x}.toc").write_bytes(e.toc_data)
-                    (cache_dir / f"material_0x{CARRIER_MATERIAL_FILE_ID:016x}.gpu_resources").write_bytes(e.gpu_data)
+                    (cache_dir / f"material_0x{material_file_id:016x}.toc").write_bytes(e.toc_data)
+                    (cache_dir / f"material_0x{material_file_id:016x}.gpu_resources").write_bytes(e.gpu_data)
                 return e.toc_data, e.gpu_data
 
     raise FileNotFoundError(
-        f"Carrier material 0x{CARRIER_MATERIAL_FILE_ID:016x} not found in {game_data_dir}\\{CARRIER_SOURCE_ARCHIVE}.patch_*"
+        f"Carrier material 0x{material_file_id:016x} not found in {game_data_dir}\\{source_archive}.patch_*"
+    )
+
+
+def load_carrier_material(
+    game_data_dir: Path | None = None,
+    cache_dir: Path | None = None,
+) -> tuple[bytes, bytes]:
+    """Load vanilla Stingray transparent PBR carrier `0x26f45179d9fce2b7` `(toc, gpu)`."""
+    return _load_material_carrier_pair(
+        CARRIER_MATERIAL_FILE_ID,
+        CARRIER_SOURCE_ARCHIVE,
+        ".patch_55",
+        game_data_dir=game_data_dir,
+        cache_dir=cache_dir,
+    )
+
+
+def load_opaque_emissive_carrier(
+    game_data_dir: Path | None = None,
+    cache_dir: Path | None = None,
+) -> tuple[bytes, bytes]:
+    """Load vanilla Stingray opaque PBR+Emissive carrier `0x8798da02f15ceb89` `(toc, gpu)`."""
+    return _load_material_carrier_pair(
+        OPAQUE_EMISSIVE_CARRIER_FILE_ID,
+        OPAQUE_EMISSIVE_CARRIER_ARCHIVE,
+        ".patch_93",
+        game_data_dir=game_data_dir,
+        cache_dir=cache_dir,
     )
 
 
@@ -1544,7 +1872,174 @@ def patch_carrier_toc_and_gpu(
     desired_states = {
         1: 1 if params.double_sided else 3,  # D3D11 CullMode: 1=NONE, 3=BACK (state 10 is DepthEnable!)
         10: 1,   # DepthEnable = TRUE
-        11: 0,   # DepthWriteMask = ZERO
+        11: 1 if float(params.cutout_alpha_threshold) > 0.0 else 0,  # Cutout decals write depth to occlude inner PVC layers
+        13: 0,   # StencilEnable = FALSE (disable WBOIT GBuffer 0x78 EQUAL stencil for single-RT)
+        14: 255, # StencilReadMask = 0xFF
+        15: 255, # StencilWriteMask = 0xFF
+        18: 1,   # FrontFace.StencilFunc = NEVER (matches vanilla single-RT UI3D/Thumb)
+        24: 1,   # Single-RT pass flag (matches UI3D/Thumb, clears WBOIT 0)
+        29: 0,   # IndependentBlendEnable = FALSE (single-RT)
+        30: 1,   # RT0.BlendEnable = TRUE
+        31: 0,   # RT1.BlendEnable = FALSE (disable WBOIT RT1)
+        32: 0,   # RT2.BlendEnable = FALSE (disable WBOIT RT2)
+        38: 2,   # RT0.SrcBlend = ONE (premultiplied!)
+        46: 6,   # RT0.DestBlend = INV_SRC_ALPHA
+        54: 1,   # RT0.BlendOp = ADD
+        70: 2,   # RT0.SrcBlendAlpha = ONE
+        78: 6,   # RT0.DestBlendAlpha = INV_SRC_ALPHA
+        86: 1,   # RT0.BlendOpAlpha = ADD
+        94: 15,  # WriteMask = RGBA
+    }
+
+def _patch_carrier_toc_slots(
+    new_toc: bytearray,
+    tex_ids: dict[int, int],
+    new_gpu_len: int,
+) -> bytes:
+    """Resolve `usage_hash` table (`toc+136`) and write slots `0..5` plus `gpu_data_size`."""
+    slot_usage_hashes = {
+        0: 0xE67AC0C7,  # Albedo (`__tex_ultra_albedo` / `__tex_albedo_emissive`)
+        1: 0xFE1B13E1,  # RMO (`__tex_ultra_rmo` / `__tex_illuminate_data`)
+        2: 0x6DAF643A,  # Normal (`__tex_ultra_nsv` / `__tex_nar`)
+        3: 0xD9A8ED0B,  # Emissive (`__tex_ultra_multicolor`)
+        4: 0x89BBCEC2,  # Cutout (`__tex_lens_cutout_texture`)
+        5: 0x2738FFEA,  # Alpha (`__tex_ultra_alpha`)
+    }
+    tex_cnt = struct.unpack_from("<I", new_toc, 64)[0] if len(new_toc) >= 136 else 0
+    if tex_cnt > 0 and 136 + tex_cnt * 12 <= len(new_toc):
+        usages = struct.unpack_from(f"<{tex_cnt}I", new_toc, 136)
+        tex_ids_off = 136 + tex_cnt * 4
+        usage_to_idx = {u: idx for idx, u in enumerate(usages)}
+        for slot_idx, tex_fid in tex_ids.items():
+            if slot_idx not in slot_usage_hashes:
+                raise ValueError(f"Texture slot index out of range 0..5: {slot_idx}")
+            uhash = slot_usage_hashes[slot_idx]
+            if uhash not in usage_to_idx:
+                raise ValueError(f"Carrier TOC missing texture usage hash 0x{uhash:08x} for slot {slot_idx}")
+            struct.pack_into("<Q", new_toc, tex_ids_off + usage_to_idx[uhash] * 8, tex_fid)
+    else:
+        for slot_idx, tex_fid in tex_ids.items():
+            if not (0 <= slot_idx <= 5):
+                raise ValueError(f"Texture slot index out of range 0..5: {slot_idx}")
+            struct.pack_into("<Q", new_toc, 184 + slot_idx * 8, tex_fid)
+    struct.pack_into("<I", new_toc, 16, new_gpu_len)
+    return bytes(new_toc)
+
+
+def _rebuild_gpu_stream(
+    out: bytearray,
+    prog_off: int,
+    blocks: list[list[_ParsedProgram]],
+    splice_fn: Any,
+    desired_states_fn: Any,
+) -> bytes:
+    """Re-serialize all GPU program blocks with strict `align4`/`align8` offsets and validate."""
+    for bi, block in enumerate(blocks):
+        _pad_to(out, 8)
+        hdrs_at = len(out)
+        for prog in block:
+            out.extend(prog.header)
+
+        for pi, prog in enumerate(block):
+            hdr_at = hdrs_at + pi * 544
+            desired_states = desired_states_fn(bi, pi)
+            if desired_states:
+                n_states = struct.unpack_from("<I", prog.header, 8)[0]
+                for si in range(n_states):
+                    so = si * 16
+                    sk, _sv = struct.unpack_from("<2q", prog.states, so)
+                    if sk in desired_states:
+                        struct.pack_into("<q", prog.states, so + 8, desired_states[sk])
+
+            _pad_to(out, 8)
+            out.extend(prog.states)
+            _pad_to(out, 8)
+            out.extend(prog.attrs)
+            for samp in prog.samplers:
+                _pad_to(out, 8)
+                out.extend(samp)
+            _pad_to(out, 8)
+
+            for st_idx, st in enumerate(prog.stages):
+                blob = st.blob
+                st_name = st.name
+                if st_idx == 4 and blob:
+                    new_blob = splice_fn(bi, pi, blob)
+                    if new_blob is not None:
+                        blob = new_blob
+                        st_name = ((murmur64a(blob, 0) >> 32) & 0xFFFFFFFF) or 1
+                        struct.pack_into("<2I", out, hdr_at + 32 + st_idx * 80 + 8, len(blob), st_name)
+                out.extend(blob)
+                _pad_to(out, 4)
+                out.extend(struct.pack("<I", st_name))
+                _pad_to(out, 8)
+                for meta_bytes in st.meta:
+                    out.extend(meta_bytes)
+                    _pad_to(out, 8)
+
+            out.extend(prog.vertex)
+
+    _pad_to(out, 8)
+    struct.pack_into("<I", out, 8, len(out) - 8)
+    struct.pack_into("<I", out, 24, len(out) - prog_off - 8)
+    new_gpu = bytes(out)
+    verify_gpu_program_layout(new_gpu)
+    return new_gpu
+
+
+def patch_carrier_toc_and_gpu(
+    carrier_toc: bytes,
+    carrier_gpu: bytes,
+    tex_ids: dict[int, int],
+    params: LatexShaderParams,
+    material_id: int | None = None,
+) -> tuple[bytes, bytes]:
+    """Patch `0x26f45179d9fce2b7` TOC texture slots + GPU pass queues, blend/depth states, and PS shaders.
+
+    Rebuilds all GPU program blocks using Stingray's exact `align4`/`align8` cursor layout
+    so modified DXBC payloads never misalign stage markers or subsequent block headers.
+
+    `tex_ids` maps slot index (`0..5`) -> 64-bit HD2 texture `FileID`:
+      - 0: Albedo (`0xe67ac0c7`)
+      - 1: RMO (`0xfe1b13e1`)
+      - 2: Normal/NAR (`0x6daf643a`)
+      - 3: Emissive (`0xd9a8ed0b`)
+      - 4: Aux/Detail (`0x89bbcec2`, optional)
+      - 5: Alpha (`0x2738ffea`)
+    """
+    prog_off, table_off, blocks, _tail = _parse_and_verify_gpu_blocks(carrier_gpu)
+    if len(blocks) < 36:
+        raise ValueError(f"Expected >=36 shader block groups in carrier GPU, got {len(blocks)}")
+
+    # 1. Re-route pass queue hashes in `gpu_prefix` (`m64hi`)
+    w_q = QUEUE_WORLD_PREREQ if params.use_prereq_queues else QUEUE_WORLD_FALLBACK
+    u_q = QUEUE_UI_PREREQ if params.use_prereq_queues else QUEUE_UI_FALLBACK
+    t_q = QUEUE_THUMB_PREREQ if params.use_prereq_queues else QUEUE_THUMB_FALLBACK
+
+    route_map = [
+        (pass_hash32("hdr_transparent"), pass_hash32(w_q)),
+        (pass_hash32("ui_3d_pre"), pass_hash32(u_q)),
+        (pass_hash32("thumbnail_ui_3d_pre"), pass_hash32(t_q)),
+    ]
+
+    out = bytearray(carrier_gpu[: table_off + len(blocks) * 16])
+    for old_h, new_h in route_map:
+        old_b = struct.pack("<I", old_h)
+        new_b = struct.pack("<I", new_h)
+        idx = 48
+        while idx <= prog_off - 4:
+            hit = out.find(old_b, idx, prog_off)
+            if hit < 0:
+                break
+            if (hit & 3) == 0:
+                out[hit : hit + 4] = new_b
+            idx = hit + 4
+
+    # 2. Patch states + PS DXBCs per target program and re-emit with exact alignment
+    desired_states = {
+        1: 1 if params.double_sided else 3,  # D3D11 CullMode: 1=NONE, 3=BACK (state 10 is DepthEnable!)
+        10: 1,   # DepthEnable = TRUE
+        11: 1 if float(params.cutout_alpha_threshold) > 0.0 else 0,  # Cutout decals write depth to occlude inner PVC layers
         13: 0,   # StencilEnable = FALSE (disable WBOIT GBuffer 0x78 EQUAL stencil for single-RT)
         14: 255, # StencilReadMask = 0xFF
         15: 255, # StencilWriteMask = 0xFF
@@ -1566,68 +2061,19 @@ def patch_carrier_toc_and_gpu(
     if material_id is not None:
         _isolate_carrier_gpu_identity(out, prog_off, material_id)
 
-    for bi, block in enumerate(blocks):
-        _pad_to(out, 8)
-        hdrs_at = len(out)
-        for prog in block:
-            out.extend(prog.header)
+    new_gpu = _rebuild_gpu_stream(
+        out,
+        prog_off,
+        blocks,
+        splice_fn=lambda bi, pi, blob: (
+            splice_latex_ps(blob, kind, params)
+            if (kind := _variant_kind_for_block(bi, pi)) is not None
+            else None
+        ),
+        desired_states_fn=lambda bi, pi: desired_states if _variant_kind_for_block(bi, pi) is not None else None,
+    )
 
-        for pi, prog in enumerate(block):
-            hdr_at = hdrs_at + pi * 544
-            target_kind = _variant_kind_for_block(bi, pi)
-            if target_kind is not None:
-                n_states = struct.unpack_from("<I", prog.header, 8)[0]
-                for si in range(n_states):
-                    so = si * 16
-                    sk, _sv = struct.unpack_from("<2q", prog.states, so)
-                    if sk in desired_states:
-                        struct.pack_into("<q", prog.states, so + 8, desired_states[sk])
-
-            _pad_to(out, 8)
-            out.extend(prog.states)
-            _pad_to(out, 8)
-            out.extend(prog.attrs)
-            for samp in prog.samplers:
-                _pad_to(out, 8)
-                out.extend(samp)
-            _pad_to(out, 8)
-
-            for st_idx, st in enumerate(prog.stages):
-                blob = st.blob
-                st_name = st.name
-                if st_idx == 4 and target_kind is not None and blob:
-                    blob = splice_latex_ps(blob, target_kind, params)
-                    st_name = ((murmur64a(blob, 0) >> 32) & 0xFFFFFFFF) or 1
-                    struct.pack_into("<2I", out, hdr_at + 32 + st_idx * 80 + 8, len(blob), st_name)
-                out.extend(blob)
-                _pad_to(out, 4)
-                out.extend(struct.pack("<I", st_name))
-                _pad_to(out, 8)
-                for meta_bytes in st.meta:
-                    out.extend(meta_bytes)
-                    _pad_to(out, 8)
-
-            out.extend(prog.vertex)
-
-    _pad_to(out, 8)
-    # Keep 8-byte trailing alignment matching vanilla Stingray buffer sizing rules
-    struct.pack_into("<I", out, 8, len(out) - 8)
-    struct.pack_into("<I", out, 24, len(out) - prog_off - 8)
-    new_gpu = bytes(out)
-    verify_gpu_program_layout(new_gpu)
-
-    # 3. Patch carrier Material TOC:
-    #    - Scalar block (`cb8`, 528B): neutralize `cb8[17].yzw` red tint -> `(1, 1, 1)` and enable normal maps `cb8[31].x = 1.0`.
-    #    - Texture slots: resolve `usage_hash` table at `toc+136` (12 entries -> `tex_ids_off = 136 + 12*4 = 184`)
-    #      so slots `0..5` write to `[184..224]` instead of corrupting blood/wound slots `6..11` at `[232..272]`.
-    slot_usage_hashes = {
-        0: 0xE67AC0C7,  # Albedo (`__tex_ultra_albedo` / `__tex_albedo_emissive`)
-        1: 0xFE1B13E1,  # RMO (`__tex_ultra_rmo` / `__tex_illuminate_data`)
-        2: 0x6DAF643A,  # Normal (`__tex_ultra_nsv` / `__tex_nar`)
-        3: 0xD9A8ED0B,  # Emissive (`__tex_ultra_multicolor`)
-        4: 0x89BBCEC2,  # Cutout (`__tex_lens_cutout_texture`)
-        5: 0x2738FFEA,  # Alpha (`__tex_ultra_alpha`)
-    }
+    # 3. Patch carrier Material TOC (`cb8[17].yzw` -> (1,1,1), `cb8[31].x` -> 1.0, slots `0..5`)
     new_toc = bytearray(carrier_toc)
     if len(new_toc) >= 0x80:
         cb_len = struct.unpack_from("<I", new_toc, 0x78)[0]
@@ -1636,23 +2082,190 @@ def patch_carrier_toc_and_gpu(
             struct.pack_into("<3f", new_toc, cb_off + 17 * 16 + 4, 1.0, 1.0, 1.0)
             struct.pack_into("<f", new_toc, cb_off + 31 * 16, 1.0)
 
-    tex_cnt = struct.unpack_from("<I", new_toc, 64)[0] if len(new_toc) >= 136 else 0
-    if tex_cnt > 0 and 136 + tex_cnt * 12 <= len(new_toc):
-        usages = struct.unpack_from(f"<{tex_cnt}I", new_toc, 136)
-        tex_ids_off = 136 + tex_cnt * 4
-        usage_to_idx = {u: idx for idx, u in enumerate(usages)}
-        for slot_idx, tex_fid in tex_ids.items():
-            if slot_idx not in slot_usage_hashes:
-                raise ValueError(f"Texture slot index out of range 0..5: {slot_idx}")
-            uhash = slot_usage_hashes[slot_idx]
-            if uhash not in usage_to_idx:
-                raise ValueError(f"Carrier TOC missing texture usage hash 0x{uhash:08x} for slot {slot_idx}")
-            struct.pack_into("<Q", new_toc, tex_ids_off + usage_to_idx[uhash] * 8, tex_fid)
-    else:
-        for slot_idx, tex_fid in tex_ids.items():
-            if not (0 <= slot_idx <= 5):
-                raise ValueError(f"Texture slot index out of range 0..5: {slot_idx}")
-            struct.pack_into("<Q", new_toc, 184 + slot_idx * 8, tex_fid)
-    struct.pack_into("<I", new_toc, 16, len(new_gpu))
+    return _patch_carrier_toc_slots(new_toc, tex_ids, len(new_gpu)), new_gpu
 
-    return bytes(new_toc), new_gpu
+
+# ── Opaque Carrier `0x8798da02f15ceb89` Realtime Animated Emissive Patcher ───
+_SPLICED_OPAQUE_PS_CACHE: dict[tuple[bytes, str, tuple[Any, ...]], bytes] = {}
+
+
+def _build_opaque_anim_emissive_hlsl(params: EmissiveAnimParams) -> str:
+    """Compile animated glowing emissive helper for `0x8798da02f15ceb89` (World + UI/Thumb)."""
+    mod_expr = _build_anim_mod_hlsl_expr(params, t_expr="uv_t.z", uv_expr="uv_t.xy")
+    em_src = "em_rgb" if params.has_emissive_tex else "float3(1.0, 1.0, 1.0)"
+    er, eg, eb = (float(params.emissive_rgb[0]), float(params.emissive_rgb[1]), float(params.emissive_rgb[2]))
+    ei = max(0.0, float(params.emissive_intensity))
+    return f"""
+float4 main(
+    float3 uv_t   : TEXCOORD0,
+    float3 em_rgb : TEXCOORD1
+) : SV_TARGET {{
+    float anim_mod = {mod_expr};
+    float3 glow = {em_src} * float3({er:.6f}, {eg:.6f}, {eb:.6f}) * {ei:.6f} * anim_mod;
+    glow = clamp(glow, float3(0.0, 0.0, 0.0), float3(65504.0, 65504.0, 65504.0));
+    return float4(glow, 1.0);
+}}
+"""
+
+
+def _opaque_variant_kind(block_idx: int, pass_idx: int) -> str | None:
+    if 0 <= block_idx <= 4 and pass_idx == 4:
+        return "thumb"
+    if 5 <= block_idx <= 9 and pass_idx == 4:
+        return "ui"
+    if 25 <= block_idx <= 33 and pass_idx == 0:
+        return "world"
+    return None
+
+
+def _operand_reads_temp(op0: int, operand_dwords: list[int], reg_idx: int) -> bool:
+    return ((op0 >> 12) & 0xFF) == _OP_TYPE_TEMP and ((op0 >> 20) & 0x3) == 1 and len(operand_dwords) >= 2 and operand_dwords[1] == reg_idx
+
+
+def _find_opaque_emissive_hook_span(
+    tokens: list[int],
+    spans: list[tuple[int, int]],
+    variant_kind: str,
+) -> int:
+    """Locate the exact vanilla instruction consuming `r7` emissive in `0x8798da02f15ceb89`:
+      - `world` (`b=25..33, p=0`): `mul_sat r0.xyz, r7.yzwy, l(0.007812...)` (`opcode 0x32` + `_sat` before `exp o5`)
+      - `ui`/`thumb` (`b=0..9, p=4`): `add r0.xyz, r7.xywx, r0.xyzx` (`opcode 0x00` before `mad r1.xyz, cb3[0]...` tonemap)
+    """
+    target_op = 0x32 if variant_kind == "world" else 0x00
+    for idx in range(len(spans) - 1, -1, -1):
+        s, e = spans[idx]
+        if (tokens[s] & 0x7FF) != target_op:
+            continue
+        # Inspect source operands after opcode + dst (skip dst `r0`)
+        if e - s < 6:
+            continue
+        # Search for 2-dword TEMP r7 operand anywhere in source tail of instruction
+        for off in range(s + 3, e - 1):
+            if _operand_reads_temp(tokens[off], tokens[off : off + 2], 7):
+                return idx
+    raise ValueError(f"Could not find opaque emissive hook instruction in {variant_kind} shader")
+
+
+def splice_opaque_anim_emissive_ps(
+    orig_dxbc: bytes,
+    variant_kind: str,
+    params: EmissiveAnimParams,
+) -> bytes:
+    """Inject animated emissive sampling & modulation into `0x8798da02f15ceb89` (`world`/`ui`/`thumb`)."""
+    ck = (orig_dxbc[:32], variant_kind, params.cache_key())
+    cached = _SPLICED_OPAQUE_PS_CACHE.get(ck)
+    if cached is not None:
+        return cached
+
+    helper_dxbc = compile_hlsl(_build_opaque_anim_emissive_hlsl(params), entry="main", target="ps_5_0")
+    chunks = parse_dxbc_chunks(orig_dxbc)
+    shex_idx = next((i for i, (c, _) in enumerate(chunks) if c in (b"SHEX", b"SHDR")), -1)
+    if shex_idx < 0:
+        raise ValueError("Missing SHEX/SHDR chunk")
+    fourcc, shex = chunks[shex_idx]
+    tokens = _decode_shex_tokens(shex)
+    spans = _walk_sm5_instructions(tokens)
+
+    dcl_temp_span: tuple[int, int] | None = None
+    orig_temps = 0
+    for s, e in spans:
+        if (tokens[s] & 0x7FF) == _OP_DCL_TEMPS and s + 1 < e:
+            dcl_temp_span = (s, e)
+            orig_temps = tokens[s + 1]
+            break
+    if dcl_temp_span is None:
+        raise ValueError("Missing dcl_temps in opaque carrier PS")
+
+    hook_span_idx = _find_opaque_emissive_hook_span(tokens, spans, variant_kind)
+    temp_base = orig_temps
+    out_temp = temp_base + 2
+    body_toks, max_temp = _remap_compiled_helper_body(helper_dxbc, temp_base, out_temp)
+
+    # Populate helper inputs `v0` (`uv_t` = `r{temp_base+6}`) and `v1` (`em_rgb` = `r{temp_base+5}`)
+    preamble = _make_anim_inputs_instr(tokens, spans, variant_kind, temp_base, family="opaque")
+    preamble += _make_mov_instr(temp_base + 0, 0x7, _src_reg_xyz(_OP_TYPE_TEMP, temp_base + 6))
+    preamble += _make_mov_instr(temp_base + 1, 0x7, _src_reg_xyz(_OP_TYPE_TEMP, temp_base + 5))
+
+    if variant_kind == "world":
+        # `b=25..33, p=0` reads `r7.yzw` -> write `out_temp.xyz` into `r7.yzw` via `.xxyz`
+        epilogue = _make_mov_instr(7, 0xE, _src_reg_swizzle(_OP_TYPE_TEMP, out_temp, 0, 0, 1, 2))
+    else:
+        # `b=0..9, p=4` reads `r7.xyw` -> write `r7.xy` and `r7.w` without clobbering `r7.z`
+        epilogue = _make_mov_instr(7, 0x3, _src_reg_swizzle(_OP_TYPE_TEMP, out_temp, 0, 1, 0, 0))
+        epilogue += _make_mov_instr(7, 0x8, _src_reg_swizzle(_OP_TYPE_TEMP, out_temp, 2, 2, 2, 2))
+
+    insert_at = spans[hook_span_idx][0]
+    new_tokens = list(tokens[:insert_at])
+    new_tokens[dcl_temp_span[0] + 1] = max_temp + 2
+    new_tokens.extend(preamble)
+    new_tokens.extend(body_toks)
+    new_tokens.extend(epilogue)
+    new_tokens.extend(tokens[insert_at:])
+
+    new_chunks = list(chunks)
+    new_chunks[shex_idx] = (fourcc, _encode_shex_tokens(new_tokens))
+    out_dxbc = rebuild_dxbc_chunks(new_chunks)
+
+    ok, msg = validate_pixel_shader_dxbc(out_dxbc)
+    if not ok:
+        raise RuntimeError(f"Spliced opaque {variant_kind} pixel shader failed D3D11 WARP validation: {msg}")
+    _SPLICED_OPAQUE_PS_CACHE[ck] = out_dxbc
+    return out_dxbc
+
+
+def patch_opaque_emissive_carrier_toc_and_gpu(
+    carrier_toc: bytes,
+    carrier_gpu: bytes,
+    tex_ids: dict[int, int],
+    params: EmissiveAnimParams,
+    material_id: int | None = None,
+) -> tuple[bytes, bytes]:
+    """Patch opaque PBR+Emissive carrier `0x8798da02f15ceb89` for animated glowing patterns.
+
+    Renders inside vanilla `gbuffer`/`gbuffer_emissive`/`ui_3d`/`thumbnail_ui_3d` (writes depth,
+    requires zero `render_config` prerequisites, emits HDR `o5` bloom + `cb0[43].w` animation).
+    """
+    prog_off, table_off, blocks, _tail = _parse_and_verify_gpu_blocks(carrier_gpu)
+    if len(blocks) < 34:
+        raise ValueError(f"Expected >=34 shader block groups in opaque carrier GPU, got {len(blocks)}")
+
+    out = bytearray(carrier_gpu[: table_off + len(blocks) * 16])
+    if material_id is not None:
+        _isolate_carrier_gpu_identity(out, prog_off, material_id)
+
+    new_gpu = _rebuild_gpu_stream(
+        out,
+        prog_off,
+        blocks,
+        splice_fn=lambda bi, pi, blob: (
+            splice_opaque_anim_emissive_ps(blob, kind, params)
+            if (kind := _opaque_variant_kind(bi, pi)) is not None
+            else None
+        ),
+        desired_states_fn=lambda _bi, _pi: None,
+    )
+
+    # Sync emissive variable metadata (`0xc985395a` emissive_color, `0x02f6dc5b` emissive_intensity) in TOC
+    new_toc = bytearray(carrier_toc)
+    if len(new_toc) >= 136:
+        t_cnt = struct.unpack_from("<I", new_toc, 64)[0]
+        v_cnt = struct.unpack_from("<I", new_toc, 104)[0]
+        vt = 136 + 12 * t_cnt
+        va = vt + 20 * v_cnt
+        if va <= len(new_toc):
+            for i in range(v_cnt):
+                _cls, _elems, vid, off, _stride = struct.unpack_from("<5I", new_toc, vt + 20 * i)
+                at = va + off
+                if vid == 0xC985395A and at + 12 <= len(new_toc):
+                    struct.pack_into(
+                        "<3f",
+                        new_toc,
+                        at,
+                        float(params.emissive_rgb[0]),
+                        float(params.emissive_rgb[1]),
+                        float(params.emissive_rgb[2]),
+                    )
+                elif vid == 0x02F6DC5B and at + 4 <= len(new_toc):
+                    struct.pack_into("<f", new_toc, at, float(params.emissive_intensity))
+
+    return _patch_carrier_toc_slots(new_toc, tex_ids, len(new_gpu)), new_gpu

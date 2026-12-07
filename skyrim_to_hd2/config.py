@@ -224,6 +224,16 @@ class MaterialConfig:
     latex_rim_boost: float = 0.05  # Grazing rim sheen intensity
     latex_rim_power: float = 3.2  # Grazing rim sheen exponent
     latex_double_sided: bool = True  # Disable backface culling for semi-transparent latex shells
+    # Native GPU realtime emissive animation (breathing pulse + flowing wave) evaluated inside the
+    # DXBC pixel shaders, so world / armory-UI / thumbnail all read live `global_viewport.time`.
+    native_animated_emissive: bool = True  # Upgrade emissive decals & tech patterns to animated native shaders
+    emissive_anim_mode: str = "pulse_wave"  # "none" | "pulse" | "wave" | "pulse_wave"
+    emissive_pulse_speed: float = 2.2  # rad/s breathing frequency
+    emissive_pulse_min: float = 0.28  # Breathing floor as a fraction of full emissive [0..1]
+    emissive_wave_speed: float = 0.75  # cycles/s flowing wave speed
+    emissive_wave_freq: float = 4.5  # Spatial ripple frequency along `emissive_wave_dir`
+    emissive_wave_dir: list[float] = field(default_factory=lambda: [0.25, 1.0])  # UV-space wave direction
+    emissive_wave_strength: float = 0.65  # Flowing wave blend strength [0..1]
 
 
 @dataclass

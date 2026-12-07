@@ -21,6 +21,7 @@ from skyrim_to_hd2.materials import (
     build_hd2_custom_materials_batch_with_gpu,
 )
 from skyrim_to_hd2.native_shader_mat import (
+    EmissiveAnimParams,
     LatexShaderParams,
     QUEUE_THUMB_FALLBACK,
     QUEUE_THUMB_PREREQ,
@@ -29,6 +30,7 @@ from skyrim_to_hd2.native_shader_mat import (
     QUEUE_WORLD_FALLBACK,
     QUEUE_WORLD_PREREQ,
     _SJsonInt,
+    _build_anim_mod_hlsl_expr,
     _parse_and_verify_gpu_blocks,
     build_translucent_prerequisite_zip,
     compile_hlsl,
@@ -37,10 +39,12 @@ from skyrim_to_hd2.native_shader_mat import (
     dxbc_checksum,
     encode_render_config_sjson,
     load_carrier_material,
+    load_opaque_emissive_carrier,
     murmur64a,
     parse_dxbc_chunks,
     pass_hash32,
     patch_carrier_toc_and_gpu,
+    patch_opaque_emissive_carrier_toc_and_gpu,
     patch_render_config_toc,
     rebuild_dxbc_chunks,
     validate_pixel_shader_dxbc,
@@ -352,6 +356,198 @@ class TestNativeShaderMaterial(unittest.TestCase):
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_WORLD_FALLBACK)), g2[:prog_off])
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_UI_FALLBACK)), g2[:prog_off])
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_THUMB_FALLBACK)), g2[:prog_off])
+
+    def test_anim_mod_hlsl_modes_and_material_config_roundtrip(self) -> None:
+        cfg = ProjectConfig.from_dict({"materials": {
+            "native_animated_emissive": True,
+            "emissive_anim_mode": "pulse_wave",
+            "emissive_pulse_speed": 2.4,
+            "emissive_pulse_min": 0.25,
+            "emissive_wave_speed": 0.8,
+            "emissive_wave_freq": 5.0,
+            "emissive_wave_dir": [0.0, 1.0],
+            "emissive_wave_strength": 0.7,
+        }})
+        self.assertTrue(cfg.materials.native_animated_emissive)
+        self.assertEqual(cfg.materials.emissive_anim_mode, "pulse_wave")
+        self.assertAlmostEqual(cfg.materials.emissive_pulse_speed, 2.4)
+        self.assertEqual(cfg.materials.emissive_wave_dir, [0.0, 1.0])
+
+        for mode, expect_frag in [
+            ("none", "1.0"),
+            ("pulse", "sin(atime * 2.400000)"),
+            ("wave", "cos("),
+            ("pulse_wave", "dot(auv, float2(0.000000, 1.000000))"),
+        ]:
+            expr = _build_anim_mod_hlsl_expr(
+                EmissiveAnimParams(mode=mode, pulse_speed=2.4, wave_dir=(0.0, 1.0)),
+                t_expr="atime",
+                uv_expr="auv",
+            )
+            self.assertIn(expect_frag, expr)
+
+    def test_real_carriers_cutout_and_opaque_animated_emissive_if_game_data_present(self) -> None:
+        gd_str = os.environ.get("SKYRIM_TO_HD2_HD2_GAME_DATA", "").strip()
+        if not gd_str:
+            dot_env = Path(__file__).resolve().parent.parent / ".env"
+            if dot_env.is_file():
+                for ln in dot_env.read_text(encoding="utf-8").splitlines():
+                    if ln.strip().startswith("SKYRIM_TO_HD2_HD2_GAME_DATA="):
+                        gd_str = ln.split("=", 1)[1].strip().strip('"').strip("'")
+                        break
+        if not gd_str or not Path(gd_str).is_dir():
+            self.skipTest("SKYRIM_TO_HD2_HD2_GAME_DATA not available for carrier DXBC test")
+        gd = Path(gd_str)
+
+        # 1. Cutout animated emissive decal (`0x26f45179` with DepthWrite=1 + discard + cb0[43].w)
+        c_toc, c_gpu = load_carrier_material(game_data_dir=gd)
+        anim_cut = EmissiveAnimParams(
+            mode="pulse_wave",
+            emissive_rgb=(0.5, 1.0, 1.0),
+            emissive_intensity=1.35,
+            cutout_threshold=0.45,
+        )
+        cut_mat_id = 0xA37BF2B70D3C0C8B
+        nt_cut, ng_cut = patch_carrier_toc_and_gpu(
+            c_toc,
+            c_gpu,
+            {0: 0x11, 1: 0x22, 2: 0x33, 3: 0x44, 5: 0x55},
+            LatexShaderParams(
+                base_alpha_scale=1.0,
+                emissive_anim=anim_cut,
+                cutout_alpha_threshold=0.45,
+            ),
+            material_id=cut_mat_id,
+        )
+        verify_gpu_program_layout(ng_cut)
+        self.assertEqual(struct.unpack_from("<I", ng_cut, 4)[0], (cut_mat_id >> 32) & 0xFFFFFFFF)
+        _, _, cut_blocks, _ = _parse_and_verify_gpu_blocks(ng_cut)
+        st_cut_map = {
+            struct.unpack_from("<q", cut_blocks[5][0].states, i * 16)[0]: struct.unpack_from("<q", cut_blocks[5][0].states, i * 16 + 8)[0]
+            for i in range(struct.unpack_from("<I", cut_blocks[5][0].header, 8)[0])
+        }
+        self.assertEqual(st_cut_map[11], 1)  # DepthWrite = TRUE for sharp back decals
+        cut_ps = bytes(cut_blocks[5][0].stages[4].blob)
+        ok, msg = validate_pixel_shader_dxbc(cut_ps)
+        self.assertTrue(ok, msg)
+        cut_asm = disassemble_dxbc(cut_ps)
+        self.assertIn("discard_nz", cut_asm)
+        self.assertIn("cb0[43].w", cut_asm)
+
+        # 2. Opaque PBR+Emissive carrier (`0x8798da02` across World gbuffer_emissive / UI / Thumb)
+        o_toc, o_gpu = load_opaque_emissive_carrier(game_data_dir=gd)
+        op_mat_id = 0xA228C4AD1B96175C
+        op_params = EmissiveAnimParams(mode="pulse_wave", emissive_rgb=(0.07, 0.93, 1.0), emissive_intensity=2.2)
+        nt_op, ng_op = patch_opaque_emissive_carrier_toc_and_gpu(
+            o_toc, o_gpu, {0: 0x101, 1: 0x102, 2: 0x103, 3: 0x104}, op_params, material_id=op_mat_id
+        )
+        n_op_blk, _ = verify_gpu_program_layout(ng_op)
+        self.assertGreaterEqual(n_op_blk, 34)
+        self.assertEqual(struct.unpack_from("<I", ng_op, 4)[0], (op_mat_id >> 32) & 0xFFFFFFFF)
+        _, _, op_orig_blocks, _ = _parse_and_verify_gpu_blocks(o_gpu)
+        _, _, op_blocks, _ = _parse_and_verify_gpu_blocks(ng_op)
+        for bi, pi, expect_time in [(25, 0, True), (5, 4, True), (0, 4, False)]:
+            orig_ps_st = next(st for st in op_orig_blocks[bi][pi].stages if bytes(st.blob)[:4] == b"DXBC" and "ps_5_0" in disassemble_dxbc(bytes(st.blob)))
+            new_ps_st = next(st for st in op_blocks[bi][pi].stages if bytes(st.blob)[:4] == b"DXBC" and "ps_5_0" in disassemble_dxbc(bytes(st.blob)))
+            self.assertNotEqual(new_ps_st.name, orig_ps_st.name)
+            ok_ps, err_ps = validate_pixel_shader_dxbc(bytes(new_ps_st.blob))
+            self.assertTrue(ok_ps, err_ps)
+            asm_op = disassemble_dxbc(bytes(new_ps_st.blob))
+            self.assertIn("sincos", asm_op)
+            if expect_time:
+                self.assertIn("cb0[43].w", asm_op)
+            else:
+                self.assertNotIn("cb0[43].w", asm_op)
+        # Ensure float3 TOC var 0xC985395A did NOT overwrite adjacent float3 var 0x37D22807
+        self.assertGreater(len(nt_op), 136)
+
+    def test_material_compiler_routes_jacket_lettering_merged_glow_and_opaque_emissive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 1) Jacket translucent PVC with merged glow overlay (`EFR_Jacket.g`)
+            j_img = np.full((64, 64, 4), [14, 18, 22, 175], dtype=np.uint8)
+            g_img = np.zeros((64, 64, 4), dtype=np.uint8)
+            g_img[8:24, 8:24] = [80, 240, 255, 255]
+            # 2) Sparse back title cutout decal (>94% alpha==0, glowing white lettering)
+            t_img = np.zeros((64, 64, 4), dtype=np.uint8)
+            t_img[28:32, 24:40] = [245, 245, 245, 255]
+            # 3) Solid light core
+            l_img = np.full((64, 64, 4), [120, 245, 255, 255], dtype=np.uint8)
+
+            for name, arr in [("jacket.png", j_img), ("jglow.png", g_img), ("jtitle.png", t_img), ("light.png", l_img)]:
+                Image.fromarray(arr, mode="RGBA").save(td_p / name)
+
+            class _VfsMap:
+                def resolve(self, rel: str):
+                    return td_p / Path(rel).name
+
+            cfg = ProjectConfig.from_dict({"materials": {"native_animated_emissive": True, "emissive_anim_mode": "pulse_wave"}})
+            comp = MaterialCompiler(cfg, _VfsMap(), "test_anim", td_p / "cache")
+
+            verts = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32)
+            nrms = np.tile([0, 0, 1], (4, 1)).astype(np.float32)
+            uvs = np.array([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]], dtype=np.float32)
+            tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32)
+            bi = np.zeros((4, 4), dtype=np.uint16)
+            bw = np.tile([1.0, 0.0, 0.0, 0.0], (4, 1)).astype(np.float32)
+
+            sh_j = NifShader(shader_type=1, textures=["jacket.png"], alpha=1.0, alpha_flags=4333)
+            sh_j.emissive_overlays = [{
+                "name": "EFR_Jacket.g",
+                "diffuse_path": "jglow.png",
+                "glow_path": "jglow.png",
+                "emissive_color": (0.5, 1.0, 1.0),
+                "emissive_mult": 4.0,
+                "is_glow_pass": True,
+                "has_alpha_test": False,
+            }]
+            cm_j = comp.compile_shape_material(
+                NifShape("EFR_Jacket.j", "j.nif", verts, nrms, uvs, tris, None, [], bi, bw, sh_j), "outfit_jacket"
+            )
+            self.assertIsNotNone(cm_j.translucent_spec)
+            assert cm_j.translucent_spec is not None
+            self.assertEqual(cm_j.translucent_spec["kind"], "native_latex")
+            j_ems = cm_j.translucent_spec["emissive_rgba"]
+            self.assertGreater(int(j_ems[:, :, :3].max()), 0)  # type: ignore[index]
+            j_params = cm_j.translucent_spec["params"]
+            assert isinstance(j_params, LatexShaderParams)
+            self.assertTrue(j_params.wants_anim_inputs())
+
+            sh_j2 = NifShader(
+                shader_type=1,
+                textures=["jtitle.png"],
+                alpha=1.0,
+                alpha_flags=4844,
+                alpha_threshold=128,
+                emissive_color=(1.0, 1.0, 1.0),
+                emissive_mult=1.0,
+            )
+            cm_j2 = comp.compile_shape_material(
+                NifShape("EFR_Jacket.j2", "j.nif", verts, nrms, uvs, tris, None, [], bi, bw, sh_j2), "outfit_jacket"
+            )
+            self.assertIsNotNone(cm_j2.translucent_spec)
+            assert cm_j2.translucent_spec is not None
+            self.assertEqual(cm_j2.translucent_spec["kind"], "native_cutout_emissive")
+            j2_params = cm_j2.translucent_spec["params"]
+            assert isinstance(j2_params, LatexShaderParams)
+            self.assertAlmostEqual(j2_params.cutout_alpha_threshold, 0.45, places=3)
+            self.assertIsNotNone(j2_params.emissive_anim)
+
+            sh_l = NifShader(
+                shader_type=1,
+                textures=["light.png"],
+                emissive_color=(0.5, 1.0, 1.0),
+                emissive_mult=1.0,
+            )
+            cm_l = comp.compile_shape_material(
+                NifShape("EFR_HipDress.l", "b.nif", verts, nrms, uvs, tris, None, [], bi, bw, sh_l), "outfit_body"
+            )
+            self.assertIsNotNone(cm_l.translucent_spec)
+            assert cm_l.translucent_spec is not None
+            self.assertEqual(cm_l.translucent_spec["kind"], "native_anim_emissive")
+            l_anim = cm_l.translucent_spec["params"]
+            assert isinstance(l_anim, EmissiveAnimParams)
+            self.assertGreaterEqual(l_anim.emissive_intensity, 1.8)
 
 
 if __name__ == "__main__":

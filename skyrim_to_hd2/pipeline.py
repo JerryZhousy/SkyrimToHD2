@@ -1144,7 +1144,7 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
 
     translucent_prereq_zip_path: Path | None = None
     has_native_latex = any(
-        cm.translucent_spec is not None and cm.translucent_spec.get("kind") == "native_latex"
+        cm.translucent_spec is not None and cm.translucent_spec.get("kind") in ("native_latex", "native_cutout_emissive")
         for cm in compiled_materials
     )
     if (

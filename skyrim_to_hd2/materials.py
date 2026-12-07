@@ -31,9 +31,12 @@ except ImportError:
 from .config import MaterialConfig, ProjectConfig
 from .mo2 import Mo2Vfs
 from .native_shader_mat import (
+    EmissiveAnimParams,
     LatexShaderParams,
     load_carrier_material,
+    load_opaque_emissive_carrier,
     patch_carrier_toc_and_gpu,
+    patch_opaque_emissive_carrier_toc_and_gpu,
 )
 from .nif_reader import NifShape, NifShader, _compute_vertex_normals
 
@@ -1351,6 +1354,7 @@ class MaterialCompiler:
         emissive_color_out: tuple[float, float, float] | None = None
         emissive_intensity_out: float = 0.0
         glow_rgba_for_native: np.ndarray | None = None
+        glow_is_precolored: bool = False
         low_glow = (sh.glow_or_sk_path or "").lower()
         if (
             not is_eye_shape
@@ -1369,8 +1373,11 @@ class MaterialCompiler:
                         glow_stem = f"{mat_name}_g"
                         textures[glow_stem] = encode_vtf_rgba8888(glow_rgba)
                         ec = np.array(sh.emissive_color, dtype=np.float32)
+                        nz_g = glow_rgba[:, :, :3].max(axis=2) > 20
+                        if np.any(nz_g):
+                            g_spread = float((glow_rgba[nz_g, :3].max(axis=1) - glow_rgba[nz_g, :3].min(axis=1)).mean())
+                            glow_is_precolored = g_spread > 18.0
                         if float(ec.max()) <= 0.05:
-                            nz_g = glow_rgba[:, :, :3].max(axis=2) > 20
                             ec = (glow_rgba[nz_g, :3].astype(np.float32).mean(axis=0) / 255.0) if np.any(nz_g) else np.ones(3, dtype=np.float32)
                         pk = float(ec.max())
                         if pk > 1e-4:
@@ -1401,11 +1408,12 @@ class MaterialCompiler:
                 f"intensity={emissive_intensity_out:.1f}"
             )
         elif merged_glow_mask is not None and not wants_alpha and not is_eye_shape:
-            # Sparse emissive accents merged from coplanar glow overlay shell (e.g. `.mg` / `.tg`
-            # belly & glove honeycomb glow): keep subdued (0.40..0.75) below HDR white-out bloom!
+            # Sparse emissive accents merged from coplanar glow overlay shell (e.g. `.mg` / `.tg` / `.g`
+            # belly, glove & jacket honeycomb glow): keep subdued (0.40..0.75) below HDR white-out bloom!
             g_u8 = np.clip(np.round(merged_glow_mask * 255.0), 0, 255).astype(np.uint8)
             g_rgba = np.stack([g_u8, g_u8, g_u8, np.full_like(g_u8, 255)], axis=-1)
             g_rgba = _resize_rgba(g_rgba, min(mcfg.max_texture_size, 1024))
+            glow_rgba_for_native = g_rgba
             glow_stem = f"{mat_name}_g"
             textures[glow_stem] = encode_vtf_rgba8888(g_rgba)
             emissive_color_out = merged_emissive_rgb or (0.2, 0.85, 1.0)
@@ -1564,6 +1572,16 @@ class MaterialCompiler:
                 em_rgba = np.full((64, 64, 4), [0, 0, 0, 255], dtype=np.uint8)
 
             eff_scale = 1.0 if (matches_latex_cfg and samp_min_a >= 245 and mcfg.latex_base_alpha_scale >= 0.99) else mcfg.latex_base_alpha_scale
+            latex_em_anim = (
+                _make_emissive_anim_params(
+                    mcfg,
+                    emissive_rgb=(1.0, 1.0, 1.0) if glow_is_precolored else (emissive_color_out or (0.2, 0.9, 1.0)),
+                    emissive_intensity=max(1.25, float(emissive_intensity_out or 0.65) * 1.8),
+                    has_emissive_tex=True,
+                )
+                if glow_rgba_for_native is not None
+                else None
+            )
             translucent_spec = {
                 "kind": "native_latex",
                 "albedo_rgba": alb_res,
@@ -1571,7 +1589,7 @@ class MaterialCompiler:
                 "normal_rgba": n_res,
                 "emissive_rgba": em_rgba,
                 "alpha_rgba": alpha_rgba,
-                "params": _make_latex_params(mcfg, base_alpha_override=eff_scale),
+                "params": _make_latex_params(mcfg, base_alpha_override=eff_scale, emissive_anim=latex_em_anim),
             }
             emissive_color_out = None
             emissive_intensity_out = 0.0
@@ -1579,7 +1597,9 @@ class MaterialCompiler:
             use_uniform_selfillum = False
             diag.append(
                 f"HD2 native_latex premultiplied shader queued ({tw2}x{th2}, p50_a={samp_p50_a:.0f}, "
-                f"min_a={samp_min_a}, edge={mcfg.latex_edge_alpha:.2f}, coat_r={mcfg.latex_clearcoat_roughness:.2f})"
+                f"min_a={samp_min_a}, edge={mcfg.latex_edge_alpha:.2f}, coat_r={mcfg.latex_clearcoat_roughness:.2f}"
+                + (f", anim={latex_em_anim.normalized_mode()}" if latex_em_anim else "")
+                + ")"
             )
         elif is_sheer_weave_cup and not is_face and sh.shader_type != 5:
             translucent_spec = {
@@ -1782,16 +1802,109 @@ class MaterialCompiler:
             flat_nrm_rgba[:, :, 2] = 255
             flat_nrm_rgba[:, :, 3] = 110
 
+            cutout_tex_low = (sh.diffuse_path or "").lower()
+            cutout_wants_emissive = bool(
+                mcfg.native_animated_emissive
+                and str(mcfg.emissive_anim_mode or "none").strip().lower() != "none"
+                and (
+                    (sh.emissive_mult > 0.25 and max(sh.emissive_color) > 0.15)
+                    or any(k in cutout_tex_low for k in ("glow", "title", "emissive", "neon"))
+                )
+            )
+            if cutout_wants_emissive:
+                ec_raw = np.array(sh.emissive_color, dtype=np.float32)
+                pk = float(ec_raw.max())
+                ec_norm = (
+                    (float(ec_raw[0] / pk), float(ec_raw[1] / pk), float(ec_raw[2] / pk))
+                    if pk > 0.15
+                    else (1.0, 1.0, 1.0)
+                )
+                cutout_em_int = float(np.clip(max(sh.emissive_mult, 1.0) * 1.35, 1.20, 2.40))
+                cutout_anim = _make_emissive_anim_params(
+                    mcfg,
+                    emissive_rgb=ec_norm,
+                    emissive_intensity=cutout_em_int,
+                    has_emissive_tex=True,
+                    cutout_threshold=0.45,
+                )
+                cutout_nrm = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
+                cutout_rmo = np.full((64, 64, 4), [96, 0, 255, 255], dtype=np.uint8)
+                translucent_spec = {
+                    "kind": "native_cutout_emissive",
+                    "albedo_rgba": base_col_rgba,
+                    "rmo_rgba": cutout_rmo,
+                    "normal_rgba": cutout_nrm,
+                    "emissive_rgba": base_col_rgba,
+                    "alpha_rgba": opac_rgba,
+                    "params": _make_latex_params(
+                        mcfg,
+                        base_alpha_override=1.0,
+                        emissive_anim=cutout_anim,
+                        cutout_alpha_threshold=0.45,
+                    ),
+                }
+                diag.append(
+                    f"HD2 sparse cutout decal upgraded to animated native_cutout_emissive "
+                    f"(cov={(1.0 - low_frac) * 100:.2f}%, em={cutout_em_int:.2f}, anim={cutout_anim.normalized_mode() if cutout_anim else 'none'})"
+                )
+            else:
+                translucent_spec = {
+                    "kind": "alphaclip",
+                    "base_color_rgba": base_col_rgba,
+                    "opacity_mask_rgba": opac_rgba,
+                    "normal_rough_rgba": flat_nrm_rgba,
+                    "opacity_threshold": 0.5,
+                }
+                diag.append(
+                    f"HD2 sparse cutout decal upgraded to full-RGB depth-writing alphaclip "
+                    f"(cov={(1.0 - low_frac) * 100:.2f}%, Dirt=0)"
+                )
+
+        # 8C. Upgrade opaque glowing cyber/tech materials (`advanced` with emissive > 0) to
+        # native DXBC opaque carrier `0x8798da02f15ceb89` for GPU realtime pulse/wave animation.
+        if (
+            translucent_spec is None
+            and mcfg.native_animated_emissive
+            and str(mcfg.emissive_anim_mode or "none").strip().lower() != "none"
+            and emissive_intensity_out > 0.0
+            and emissive_color_out is not None
+            and not is_face
+            and sh.shader_type != 5
+        ):
+            op_alb = _resize_rgba(diff_rgba, min(mcfg.max_texture_size, 1024)).copy()
+            op_alb[:, :, 3] = 255
+            rough_u8 = 58 if use_uniform_selfillum else 90
+            op_rmo = np.full((64, 64, 4), [0, rough_u8, 255, 0], dtype=np.uint8)
+            if norm_clean_for_translucent is not None:
+                op_nrm = _resize_rgba(norm_clean_for_translucent, min(mcfg.max_texture_size, 1024)).copy()
+                op_nrm[:, :, 2] = rough_u8
+                op_nrm[:, :, 3] = 255
+            else:
+                op_nrm = np.full((64, 64, 4), [128, 128, rough_u8, 255], dtype=np.uint8)
+            if glow_rgba_for_native is not None:
+                op_ems = glow_rgba_for_native.copy()
+                op_ems[:, :, 3] = 255
+                op_em_rgb = (1.0, 1.0, 1.0) if glow_is_precolored else emissive_color_out
+            else:
+                op_ems = np.full((64, 64, 4), [255, 255, 255, 255], dtype=np.uint8)
+                op_em_rgb = emissive_color_out
+            op_anim = _make_emissive_anim_params(
+                mcfg,
+                emissive_rgb=op_em_rgb,
+                emissive_intensity=float(emissive_intensity_out),
+                has_emissive_tex=True,
+            )
             translucent_spec = {
-                "kind": "alphaclip",
-                "base_color_rgba": base_col_rgba,
-                "opacity_mask_rgba": opac_rgba,
-                "normal_rough_rgba": flat_nrm_rgba,
-                "opacity_threshold": 0.5,
+                "kind": "native_anim_emissive",
+                "albedo_rgba": op_alb,
+                "rmo_rgba": op_rmo,
+                "normal_rgba": op_nrm,
+                "emissive_rgba": op_ems,
+                "params": op_anim,
             }
             diag.append(
-                f"HD2 sparse cutout decal upgraded to full-RGB depth-writing alphaclip "
-                f"(cov={(1.0 - low_frac) * 100:.2f}%, Dirt=0)"
+                f"HD2 opaque emissive upgraded to native_anim_emissive "
+                f"(em={emissive_intensity_out:.2f}, anim={op_anim.normalized_mode() if op_anim else 'none'})"
             )
 
         # 9. Build VMT text tailored to HD2ModManager's SourceMaterialConverter & VmtDocument!
@@ -2177,9 +2290,40 @@ def build_hd2_glossy_latex_material_and_textures(
     ]
 
 
+def _make_emissive_anim_params(
+    mcfg: MaterialConfig,
+    *,
+    emissive_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    emissive_intensity: float = 1.5,
+    has_emissive_tex: bool = True,
+    cutout_threshold: float = 0.0,
+) -> EmissiveAnimParams | None:
+    if not mcfg.native_animated_emissive:
+        return None
+    mode = str(mcfg.emissive_anim_mode or "none").strip().lower()
+    if mode == "none":
+        return None
+    wdir = mcfg.emissive_wave_dir if len(mcfg.emissive_wave_dir) >= 2 else [0.25, 1.0]
+    return EmissiveAnimParams(
+        mode=mode,
+        pulse_speed=float(mcfg.emissive_pulse_speed),
+        pulse_min=float(mcfg.emissive_pulse_min),
+        wave_speed=float(mcfg.emissive_wave_speed),
+        wave_freq=float(mcfg.emissive_wave_freq),
+        wave_dir=(float(wdir[0]), float(wdir[1])),
+        wave_strength=float(mcfg.emissive_wave_strength),
+        emissive_rgb=(float(emissive_rgb[0]), float(emissive_rgb[1]), float(emissive_rgb[2])),
+        emissive_intensity=float(emissive_intensity),
+        has_emissive_tex=bool(has_emissive_tex),
+        cutout_threshold=float(cutout_threshold),
+    )
+
+
 def _make_latex_params(
     mcfg: MaterialConfig,
     base_alpha_override: float | None = None,
+    emissive_anim: EmissiveAnimParams | None = None,
+    cutout_alpha_threshold: float = 0.0,
 ) -> LatexShaderParams:
     return LatexShaderParams(
         base_alpha_scale=float(mcfg.latex_base_alpha_scale if base_alpha_override is None else base_alpha_override),
@@ -2193,6 +2337,8 @@ def _make_latex_params(
         rim_power=float(mcfg.latex_rim_power),
         double_sided=bool(mcfg.latex_double_sided),
         use_prereq_queues=bool(mcfg.latex_use_prereq_queues),
+        emissive_anim=emissive_anim,
+        cutout_alpha_threshold=float(cutout_alpha_threshold),
     )
 
 
@@ -2260,6 +2406,64 @@ def build_hd2_native_latex_material_and_textures(
     ]
 
 
+def build_hd2_native_opaque_emissive_material_and_textures(
+    mat_id: int,
+    spec: dict[str, object],
+    texconv_exe: Path | None = None,
+    cache_dir: Path | None = None,
+    game_data_dir: Path | None = None,
+) -> tuple[bytes, bytes, list[tuple[int, bytes, bytes]]]:
+    """Compile opaque PBR + realtime animated emissive shader (`0x8798da02f15ceb89`)."""
+    albedo_rgba = spec["albedo_rgba"]  # type: ignore[assignment]
+    rmo_rgba = spec["rmo_rgba"]  # type: ignore[assignment]
+    normal_rgba = spec["normal_rgba"]  # type: ignore[assignment]
+    emissive_rgba = spec["emissive_rgba"]  # type: ignore[assignment]
+    params_obj = spec.get("params")
+    params = params_obj if isinstance(params_obj, EmissiveAnimParams) else EmissiveAnimParams()
+
+    def _tid(suffix: str) -> int:
+        return int.from_bytes(
+            hashlib.blake2b(f"hd2_native_anim_em_{suffix}|{mat_id:016x}".encode("utf-8"), digest_size=8).digest(),
+            "little",
+        )
+
+    alb_id = _tid("alb")
+    rmo_id = _tid("rmo")
+    nrm_id = _tid("nrm")
+    ems_id = _tid("ems")
+
+    alb_toc, alb_gpu = _encode_rgba_to_hd2_texture(albedo_rgba, texconv_exe, cache_dir, f"ne_{mat_id:016x}_alb", srgb=True)  # type: ignore[arg-type]
+    rmo_toc, rmo_gpu = _encode_rgba_to_hd2_texture(rmo_rgba, texconv_exe, cache_dir, f"ne_{mat_id:016x}_rmo", srgb=False)  # type: ignore[arg-type]
+    nrm_toc, nrm_gpu = _encode_rgba_to_hd2_texture(normal_rgba, texconv_exe, cache_dir, f"ne_{mat_id:016x}_nrm", srgb=False)  # type: ignore[arg-type]
+    ems_toc, ems_gpu = _encode_rgba_to_hd2_texture(emissive_rgba, texconv_exe, cache_dir, f"ne_{mat_id:016x}_ems", srgb=True)  # type: ignore[arg-type]
+
+    carrier_cache = (cache_dir / "_carrier_cache") if cache_dir is not None else None
+    gd_resolved = game_data_dir
+    if gd_resolved is None:
+        env_gd = os.environ.get("SKYRIM_TO_HD2_HD2_GAME_DATA", "").strip()
+        if env_gd:
+            gd_resolved = Path(env_gd)
+    c_toc, c_gpu = load_opaque_emissive_carrier(game_data_dir=gd_resolved, cache_dir=carrier_cache)
+    mat_toc, mat_gpu = patch_opaque_emissive_carrier_toc_and_gpu(
+        c_toc,
+        c_gpu,
+        tex_ids={
+            0: alb_id,
+            1: rmo_id,
+            2: nrm_id,
+            3: ems_id,
+        },
+        params=params,
+        material_id=mat_id,
+    )
+    return mat_toc, mat_gpu, [
+        (alb_id, alb_toc, alb_gpu),
+        (rmo_id, rmo_toc, rmo_gpu),
+        (nrm_id, nrm_toc, nrm_gpu),
+        (ems_id, ems_toc, ems_gpu),
+    ]
+
+
 def build_hd2_custom_material_with_gpu(
     mat_id: int,
     spec: dict[str, object],
@@ -2269,8 +2473,16 @@ def build_hd2_custom_material_with_gpu(
 ) -> tuple[bytes, bytes, list[tuple[int, bytes, bytes]]]:
     """Dispatch `translucent_spec` returning `(mat_toc, mat_gpu, new_tex_list)`."""
     kind = str(spec.get("kind", "translucent"))
-    if kind == "native_latex":
+    if kind in ("native_latex", "native_cutout_emissive"):
         return build_hd2_native_latex_material_and_textures(
+            mat_id=mat_id,
+            spec=spec,
+            texconv_exe=texconv_exe,
+            cache_dir=cache_dir,
+            game_data_dir=game_data_dir,
+        )
+    if kind == "native_anim_emissive":
+        return build_hd2_native_opaque_emissive_material_and_textures(
             mat_id=mat_id,
             spec=spec,
             texconv_exe=texconv_exe,
