@@ -17,6 +17,7 @@ from skyrim_to_hd2.ias_exporter import (
     TYPE_PACKAGE,
     TYPE_UNIT,
     PatchEntryPayload,
+    _convert_unit_to_ias_point,
     _ias_isolation_id,
     _ias_sdk_point_unit_id,
     build_hd2phys_bytes,
@@ -318,6 +319,85 @@ class TestIasBinaryContracts(unittest.TestCase):
         self.assertAlmostEqual(joints["L_Breast01_rt"][0], 18.0, places=2)
         self.assertAlmostEqual(joints["L_Breast01"][0], 4.5, places=2)
         self.assertAlmostEqual(joints["L_Breast01"][2], 0.022, places=4)
+
+    def test_convert_unit_to_ias_point_zeroes_all_streams_and_sections(self) -> None:
+        """Multi-stream hidden point Units (e.g. Route B culling cube on stream 1) must zero
+        EVERY vertex in EVERY stream and clamp section vertex/index counts to (1, 3) so IAS2
+        never misclassifies a placeholder as a visible model needing a rigbin profile."""
+        ver = 10800438
+        # Build minimal 2-stream, 2-mesh TOC + GPU buffer
+        stream0_off = 128
+        stream_hdr_sz = 440
+        stream1_off = stream0_off + stream_hdr_sz
+        mesh_tbl_off = stream1_off + stream_hdr_sz
+        mesh0_off = mesh_tbl_off + 12  # count(4) + 2*u32(8)
+        sec_sz = 24
+        mesh_hdr_sz = 128
+        mesh1_off = mesh0_off + mesh_hdr_sz + sec_sz
+        toc_len = mesh1_off + mesh_hdr_sz + 2 * sec_sz
+
+        toc = bytearray(toc_len)
+        struct.pack_into("<I", toc, 44, ver)
+        struct.pack_into("<I", toc, 92, stream0_off - 12)  # stream_at
+        stream_at = 128
+        stream_hdr0 = stream_at + 12
+        stream_hdr1 = stream_hdr0 + stream_hdr_sz
+        mesh_at = stream_hdr1 + stream_hdr_sz
+        mesh_0 = mesh_at + 12
+        mesh_1 = mesh_0 + mesh_hdr_sz + sec_sz
+        toc = bytearray(mesh_1 + mesh_hdr_sz + 2 * sec_sz)
+        struct.pack_into("<I", toc, 44, ver)
+        struct.pack_into("<I", toc, 92, stream_at)
+        struct.pack_into("<I", toc, 100, mesh_at)
+
+        # Stream list header: 2 streams
+        struct.pack_into("<3I", toc, stream_at, 2, stream_hdr0 - stream_at, stream_hdr1 - stream_at)
+        # Stream 0: 3 verts * 12B at vo=0, isz=6 at io=36
+        # Stream 1: 4 verts * 12B at vo=48, isz=12 at io=96
+        for sh_off, nv, vo, vs, io, isz in (
+            (stream_hdr0, 3, 0, 36, 36, 6),
+            (stream_hdr1, 4, 48, 48, 96, 12),
+        ):
+            struct.pack_into("<IIIQ", toc, sh_off + 8, 0, 2, 0, 0)  # pos vec3_float
+            struct.pack_into("<Q", toc, sh_off + 328, 1)
+            struct.pack_into("<II", toc, sh_off + 352, nv, 12)
+            struct.pack_into("<IIII", toc, sh_off + 416, vo, vs, io, isz)
+
+        # Mesh list header: 2 meshes (mesh0 -> stream 1 with 4 verts; mesh1 -> stream 0 with 3 verts & 2 secs)
+        struct.pack_into("<3I", toc, mesh_at, 2, mesh_0 - mesh_at, mesh_1 - mesh_at)
+        struct.pack_into("<7f", toc, mesh_0 + 8, -0.5, -0.5, -0.5, 0.5, 0.5, 0.5, 0.9)
+        struct.pack_into("<I", toc, mesh_0 + 60, 1)
+        struct.pack_into("<II", toc, mesh_0 + 120, 1, mesh_hdr_sz)
+        struct.pack_into("<6I", toc, mesh_0 + mesh_hdr_sz, 0, 0, 4, 0, 12, 0)
+
+        struct.pack_into("<7f", toc, mesh_1 + 8, -1.65, -1.65, -1.65, 1.65, 1.65, 2.55, 3.4)
+        struct.pack_into("<I", toc, mesh_1 + 60, 0)
+        struct.pack_into("<II", toc, mesh_1 + 120, 2, mesh_hdr_sz)
+        struct.pack_into("<6I", toc, mesh_1 + mesh_hdr_sz, 0, 0, 3, 0, 6, 0)
+        struct.pack_into("<6I", toc, mesh_1 + mesh_hdr_sz + 24, 1, 0, 3, 0, 6, 1)
+
+        gpu = bytearray(128)
+        for vi in range(3):
+            struct.pack_into("<3f", gpu, vi * 12, 0.1 * (vi + 1), 0.2, 0.3)
+        for vi in range(4):
+            struct.pack_into("<3f", gpu, 48 + vi * 12, -0.2 * (vi + 1), 0.15, -0.25)
+        gpu[36:42] = b"\x01\x00\x02\x00\x00\x00"
+        gpu[96:108] = b"\x01\x00\x02\x00\x03\x00\x00\x00\x01\x00\x02\x00"
+
+        out_toc, out_gpu = _convert_unit_to_ias_point(bytes(toc), bytes(gpu))
+
+        # All vertex positions across BOTH streams and all indices must be zero
+        self.assertEqual(out_gpu[0:36], b"\x00" * 36)
+        self.assertEqual(out_gpu[36:42], b"\x00" * 6)
+        self.assertEqual(out_gpu[48:96], b"\x00" * 48)
+        self.assertEqual(out_gpu[96:108], b"\x00" * 12)
+        # Every mesh section 0 must report (sv_cnt=1, s_cnt=3) and section >= 1 (0, 0)
+        self.assertEqual(struct.unpack_from("<6I", out_toc, mesh_0 + mesh_hdr_sz), (0, 0, 1, 0, 3, 0))
+        self.assertEqual(struct.unpack_from("<6I", out_toc, mesh_1 + mesh_hdr_sz), (0, 0, 1, 0, 3, 0))
+        self.assertEqual(struct.unpack_from("<6I", out_toc, mesh_1 + mesh_hdr_sz + 24), (1, 0, 0, 0, 0, 1))
+        # Culling bounds tightly collapsed
+        cb0 = struct.unpack_from("<7f", out_toc, mesh_0 + 8)
+        self.assertLess(cb0[3] - cb0[0], 0.001)
 
 
 if __name__ == "__main__":

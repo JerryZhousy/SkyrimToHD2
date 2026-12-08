@@ -1217,42 +1217,66 @@ def upgrade_merged_units_to_ias_custom_rig(
         ]
         old_bone_infos = _read_old_bone_infos(bytes(toc), bone_info_off, stream_info_off)
 
-        st0_rel = struct.unpack_from("<I", toc, stream_info_off + 4)[0]
-        st0_at = stream_info_off + st0_rel
-        n_comp = struct.unpack_from("<Q", toc, st0_at + 328)[0]
-        st0_verts, st0_stride = struct.unpack_from("<II", toc, st0_at + 352)
-        st0_idx_cnt, st0_idx_t = struct.unpack_from("<II", toc, st0_at + 392)
-        st0_vo, _st0_vs, st0_io, _st0_is = struct.unpack_from("<IIII", toc, st0_at + 416)
-        if st0_verts == 0:
+        # ── A2. Parse ALL skinned streams (`LOD0..LOD3` may live on separate streams `0, 1, ...`) ──
+        scount = struct.unpack_from("<I", toc, stream_info_off)[0]
+        stream_states: list[dict[str, Any]] = []
+        for s_idx in range(scount):
+            s_rel = struct.unpack_from("<I", toc, stream_info_off + 4 + s_idx * 4)[0]
+            s_at = stream_info_off + s_rel
+            n_comp = struct.unpack_from("<Q", toc, s_at + 328)[0]
+            st_verts, st_stride = struct.unpack_from("<II", toc, s_at + 352)
+            st_idx_cnt, st_idx_t = struct.unpack_from("<II", toc, s_at + 392)
+            st_vo, _st_vs, st_io, _st_is = struct.unpack_from("<IIII", toc, s_at + 416)
+
+            pos_off = nrm_off = bw_off = -1
+            bi_comps: list[tuple[int, int]] = []  # (eff_fmt, byte_offset)
+            cur_b = 0
+            for ci in range(n_comp):
+                kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, s_at + 8 + 20 * ci)
+                eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
+                bsz = fmt_sizes[eff_fmt]
+                if kind == 0 and cidx == 0:
+                    pos_off = cur_b
+                elif kind == 1 and cidx == 0:
+                    nrm_off = cur_b
+                elif kind == 7 and cidx == 0:
+                    bw_off = cur_b
+                elif kind == 6:
+                    bi_comps.append((eff_fmt, cur_b))
+                cur_b += bsz
+
+            upgradable = (st_verts > 0 and pos_off >= 0 and nrm_off >= 0 and bw_off >= 0 and bool(bi_comps))
+            if upgradable:
+                vbuf_all = np.frombuffer(gpu, dtype=np.uint8, count=st_verts * st_stride, offset=st_vo).reshape(st_verts, st_stride).copy()
+                idx_dt = np.uint32 if st_idx_t == 1 else np.uint16
+                ibuf_all = np.frombuffer(gpu, dtype=idx_dt, count=st_idx_cnt, offset=st_io).astype(np.int32)
+                all_new_pos = vbuf_all[:, pos_off : pos_off + 12].copy().view(np.float32).reshape(st_verts, 3).astype(np.float64)
+                stream_states.append({
+                    "upgradable": True,
+                    "st_verts": st_verts,
+                    "st_stride": st_stride,
+                    "st_vo": st_vo,
+                    "pos_off": pos_off,
+                    "nrm_off": nrm_off,
+                    "bw_off": bw_off,
+                    "bi_comps": bi_comps,
+                    "vbuf_all": vbuf_all,
+                    "ibuf_all": ibuf_all,
+                    "all_new_pos": all_new_pos,
+                    "all_new_nrm": np.tile(np.array([[0.0, 1.0, 0.0]]), (st_verts, 1)),
+                    "all_new_h": np.zeros((st_verts, 4), dtype=np.uint32),
+                    "all_new_w": np.zeros((st_verts, 4), dtype=np.float32),
+                    "covered_mask": np.zeros(st_verts, dtype=bool),
+                    "slice_done": set(),
+                })
+            else:
+                stream_states.append({"upgradable": False})
+
+        if not any(ss["upgradable"] for ss in stream_states):
             upgraded[uhex] = orig_ent
             continue
 
-        pos_off = nrm_off = bw_off = -1
-        bi_comps: list[tuple[int, int]] = []  # (eff_fmt, byte_offset)
-        cur_b = 0
-        for ci in range(n_comp):
-            kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, st0_at + 8 + 20 * ci)
-            eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
-            bsz = fmt_sizes[eff_fmt]
-            if kind == 0 and cidx == 0:
-                pos_off = cur_b
-            elif kind == 1 and cidx == 0:
-                nrm_off = cur_b
-            elif kind == 7 and cidx == 0:
-                bw_off = cur_b
-            elif kind == 6:
-                bi_comps.append((eff_fmt, cur_b))
-            cur_b += bsz
-
-        if pos_off < 0 or nrm_off < 0 or bw_off < 0 or not bi_comps:
-            upgraded[uhex] = orig_ent
-            continue
-
-        vbuf_all = np.frombuffer(gpu, dtype=np.uint8, count=st0_verts * st0_stride, offset=st0_vo).reshape(st0_verts, st0_stride).copy()
-        idx_dt = np.uint32 if st0_idx_t == 1 else np.uint16
-        ibuf_all = np.frombuffer(gpu, dtype=idx_dt, count=st0_idx_cnt, offset=st0_io).astype(np.int32)
-
-        # ── B. Decode every visual LOD mesh slice in Stream#0 -> warped world pos/nrm/weights ──
+        # ── B. Decode every visual LOD mesh slice across ALL skinned streams ──
         m_cnt = struct.unpack_from("<I", toc, mesh_info_off)[0]
         mesh_xf_indices: set[int] = {0}
         # Precompute node -> nearest canonical 63 ancestor hash once per Unit (vectorized remap!)
@@ -1272,13 +1296,6 @@ def upgrade_merged_units_to_ias_custom_rig(
             if nh_c in canon_hash_to_name:
                 node_to_canon_h[tn] = nh_c
 
-        # Track per-vertex decoded results across all st0_verts (defaulting untouched vertices to original pos)
-        all_new_pos = vbuf_all[:, pos_off : pos_off + 12].copy().view(np.float32).reshape(st0_verts, 3).astype(np.float64)
-        all_new_nrm = np.tile(np.array([[0.0, 1.0, 0.0]]), (st0_verts, 1))
-        all_new_h = np.zeros((st0_verts, 4), dtype=np.uint32)
-        all_new_w = np.zeros((st0_verts, 4), dtype=np.float32)
-        covered_mask = np.zeros(st0_verts, dtype=bool)
-        slice_done: set[tuple[int, int]] = set()
         vis_mesh_indices: list[int] = []
 
         for mi in range(m_cnt):
@@ -1290,27 +1307,33 @@ def upgrade_merged_units_to_ias_custom_rig(
             nsec, sec_o = struct.unpack_from("<II", toc, m_at + 120)
             if xf_i < old_t_cnt:
                 mesh_xf_indices.add(int(xf_i))
-            if lod_i < 0 or st_i != 0 or nsec == 0:
+            if lod_i < 0 or st_i >= len(stream_states) or not stream_states[st_i]["upgradable"] or nsec == 0:
                 continue
+            ss = stream_states[st_i]
             vis_mesh_indices.append(mi)
 
             # Determine full vertex span `[v_min, v_end)` of this LOD mesh across its sections
             secs = [struct.unpack_from("<6I", toc, m_at + sec_o + 24 * si) for si in range(nsec)]
             v_start = min(s[1] for s in secs)
             v_end = max(s[1] + s[2] for s in secs)
-            if v_end <= v_start or (v_start, v_end) in slice_done:
+            if v_end <= v_start or (v_start, v_end) in ss["slice_done"]:
                 continue
-            slice_done.add((v_start, v_end))
+            ss["slice_done"].add((v_start, v_end))
             vc = v_end - v_start
 
             W_mesh = old_worlds[xf_i] if xf_i < len(old_worlds) else np.eye(4)
-            vslice = vbuf_all[v_start:v_end]
+            vslice = ss["vbuf_all"][v_start:v_end]
+            s_pos_off = ss["pos_off"]
+            s_nrm_off = ss["nrm_off"]
+            s_bw_off = ss["bw_off"]
+            s_bi_comps = ss["bi_comps"]
+            ibuf_all = ss["ibuf_all"]
 
-            loc_pos = vslice[:, pos_off : pos_off + 12].copy().view(np.float32).reshape(vc, 3).astype(np.float64)
-            loc_oct = vslice[:, nrm_off : nrm_off + 4].copy().view(np.uint32).reshape(vc)
+            loc_pos = vslice[:, s_pos_off : s_pos_off + 12].copy().view(np.float32).reshape(vc, 3).astype(np.float64)
+            loc_oct = vslice[:, s_nrm_off : s_nrm_off + 4].copy().view(np.uint32).reshape(vc)
             loc_nrm = _decode_oct_normals_vec(loc_oct)
-            raw_bw = vslice[:, bw_off : bw_off + 8].copy().view(np.float16).reshape(vc, 4).astype(np.float64)
-            bi0_fmt, bi0_off = bi_comps[0]
+            raw_bw = vslice[:, s_bw_off : s_bw_off + 8].copy().view(np.float16).reshape(vc, 4).astype(np.float64)
+            bi0_fmt, bi0_off = s_bi_comps[0]
             if bi0_fmt == 28:
                 raw_bi = vslice[:, bi0_off : bi0_off + 4].copy().astype(np.int32)
             else:
@@ -1425,11 +1448,11 @@ def upgrade_merged_units_to_ias_custom_rig(
                 diag=logs,
             )
 
-            all_new_pos[v_start:v_end] = pts_w_new
-            all_new_nrm[v_start:v_end] = nrm_w_new
-            all_new_h[v_start:v_end] = out_h
-            all_new_w[v_start:v_end] = out_w
-            covered_mask[v_start:v_end] = True
+            ss["all_new_pos"][v_start:v_end] = pts_w_new
+            ss["all_new_nrm"][v_start:v_end] = nrm_w_new
+            ss["all_new_h"][v_start:v_end] = out_h
+            ss["all_new_w"][v_start:v_end] = out_w
+            ss["covered_mask"][v_start:v_end] = True
 
         # ── C. Rebuild TransformInfo (all 63 custom canonical bones + Unit's active physics chains) ──
         keep_old_set: set[int] = set(mesh_xf_indices)
@@ -1532,8 +1555,11 @@ def upgrade_merged_units_to_ias_custom_rig(
                 new_hashes.append(rh)
                 hash_to_node_idx[rh] = ni
 
-        # Append active custom physics chains (`*_rt` + simulated + `*_tp`) referenced by this Unit
-        referenced_hashes = set(int(x) for x in np.unique(all_new_h[all_new_w > 0.0]))
+        # Append active custom physics chains (`*_rt` + simulated + `*_tp`) referenced across ALL upgraded streams
+        referenced_hashes: set[int] = set()
+        for ss in stream_states:
+            if ss["upgradable"]:
+                referenced_hashes.update(int(x) for x in np.unique(ss["all_new_h"][ss["all_new_w"] > 0.0]))
         needed_extra_names: set[str] = set()
         for hv in referenced_hashes:
             if hv in extra_by_hash:
@@ -1613,7 +1639,7 @@ def upgrade_merged_units_to_ias_custom_rig(
         _shift_toc_header_offsets(toc, (0x4C, 0x50, 0x54, 0x58, 0x5C, 0x60, 0x64, 0x70), old_t_end_aligned, t_delta)
 
         # ── D. Rebuild BoneInfo with unified skin palette & InverseBindMatrices ──
-        active_hashes = sorted(set(int(x) for x in np.unique(all_new_h[all_new_w > 0.0])) & set(hash_to_node_idx.keys()))
+        active_hashes = sorted(referenced_hashes & set(hash_to_node_idx.keys()))
         if not active_hashes:
             active_hashes = [_murmur32_hd2("head" if is_helmet else "hips")]
         real_indices = [hash_to_node_idx[h] for h in active_hashes]
@@ -1668,30 +1694,44 @@ def upgrade_merged_units_to_ias_custom_rig(
         toc = bytearray(bytes(toc[:bone_info_off_new]) + bytes(bi_block) + bytes(toc[stream_info_off_new:]))
         _shift_toc_header_offsets(toc, (0x5C, 0x60, 0x64, 0x70), stream_info_off_new, bi_delta)
 
-        # ── E. Encode Stream#0 vertex buffer & update MeshInfo TransformIndex + CullingBounds ──
-        pos_f32 = all_new_pos.astype(np.float32)
-        oct_u32 = _encode_oct_normals_vec(all_new_nrm)
-        bw_f16 = all_new_w.astype(np.float16)
+        # ── E. Encode ALL upgraded visual stream vertex buffers & update MeshInfo TransformIndex + CullingBounds ──
+        bounds_chunks: list[np.ndarray] = []
+        total_up_verts = 0
+        for ss in stream_states:
+            if not ss["upgradable"]:
+                continue
+            s_verts = ss["st_verts"]
+            s_stride = ss["st_stride"]
+            s_vo = ss["st_vo"]
+            total_up_verts += s_verts
+            pos_f32 = ss["all_new_pos"].astype(np.float32)
+            oct_u32 = _encode_oct_normals_vec(ss["all_new_nrm"])
+            bw_f16 = ss["all_new_w"].astype(np.float16)
 
-        pal_idx_arr = np.zeros((st0_verts, 4), dtype=np.uint32)
-        for slot_k in range(4):
-            col_h = all_new_h[:, slot_k]
-            col_w = all_new_w[:, slot_k]
-            for h_val, p_slot in hash_to_pal_slot.items():
-                m_h = (col_w > 0.0) & (col_h == h_val)
-                if np.any(m_h):
-                    pal_idx_arr[m_h, slot_k] = p_slot
+            pal_idx_arr = np.zeros((s_verts, 4), dtype=np.uint32)
+            s_h = ss["all_new_h"]
+            s_w = ss["all_new_w"]
+            for slot_k in range(4):
+                col_h = s_h[:, slot_k]
+                col_w = s_w[:, slot_k]
+                for h_val, p_slot in hash_to_pal_slot.items():
+                    m_h = (col_w > 0.0) & (col_h == h_val)
+                    if np.any(m_h):
+                        pal_idx_arr[m_h, slot_k] = p_slot
 
-        vbuf_all[:, pos_off : pos_off + 12] = pos_f32.view(np.uint8).reshape(st0_verts, 12)
-        vbuf_all[:, nrm_off : nrm_off + 4] = oct_u32.view(np.uint8).reshape(st0_verts, 4)
-        vbuf_all[:, bw_off : bw_off + 8] = bw_f16.view(np.uint8).reshape(st0_verts, 8)
-        for bic_fmt, bic_off in bi_comps:
-            if bic_fmt == 28:
-                vbuf_all[:, bic_off : bic_off + 4] = pal_idx_arr.astype(np.uint8)
-            elif bic_fmt == 24:
-                vbuf_all[:, bic_off : bic_off + 16] = pal_idx_arr.astype(np.uint32).view(np.uint8).reshape(st0_verts, 16)
+            vb = ss["vbuf_all"]
+            vb[:, ss["pos_off"] : ss["pos_off"] + 12] = pos_f32.view(np.uint8).reshape(s_verts, 12)
+            vb[:, ss["nrm_off"] : ss["nrm_off"] + 4] = oct_u32.view(np.uint8).reshape(s_verts, 4)
+            vb[:, ss["bw_off"] : ss["bw_off"] + 8] = bw_f16.view(np.uint8).reshape(s_verts, 8)
+            for bic_fmt, bic_off in ss["bi_comps"]:
+                if bic_fmt == 28:
+                    vb[:, bic_off : bic_off + 4] = pal_idx_arr.astype(np.uint8)
+                elif bic_fmt == 24:
+                    vb[:, bic_off : bic_off + 16] = pal_idx_arr.astype(np.uint32).view(np.uint8).reshape(s_verts, 16)
 
-        gpu[st0_vo : st0_vo + st0_verts * st0_stride] = vbuf_all.tobytes()
+            gpu[s_vo : s_vo + s_verts * s_stride] = vb.tobytes()
+            cov = ss["covered_mask"]
+            bounds_chunks.append(pos_f32[cov] if np.any(cov) else pos_f32)
 
         mesh_info_off_new = struct.unpack_from("<I", toc, 0x64)[0]
         for mi_all in range(m_cnt):
@@ -1701,7 +1741,7 @@ def upgrade_merged_units_to_ias_custom_rig(
             if old_xf_a in old_to_new_idx:
                 struct.pack_into("<I", toc, m_at_a + 48, old_to_new_idx[old_xf_a])
 
-        bounds_pts = pos_f32[covered_mask] if np.any(covered_mask) else pos_f32
+        bounds_pts = np.vstack(bounds_chunks) if bounds_chunks else np.zeros((1, 3), dtype=np.float32)
         min_xyz = bounds_pts.min(axis=0) - 0.35
         max_xyz = bounds_pts.max(axis=0) + 0.35
         max_rad = max(float(np.sqrt((bounds_pts ** 2).sum(axis=1)).max()) + 0.35, 2.5)
@@ -1728,7 +1768,7 @@ def upgrade_merged_units_to_ias_custom_rig(
         )
         logs.append(
             f"Upgraded IAS Unit {uhex} ({'Helmet' if is_helmet else 'Body/Outfit'}): "
-            f"verts={st0_verts}, transform_nodes={new_t_cnt}, skin_palette={nb_pal}, extra_phys={len(needed_extra_names)}"
+            f"verts={total_up_verts}, transform_nodes={new_t_cnt}, skin_palette={nb_pal}, extra_phys={len(needed_extra_names)}"
         )
 
     return upgraded, logs

@@ -1324,7 +1324,7 @@ def _convert_unit_to_ias_point(unit_toc: bytes, unit_gpu: bytes) -> tuple[bytes,
     for so in soffs:
         at = stream_at + so
         cnt = struct.unpack_from("<Q", toc, at + 328)[0]
-        _verts, stride = struct.unpack_from("<II", toc, at + 352)
+        verts, stride = struct.unpack_from("<II", toc, at + 352)
         vo, vs, io, isz = struct.unpack_from("<IIII", toc, at + 416)
         cursor = 0
         pos_off = 0
@@ -1338,31 +1338,35 @@ def _convert_unit_to_ias_point(unit_toc: bytes, unit_gpu: bytes) -> tuple[bytes,
                 pos_off = cursor
                 pos_sz = sz
             cursor += sz
+        # Zero EVERY vertex position across EVERY stream (not just vertex 0 of section 0!)
+        # so multi-stream / culling-cube placeholder vertices never report a non-zero extent.
+        for vi in range(verts):
+            p_start = vo + vi * stride + pos_off
+            if 0 <= p_start <= len(gpu) - pos_sz:
+                gpu[p_start : p_start + pos_sz] = b"\x00" * pos_sz
         # Zero all index bytes so every triangle references local vertex 0 `(0, 0, 0)` (`highest=0 -> actual=1`)
         if 0 <= io <= len(gpu) - isz and isz > 0:
             gpu[io : io + isz] = b"\x00" * isz
         streams_info.append((stride, vo, vs, pos_off, pos_sz, isz))
 
-    # Ensure each mesh has vertex 0 position == 0 and total face_count == 1 across sections
+    # Shrink every mesh section to 1 vertex / 1 degenerate face and tighten CullingBounds
     mcount = struct.unpack_from("<I", toc, mesh_at)[0]
     moffs = struct.unpack_from(f"<{mcount}I", toc, mesh_at + 4)
     for mo in moffs:
         at = mesh_at + mo
+        if at + 36 <= len(toc):
+            struct.pack_into("<7f", toc, at + 8, -0.0001, -0.0001, -0.0001, 0.0001, 0.0001, 0.0001, 0.0002)
         slot = struct.unpack_from("<I", toc, at + 60)[0]
         secs, sec_off = struct.unpack_from("<II", toc, at + 120)
         if slot < len(streams_info) and secs >= 1:
-            stride, vo, vs, pos_off, pos_sz, _ = streams_info[slot]
-            v_off = struct.unpack_from("<I", toc, at + sec_off + 4)[0]
-            p_start = vo + v_off * stride + pos_off
-            if 0 <= p_start <= len(gpu) - pos_sz:
-                gpu[p_start : p_start + pos_sz] = b"\x00" * pos_sz
-            # Force section 0 count=3 (1 face) and remaining sections count=0
+            # Force section 0 vertex_count=1 & index_count=3 (1 face) and remaining sections 0
             for si in range(secs):
                 s_at = at + sec_off + 24 * si
-                mat_i, sv_off, s_decl, si_off, s_cnt, s_unk = struct.unpack_from("<6I", toc, s_at)
-                want_cnt = 3 if si == 0 else 0
-                if s_cnt != want_cnt:
-                    struct.pack_into("<6I", toc, s_at, mat_i, sv_off, s_decl, 0 if si > 0 else si_off, want_cnt, s_unk)
+                mat_i, sv_off, _sv_cnt, si_off, _s_cnt, s_unk = struct.unpack_from("<6I", toc, s_at)
+                if si == 0:
+                    struct.pack_into("<6I", toc, s_at, mat_i, sv_off, 1, si_off, 3, s_unk)
+                else:
+                    struct.pack_into("<6I", toc, s_at, mat_i, sv_off, 0, 0, 0, s_unk)
 
     return bytes(toc), bytes(gpu)
 

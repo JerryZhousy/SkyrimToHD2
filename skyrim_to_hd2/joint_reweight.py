@@ -609,8 +609,24 @@ def compute_knee_weight_blend(
 
 
 @dataclass
+class _DecodedStream:
+    st_i: int
+    st_verts: int
+    st_stride: int
+    st_vo: int
+    pos_off: int
+    nrm_off: int
+    bw_off: int
+    bi_comps: list[tuple[int, int]]
+    vbuf_all: np.ndarray
+    ibuf_all: np.ndarray
+    changed: bool = False
+
+
+@dataclass
 class _DecodedUnitSlice:
     mi: int
+    st_i: int
     xf_i: int
     lod_i: int
     v_start: int
@@ -637,14 +653,7 @@ class _DecodedUnit:
     old_hashes: list[int]
     old_links: list[tuple[int, int]]
     old_worlds: list[np.ndarray]
-    pos_off: int
-    nrm_off: int
-    bw_off: int
-    bi_comps: list[tuple[int, int]]
-    st0_verts: int
-    st0_stride: int
-    st0_vo: int
-    vbuf_all: np.ndarray
+    streams: list[_DecodedStream | None]
     slices: list[_DecodedUnitSlice]
     bone_pos_by_name: dict[str, np.ndarray]
 
@@ -733,43 +742,60 @@ def _decode_unit(ent: PatchEntryPayload) -> _DecodedUnit | None:
         if nm is not None and nm not in bone_pos_by_name:
             bone_pos_by_name[nm] = old_worlds[i][3, :3].copy()
 
-    st0_rel = struct.unpack_from("<I", toc, stream_info_off + 4)[0]
-    st0_at = stream_info_off + st0_rel
-    n_comp = struct.unpack_from("<Q", toc, st0_at + 328)[0]
-    st0_verts, st0_stride = struct.unpack_from("<II", toc, st0_at + 352)
-    st0_idx_cnt, st0_idx_t = struct.unpack_from("<II", toc, st0_at + 392)
-    st0_vo, _st0_vs, st0_io, _st0_is = struct.unpack_from("<IIII", toc, st0_at + 416)
-    if st0_verts == 0:
+    scount = struct.unpack_from("<I", toc, stream_info_off)[0]
+    decoded_streams: list[_DecodedStream | None] = []
+    for s_idx in range(scount):
+        s_rel = struct.unpack_from("<I", toc, stream_info_off + 4 + s_idx * 4)[0]
+        s_at = stream_info_off + s_rel
+        n_comp = struct.unpack_from("<Q", toc, s_at + 328)[0]
+        st_verts, st_stride = struct.unpack_from("<II", toc, s_at + 352)
+        st_idx_cnt, st_idx_t = struct.unpack_from("<II", toc, s_at + 392)
+        st_vo, _st_vs, st_io, _st_is = struct.unpack_from("<IIII", toc, s_at + 416)
+        if st_verts == 0:
+            decoded_streams.append(None)
+            continue
+
+        pos_off = nrm_off = bw_off = -1
+        bi_comps: list[tuple[int, int]] = []
+        cur_b = 0
+        ok_fmt = True
+        for ci in range(n_comp):
+            kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, s_at + 8 + 20 * ci)
+            eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
+            if eff_fmt not in _FMT_SIZES:
+                ok_fmt = False
+                break
+            bsz = _FMT_SIZES[eff_fmt]
+            if kind == 0 and cidx == 0:
+                pos_off = cur_b
+            elif kind == 1 and cidx == 0:
+                nrm_off = cur_b
+            elif kind == 7 and cidx == 0:
+                bw_off = cur_b
+            elif kind == 6:
+                bi_comps.append((eff_fmt, cur_b))
+            cur_b += bsz
+
+        if (not ok_fmt) or pos_off < 0 or bw_off < 0 or not bi_comps:
+            decoded_streams.append(None)
+            continue
+
+        vbuf_all = np.frombuffer(gpu, dtype=np.uint8, count=st_verts * st_stride, offset=st_vo).reshape(st_verts, st_stride).copy()
+        idx_dt = np.uint32 if st_idx_t == 1 else np.uint16
+        ibuf_all = np.frombuffer(gpu, dtype=idx_dt, count=st_idx_cnt, offset=st_io).astype(np.int32)
+        decoded_streams.append(
+            _DecodedStream(
+                st_i=s_idx, st_verts=st_verts, st_stride=st_stride, st_vo=st_vo,
+                pos_off=pos_off, nrm_off=nrm_off, bw_off=bw_off, bi_comps=bi_comps,
+                vbuf_all=vbuf_all, ibuf_all=ibuf_all,
+            )
+        )
+
+    if not any(ds is not None for ds in decoded_streams):
         return None
-
-    pos_off = nrm_off = bw_off = -1
-    bi_comps: list[tuple[int, int]] = []
-    cur_b = 0
-    for ci in range(n_comp):
-        kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, st0_at + 8 + 20 * ci)
-        eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
-        if eff_fmt not in _FMT_SIZES:
-            return None
-        bsz = _FMT_SIZES[eff_fmt]
-        if kind == 0 and cidx == 0:
-            pos_off = cur_b
-        elif kind == 1 and cidx == 0:
-            nrm_off = cur_b
-        elif kind == 7 and cidx == 0:
-            bw_off = cur_b
-        elif kind == 6:
-            bi_comps.append((eff_fmt, cur_b))
-        cur_b += bsz
-
-    if pos_off < 0 or bw_off < 0 or not bi_comps:
-        return None
-
-    vbuf_all = np.frombuffer(gpu, dtype=np.uint8, count=st0_verts * st0_stride, offset=st0_vo).reshape(st0_verts, st0_stride).copy()
-    idx_dt = np.uint32 if st0_idx_t == 1 else np.uint16
-    ibuf_all = np.frombuffer(gpu, dtype=idx_dt, count=st0_idx_cnt, offset=st0_io).astype(np.int32)
 
     m_cnt = struct.unpack_from("<I", toc, mesh_info_off)[0]
-    slice_done: set[tuple[int, int]] = set()
+    slice_done: set[tuple[int, int, int]] = set()
     slices: list[_DecodedUnitSlice] = []
 
     for mi in range(m_cnt):
@@ -779,28 +805,29 @@ def _decode_unit(ent: PatchEntryPayload) -> _DecodedUnit | None:
         lod_i = struct.unpack_from("<i", toc, m_at + 56)[0]
         st_i = struct.unpack_from("<I", toc, m_at + 60)[0]
         nsec, sec_o = struct.unpack_from("<II", toc, m_at + 120)
-        if lod_i < 0 or st_i != 0 or nsec == 0:
+        if lod_i < 0 or st_i >= len(decoded_streams) or decoded_streams[st_i] is None or nsec == 0:
             continue
+        ds = decoded_streams[st_i]
         secs = [struct.unpack_from("<6I", toc, m_at + sec_o + 24 * si) for si in range(nsec)]
         v_start = min(s[1] for s in secs)
         v_end = max(s[1] + s[2] for s in secs)
-        if v_end <= v_start or (v_start, v_end) in slice_done:
+        if v_end <= v_start or (st_i, v_start, v_end) in slice_done:
             continue
-        slice_done.add((v_start, v_end))
+        slice_done.add((st_i, v_start, v_end))
         vc = v_end - v_start
 
         W_mesh = old_worlds[xf_i] if xf_i < len(old_worlds) else np.eye(4)
-        vslice = vbuf_all[v_start:v_end]
-        loc_pos = vslice[:, pos_off : pos_off + 12].copy().view(np.float32).reshape(vc, 3).astype(np.float64)
+        vslice = ds.vbuf_all[v_start:v_end]
+        loc_pos = vslice[:, ds.pos_off : ds.pos_off + 12].copy().view(np.float32).reshape(vc, 3).astype(np.float64)
         pts_w = loc_pos @ W_mesh[:3, :3] + W_mesh[3, :3]
-        if nrm_off >= 0:
-            loc_nrm = _decode_oct_normals(vslice[:, nrm_off : nrm_off + 4].copy().view(np.uint32).reshape(vc))
+        if ds.nrm_off >= 0:
+            loc_nrm = _decode_oct_normals(vslice[:, ds.nrm_off : ds.nrm_off + 4].copy().view(np.uint32).reshape(vc))
             nrm_w = loc_nrm @ W_mesh[:3, :3]
         else:
             nrm_w = np.tile(np.array([[0.0, 1.0, 0.0]]), (vc, 1))
 
-        raw_bw = vslice[:, bw_off : bw_off + 8].copy().view(np.float16).reshape(vc, 4).astype(np.float64)
-        bi0_fmt, bi0_off = bi_comps[0]
+        raw_bw = vslice[:, ds.bw_off : ds.bw_off + 8].copy().view(np.float16).reshape(vc, 4).astype(np.float64)
+        bi0_fmt, bi0_off = ds.bi_comps[0]
         if bi0_fmt == 28:
             raw_bi = vslice[:, bi0_off : bi0_off + 4].copy().astype(np.int32)
         else:
@@ -810,7 +837,7 @@ def _decode_unit(ent: PatchEntryPayload) -> _DecodedUnit | None:
         tri_chunks: list[np.ndarray] = []
         for _m_idx_s, sv_off, _sv_cnt, si_off, si_cnt, s_grp in secs:
             if si_cnt >= 3:
-                s_tris = ibuf_all[si_off : si_off + si_cnt] + int(sv_off - v_start)
+                s_tris = ds.ibuf_all[si_off : si_off + si_cnt] + int(sv_off - v_start)
                 valid_v = s_tris[(s_tris >= 0) & (s_tris < vc)]
                 vert_grp[valid_v] = int(s_grp)
                 n_tri = len(s_tris) // 3
@@ -847,7 +874,7 @@ def _decode_unit(ent: PatchEntryPayload) -> _DecodedUnit | None:
 
         slices.append(
             _DecodedUnitSlice(
-                mi=mi, xf_i=xf_i, lod_i=lod_i, v_start=v_start, v_end=v_end,
+                mi=mi, st_i=st_i, xf_i=xf_i, lod_i=lod_i, v_start=v_start, v_end=v_end,
                 W_mesh=W_mesh, pts_w=pts_w, nrm_w=nrm_w, tris_local=tris_local,
                 vert_grp=vert_grp, mapped_h=mapped_h, mapped_w=mapped_w,
                 raw_bi=raw_bi, raw_bw=raw_bw, r_indices=r_indices, remaps=remaps,
@@ -859,9 +886,7 @@ def _decode_unit(ent: PatchEntryPayload) -> _DecodedUnit | None:
     return _DecodedUnit(
         toc=toc, gpu=gpu, ver=ver, old_t_cnt=old_t_cnt,
         old_hashes=old_hashes, old_links=old_links, old_worlds=old_worlds,
-        pos_off=pos_off, nrm_off=nrm_off, bw_off=bw_off, bi_comps=bi_comps,
-        st0_verts=st0_verts, st0_stride=st0_stride, st0_vo=st0_vo,
-        vbuf_all=vbuf_all, slices=slices, bone_pos_by_name=bone_pos_by_name,
+        streams=decoded_streams, slices=slices, bone_pos_by_name=bone_pos_by_name,
     )
 
 
@@ -1063,12 +1088,17 @@ def align_route_b_units_knee_depth(
             else:
                 loc_new = pts_new - t[None, :]
 
-            du.vbuf_all[sl.v_start : sl.v_end, du.pos_off : du.pos_off + 12] = (
+            ds = du.streams[sl.st_i]
+            assert ds is not None
+            ds.vbuf_all[sl.v_start : sl.v_end, ds.pos_off : ds.pos_off + 12] = (
                 loc_new.astype(np.float32).view(np.uint8).reshape(vc, 12)
             )
+            ds.changed = True
 
         if unit_changed:
-            du.gpu[du.st0_vo : du.st0_vo + du.st0_verts * du.st0_stride] = du.vbuf_all.tobytes()
+            for ds in du.streams:
+                if ds is not None and ds.changed:
+                    du.gpu[ds.st_vo : ds.st_vo + ds.st_verts * ds.st_stride] = ds.vbuf_all.tobytes()
             # Expand MeshInfo culling bounds slightly along +Y so shifted boots never clip.
             # MeshInfo layout: +0..7 unk/pad, +8..35 CullingBounds (<7f: minx,miny,minz,maxx,maxy,maxz,rad),
             # +36 (u[9]) is MeshInfo.Flags (0x109 = visible/skinned/shadow) — NEVER overwrite +36!
@@ -1244,20 +1274,25 @@ def apply_native_joint_weights(
                     unit_changed = True
 
             if slice_changed:
-                du.vbuf_all[sl.v_start : sl.v_end, du.bw_off : du.bw_off + 8] = (
+                ds = du.streams[sl.st_i]
+                assert ds is not None
+                ds.vbuf_all[sl.v_start : sl.v_end, ds.bw_off : ds.bw_off + 8] = (
                     sl.raw_bw.astype(np.float16).view(np.uint8).reshape(vc, 8)
                 )
-                for bic_fmt, bic_off in du.bi_comps:
+                for bic_fmt, bic_off in ds.bi_comps:
                     if bic_fmt == 28:
-                        du.vbuf_all[sl.v_start : sl.v_end, bic_off : bic_off + 4] = sl.raw_bi.astype(np.uint8)
+                        ds.vbuf_all[sl.v_start : sl.v_end, bic_off : bic_off + 4] = sl.raw_bi.astype(np.uint8)
                     elif bic_fmt == 24:
-                        du.vbuf_all[sl.v_start : sl.v_end, bic_off : bic_off + 16] = (
+                        ds.vbuf_all[sl.v_start : sl.v_end, bic_off : bic_off + 16] = (
                             sl.raw_bi.astype(np.uint32).view(np.uint8).reshape(vc, 16)
                         )
+                ds.changed = True
 
         if unit_changed:
             modified_count += 1
-            du.gpu[du.st0_vo : du.st0_vo + du.st0_verts * du.st0_stride] = du.vbuf_all.tobytes()
+            for ds in du.streams:
+                if ds is not None and ds.changed:
+                    du.gpu[ds.st_vo : ds.st_vo + ds.st_verts * ds.st_stride] = ds.vbuf_all.tobytes()
             out_units[uhex] = PatchEntryPayload(
                 file_id=ent.file_id,
                 type_id=ent.type_id,
