@@ -18,4 +18,5 @@
 | `constraints-and-protocols.md` | 活文档（每次新踩坑/改协议必更） | 天际 SE/LE NIF、`.jslot`/`MuErinRace`、骨架绕序、材质法线、Blender 拟合与高跟裸脚重摆、原生包与 IAS 二进制及伴随装配硬约束 |
 | `next-roadmap-20261204.md` | 规划文档（2026-12-04） | 阶段 1–3 提交后后续可推进事项路线图（P0 实机/差分/pose、P1 去 Blender 与 LOD 评估、P2 阶段 4 开源生态扩展、P3 工程化收尾） |
 | `changelog-archive-20261203.md` | 历史快照（2026-12-03，归档不改写） | `status-and-handover.md` 第 5 节压缩前 28 条逐轮长记录原文（2026-11-28 建仓 ~ 12-03），含各轮根因、偏移与实测数字；现行做法是 Git 记录 + 活文档一行摘要 |
+| `animation-mod-12-08-breakage-20261208.md` | 历史快照（2026-12-08） | 12-08 更新把玩家骨架从 90 骨改成 91 骨并重排索引后，动作 Mod 全部失效的取证（37/90 索引重合）、17 个精确锚点的来源、`data/bone_map_hd2_90_to_91_20261208.json` 映射方法与 `scan-anim-mods` / `repair-anim-patch` 用法 |
 | `pipeline-evolution-20261129.md` | 历史快照（2026-11-29，归档不改写） | 汇总建仓至双管线成型共 11 轮会话的演进脉络、实机报错根因以及被推翻的早期方案（含 `shoulder_drop_m = 0.040`、`a_ch.min() < 245`、脚部面片直接裁切等反例） |

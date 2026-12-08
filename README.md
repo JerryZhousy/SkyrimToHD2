@@ -127,6 +127,24 @@ python -m skyrim_to_hd2 refresh-prereq -c configs\my_outfit.json
 
 刷新后把新 ZIP 覆盖导入 HD2ModManager（同名 `[Prereq] SkyrimToHD2 Semi-Transparent Latex Renderer` 会自动替换旧节点），游戏内才会恢复正确的半透明排序。
 
+#### 游戏更新后检查 / 修复动作 Mod
+
+`animation` 资源只按骨骼索引寻址、不存骨骼名，游戏一改骨架布局，所有旧动作 Mod 都会驱动到错误的骨头（表现为姿势错乱、身体与护甲「大小不一」）。2026-12-08 更新把玩家骨架从 90 骨改成 91 骨并重排了大部分索引，可用下面两条命令体检并按映射重写：
+
+```powershell
+# 全库体检：列出骨骼数与当前骨架不符的动作 Mod（自带骨架的自定义角色 Mod 会自动排除）
+python -m skyrim_to_hd2 scan-anim-mods
+
+# 按映射重写某个 Mod 的 patch_0（输出到新目录，不动原文件）
+python -m skyrim_to_hd2 repair-anim-patch `
+  --patch "<MOD_DIR>\9ba626afa44a3aa3.patch_0" `
+  --mapping skyrim_to_hd2\data\bone_map_hd2_90_to_91_20261208.json `
+  --output out\anim_repair\<name> `
+  --game-data "<HD2_GAME_DATA>" --hd2mod-exe "<HD2_MOD_MANAGER>\bin\hd2mod.exe"
+```
+
+映射文件里的 `confidence` 标注了每根骨的依据（`anchor` / `offset-unique` / `offset-tie`）；`offset-tie`（手指节、披风等静止偏移完全相同的骨）只能按索引邻近度推断，换用后请在游戏内确认手型与布料。
+
 ---
 
 ## 核心配置项速查

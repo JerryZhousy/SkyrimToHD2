@@ -9,6 +9,17 @@ import sys
 
 from .bodyslide import discover_all_presets
 from .config import ProjectConfig
+from .hd2_anim import (
+    TYPE_ANIMATION,
+    TYPE_BONES,
+    StingrayAnimation,
+    animation_bone_count,
+    bones_bone_count,
+    extract_vanilla_animation,
+    remap_animation,
+    repack_patch,
+    scan_animation_patches,
+)
 from .hd2_base_mod import discover_hd2_base_mods
 from .ias_exporter import list_ias_armors
 from .mo2 import Mo2Vfs, discover_jslot_presets, discover_outfit_mods
@@ -218,6 +229,37 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_rp.add_argument("--config", "-c", help="Path to JSON/YAML config (supplies paths and output name)")
     p_rp.add_argument("--out-dir", default="", help="Override output directory for the prerequisite ZIP")
+
+    # scan-anim-mods
+    p_scan = sub.add_parser(
+        "scan-anim-mods",
+        help="Scan a mod library for animation patches authored on an older player-skeleton layout",
+    )
+    p_scan.add_argument("--config", "-c", help="Path to JSON/YAML config (for paths.hd2_mods_library)")
+    p_scan.add_argument("--library", default="", help="Mod library root (defaults to paths.hd2_mods_library)")
+    p_scan.add_argument(
+        "--expect-bones",
+        type=int,
+        default=91,
+        help="Bone count of the installed player skeleton (HD2 2026-12-08 build ships 91)",
+    )
+    p_scan.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    # repair-anim-patch
+    p_fix = sub.add_parser(
+        "repair-anim-patch",
+        help="Re-index animation clips in a patch_0 onto the current player skeleton using a bone map",
+    )
+    p_fix.add_argument("--patch", required=True, help="Path to the mod's *.patch_0 file")
+    p_fix.add_argument(
+        "--mapping",
+        default="",
+        help="Bone map JSON (defaults to the packaged 90->91 map for the 2026-12-08 build)",
+    )
+    p_fix.add_argument("--output", required=True, help="Directory to write the repaired patch into")
+    p_fix.add_argument("--expect-bones", type=int, default=0, help="Target bone count (defaults to the map's)")
+    p_fix.add_argument("--game-data", default="", help="Game data dir, used to borrow rest states from vanilla clips")
+    p_fix.add_argument("--hd2mod-exe", default="", help="hd2mod.exe path (needed with --game-data)")
 
     return p
 
@@ -549,6 +591,100 @@ def main(argv: list[str] | None = None) -> int:
         cfg = _load_or_make_config(args)
         info = inspect_project(cfg)
         print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "repair-anim-patch":
+        import tempfile
+
+        from .ias_exporter import parse_patch_toc
+
+        patch = Path(args.patch)
+        if not patch.is_file():
+            print(f"Error: patch not found: {patch}", file=sys.stderr)
+            return 2
+        map_path = Path(args.mapping) if args.mapping else (
+            Path(__file__).resolve().parent / "data" / "bone_map_hd2_90_to_91_20261208.json"
+        )
+        if not map_path.is_file():
+            print(f"Error: bone map not found: {map_path}", file=sys.stderr)
+            return 2
+        spec = json.loads(map_path.read_text("utf-8"))
+        mapping = {int(k): int(v) for k, v in spec["mapping"].items()}
+        confidence = spec.get("confidence") or {}
+        target_bones = args.expect_bones or int(spec.get("targetBoneCount") or 91)
+        _hdr, _off, payloads = parse_patch_toc(patch)
+
+        donor_dir: Path | None = None
+        if args.game_data and args.hd2mod_exe:
+            donor_dir = Path(tempfile.mkdtemp(prefix="s2h_anim_donor_"))
+        replacements: dict[int, bytes] = {}
+        report = []
+        for entry in payloads:
+            if entry.type_id != TYPE_ANIMATION:
+                continue
+            anim = StingrayAnimation.from_bytes(entry.toc_data)
+            donor = None
+            if donor_dir is not None:
+                donor = extract_vanilla_animation(Path(args.hd2mod_exe), Path(args.game_data), entry.file_id, donor_dir)
+            fixed = remap_animation(anim, mapping, target_bones, donor=donor)
+            data = fixed.to_bytes()
+            StingrayAnimation.from_bytes(data)  # round-trip guard before it ever reaches the game
+            replacements[entry.file_id] = data
+            uncertain = sum(1 for i in range(anim.bone_count)
+                            if confidence.get(str(i), "unknown") not in ("anchor", "offset-unique"))
+            report.append((entry.file_id, anim.bone_count, fixed.bone_count, len(anim.entries),
+                           len(fixed.entries), uncertain))
+
+        out_dir = Path(args.output)
+        out_patch = repack_patch(patch, replacements, out_dir)
+        print(f"[OK] Repaired patch: {out_patch}")
+        for fid, old_n, new_n, old_e, new_e, uncertain in report:
+            print(f"     {fid:#018x}: bones {old_n} -> {new_n}, entries {old_e} -> {new_e}, "
+                  f"{uncertain} bone(s) mapped from an ambiguous guess")
+        if any(r[5] for r in report):
+            print("[WARN] Bones counted above have more than one plausible target (identical rest offsets); "
+                  "verify the pose in game before shipping.")
+        return 0
+
+    if args.cmd == "scan-anim-mods":
+        cfg = ProjectConfig.load(args.config) if args.config else ProjectConfig()
+        library = Path(args.library or cfg.paths.hd2_mods_library)
+        if not library.is_dir():
+            print(f"Error: mod library not found: {library}", file=sys.stderr)
+            return 2
+        rows = scan_animation_patches(library, expect_bones=args.expect_bones)
+        clips = [r for r in rows if r.get("kind") == "animation"]
+        outdated = [r for r in clips if r.get("outdated")]
+        if args.json:
+            print(json.dumps({"library": str(library), "expectBones": args.expect_bones, "rows": rows},
+                             ensure_ascii=False, indent=2))
+            return 0
+        print(f"Library: {library}")
+        print(f"Player skeleton: {args.expect_bones} bones | animation clips found: {len(clips)}")
+        if not clips:
+            print("  (no animation patches in this library)")
+            return 0
+        by_mod: dict[str, list[dict]] = {}
+        for row in clips:
+            by_mod.setdefault(row["mod"], []).append(row)
+        print("  (only mods that are NOT self-consistent are listed; custom-rig character mods carry their own skeleton)")
+        for mod, items in sorted(by_mod.items()):
+            bad = [r for r in items if r.get("outdated")]
+            if not bad:
+                continue
+            print(f"  - {mod}  [BROKEN: {len(bad)}/{len(items)} clips]")
+            for row in bad:
+                extra = row.get("error") or f"{row['duration']}s, {row['entries']} entries"
+                print(f"      {row['fileId']:#018x} bones={row['boneCount']} ({extra})")
+        if outdated:
+            mods = sorted({r["mod"] for r in outdated})
+            print()
+            print(f"[WARN] {len(outdated)} clip(s) in {len(mods)} mod(s) target a skeleton layout that no longer "
+                  "exists; bone indices address the wrong bones, so the pose/animation plays mangled.")
+            print("       Fix requires the pre-update skeleton layout (or the author's re-export); disabling the "
+                  "mod is the safe interim step.")
+        else:
+            print("  all animation clips match a skeleton this game build still uses")
         return 0
 
     if args.cmd == "refresh-prereq":
