@@ -3082,7 +3082,11 @@ def _build_translucent_prereq_zip(build: _RouteBBuild) -> Path | None:
         build.hd2_logs.append(f"Built shared translucent prerequisite ZIP: {prereq}")
         return prereq
     except Exception as exc:
-        build.warnings.append(f"Translucent render_config prerequisite ZIP export failed: {exc}")
+        build.warnings.append(
+            "Translucent render_config prerequisite ZIP export failed: "
+            f"{exc} — materials are routed to the s2h_translucent_* queues, so this build must not be "
+            "delivered; run `python -m skyrim_to_hd2 refresh-prereq -c <config>` and rebuild."
+        )
         return None
 
 

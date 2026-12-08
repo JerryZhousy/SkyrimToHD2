@@ -10,6 +10,7 @@ alpha blending (`ONE / INV_SRC_ALPHA`, depth-write OFF), and optional `render_co
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -19,6 +20,7 @@ import subprocess
 import tempfile
 import uuid
 import zipfile
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1448,16 +1450,177 @@ def patch_render_config_toc(raw_toc: bytes) -> bytes:
     return encode_render_config_sjson(tree)
 
 
+def _collect_named_entries(node: Any, counter: Counter) -> None:
+    """Count every `name` field in a decoded `render_config` tree (passes hide inside branches)."""
+    if isinstance(node, dict):
+        name = node.get("name")
+        if isinstance(name, str):
+            counter[name] += 1
+        for value in node.values():
+            _collect_named_entries(value, counter)
+    elif isinstance(node, list):
+        for value in node:
+            _collect_named_entries(value, counter)
+
+
+def validate_patched_render_config(raw_vanilla: bytes, patched: bytes) -> None:
+    """Assert the patched `render_config` is a strict superset of the vanilla tree.
+
+    A game patch that reshapes `render_config` (new passes such as `wind_canopy_mask`, new input
+    resources such as `weather_shelter_volume`) silently breaks a prerequisite ZIP built from an
+    older tree: the whole TOC is replaced, so every vanilla addition disappears and the game falls
+    back to wrong UI/particle state (the 2026-12-08 Arrowhead UI + particle rework made rendering
+    presets scale the HUD by 400%). Refuse to ship such a package instead of corrupting the game.
+    """
+    vanilla = decode_render_config_sjson(raw_vanilla)
+    result = decode_render_config_sjson(patched)
+    if not isinstance(vanilla, dict) or not isinstance(result, dict):
+        raise ValueError("render_config root is not a dictionary")
+
+    missing_sections = sorted(set(vanilla) - set(result))
+    if missing_sections:
+        raise ValueError(f"patched render_config dropped root sections: {missing_sections}")
+
+    vanilla_layers = set(vanilla.get("layer_configs") or {})
+    patched_layers = set(result.get("layer_configs") or {})
+    missing_layers = sorted(vanilla_layers - patched_layers)
+    if missing_layers:
+        raise ValueError(f"patched render_config dropped layers: {missing_layers}")
+
+    vanilla_names: Counter = Counter()
+    patched_names: Counter = Counter()
+    _collect_named_entries(vanilla, vanilla_names)
+    _collect_named_entries(result, patched_names)
+    lost = sorted(name for name, count in vanilla_names.items() if patched_names[name] < count)
+    if lost:
+        raise ValueError(f"patched render_config dropped vanilla passes: {lost}")
+
+    for queue in (QUEUE_WORLD_PREREQ, QUEUE_UI_PREREQ, QUEUE_THUMB_PREREQ):
+        if not patched_names[queue]:
+            raise ValueError(f"patched render_config missing inserted queue {queue}")
+
+
+HD2_STEAM_APP_ID = 553850
+_RENDER_CONFIG_CACHE_STEM = f"render_config_0x{RENDER_CONFIG_FILE_ID:016x}"
+
+
+def _render_config_cache_paths(cache_dir: Path) -> tuple[Path, Path]:
+    return (
+        cache_dir / f"{_RENDER_CONFIG_CACHE_STEM}.toc",
+        cache_dir / f"{_RENDER_CONFIG_CACHE_STEM}.meta.json",
+    )
+
+
+def _read_render_config_cache_meta(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def game_build_fingerprint(game_data_dir: Path) -> dict[str, Any]:
+    """Fingerprint the installed HD2 build so cached vanilla assets can be invalidated.
+
+    The primary signal is Steam's `appmanifest_553850.acf` (`buildid`): a game patch rewrites it,
+    while HD2ModManager imports only add `*.patch_*` files to `data/` and never touch it. When the
+    manifest is unavailable, fall back to the newest mtime among the game's base archives (mod
+    patch files are excluded so installing a mod does not look like a game update).
+    """
+    root = Path(game_data_dir)
+    manifest: Path | None = None
+    for parent in (root, *list(root.parents)[:4]):
+        for candidate in (
+            parent / "steamapps" / f"appmanifest_{HD2_STEAM_APP_ID}.acf",
+            parent / f"appmanifest_{HD2_STEAM_APP_ID}.acf",
+        ):
+            if candidate.is_file():
+                manifest = candidate
+                break
+        if manifest is not None:
+            break
+
+    info: dict[str, Any] = {}
+    if manifest is not None:
+        try:
+            text = manifest.read_text("utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        build_id = re.search(r'"buildid"\s+"(\d+)"', text)
+        if build_id:
+            info["build_id"] = build_id.group(1)
+        last_updated = re.search(r'"LastUpdated"\s+"(\d+)"', text)
+        if last_updated:
+            info["last_updated"] = last_updated.group(1)
+        info["manifest"] = str(manifest)
+
+    newest_ns = 0
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if ".patch_" in entry.name or entry.name.endswith(".tmp"):
+                    continue
+                try:
+                    if entry.is_file():
+                        newest_ns = max(newest_ns, entry.stat().st_mtime_ns)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    if newest_ns:
+        info["data_mtime_ns"] = newest_ns
+    return info
+
+
+def _render_config_cache_is_fresh(
+    raw: bytes,
+    meta: dict[str, Any],
+    fingerprint: dict[str, Any],
+    toc_mtime_ns: int,
+) -> bool:
+    """Decide whether a cached vanilla `render_config` still matches the installed game build."""
+    if not meta:
+        return False
+    size = meta.get("size")
+    if isinstance(size, int) and size != len(raw):
+        return False
+    digest = meta.get("sha256")
+    if isinstance(digest, str) and digest and hashlib.sha256(raw).hexdigest() != digest:
+        return False
+    build_id = fingerprint.get("build_id")
+    if build_id:
+        return str(meta.get("build_id") or "") == build_id
+    if os.environ.get("S2H_TRUST_RENDER_CONFIG_CACHE") == "1":
+        return True
+    data_mtime_ns = fingerprint.get("data_mtime_ns")
+    if isinstance(data_mtime_ns, int) and data_mtime_ns:
+        return toc_mtime_ns >= data_mtime_ns
+    return False
+
+
 def _extract_vanilla_render_config(
     game_data_dir: Path,
     hd2mod_exe: Path | None,
     cache_dir: Path | None = None,
+    *,
+    force_refresh: bool = False,
 ) -> bytes:
-    """Load vanilla `render_config` `0xee6b1ba7e22d71ed` (cached after first extraction)."""
+    """Load vanilla `render_config` `0xee6b1ba7e22d71ed`, re-extracting when the game build changes."""
+    fingerprint = game_build_fingerprint(Path(game_data_dir))
+    toc_path: Path | None = None
+    meta_path: Path | None = None
     if cache_dir is not None:
-        cpath = cache_dir / "render_config_0xee6b1ba7e22d71ed.toc"
-        if cpath.is_file() and cpath.stat().st_size > 1000:
-            return cpath.read_bytes()
+        cache_dir = Path(cache_dir)
+        toc_path, meta_path = _render_config_cache_paths(cache_dir)
+        if not force_refresh and toc_path.is_file() and toc_path.stat().st_size > 1000:
+            raw = toc_path.read_bytes()
+            if _render_config_cache_is_fresh(
+                raw,
+                _read_render_config_cache_meta(meta_path),
+                fingerprint,
+                toc_path.stat().st_mtime_ns,
+            ):
+                return raw
 
     if hd2mod_exe is None or not hd2mod_exe.is_file():
         raise FileNotFoundError("hd2mod.exe is required to extract vanilla render_config 0xee6b1ba7e22d71ed")
@@ -1486,9 +1649,25 @@ def _extract_vanilla_render_config(
                 raise FileNotFoundError("Extracted render_config .toc not found")
             toc_file = matches[0]
         raw = toc_file.read_bytes()
-    if cache_dir is not None:
+    if cache_dir is not None and toc_path is not None and meta_path is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        (cache_dir / "render_config_0xee6b1ba7e22d71ed.toc").write_bytes(raw)
+        toc_path.write_bytes(raw)
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "size": len(raw),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "build_id": fingerprint.get("build_id"),
+                    "last_updated": fingerprint.get("last_updated"),
+                    "manifest": fingerprint.get("manifest"),
+                    "game_data_dir": str(game_data_dir),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            "utf-8",
+        )
     return raw
 
 
@@ -1507,10 +1686,19 @@ def build_translucent_prerequisite_zip(
     cache_dir: Path | None = None,
     raw_render_config_toc: bytes | None = None,
     header_prefix: bytes | None = None,
+    *,
+    force_refresh_render_config: bool = False,
 ) -> Path:
     """Create shared HD2ModManager prerequisite ZIP enabling 1-RT semi-transparent rendering."""
-    raw_rc = raw_render_config_toc or _extract_vanilla_render_config(game_data_dir, hd2mod_exe, cache_dir=cache_dir)
+    fingerprint = game_build_fingerprint(Path(game_data_dir))
+    raw_rc = raw_render_config_toc or _extract_vanilla_render_config(
+        game_data_dir,
+        hd2mod_exe,
+        cache_dir=cache_dir,
+        force_refresh=force_refresh_render_config,
+    )
     patched_rc = patch_render_config_toc(raw_rc)
+    validate_patched_render_config(raw_rc, patched_rc)
     hdr = header_prefix if header_prefix is not None else _find_clean_header_prefix(game_data_dir)
 
     with tempfile.TemporaryDirectory(prefix="s2h_prereq_") as td:
@@ -1539,12 +1727,15 @@ def build_translucent_prerequisite_zip(
             if not sidecar.exists():
                 sidecar.write_bytes(b"")
         manifest = {
-            "Version": 1,
+            "Version": 2,
             "Guid": str(uuid.uuid5(uuid.NAMESPACE_DNS, "skyrim2hd2.prereq.translucent_render_config")),
             "Name": "[Prereq] SkyrimToHD2 Semi-Transparent Latex Renderer",
             "Description": (
                 "Shared render_config (0xee6b1ba7e22d71ed) prerequisite adding single-RT "
-                "hdr0_fullres + ui_3d + thumbnail_ui_3d back-to-front translucent queues."
+                "hdr0_fullres + ui_3d + thumbnail_ui_3d back-to-front translucent queues "
+                f"(rebuilt from vanilla {len(raw_rc)} B / sha256 "
+                f"{hashlib.sha256(raw_rc).hexdigest()[:16]} / game build "
+                f"{fingerprint.get('build_id') or 'unknown'})."
             ),
         }
         output_zip.parent.mkdir(parents=True, exist_ok=True)

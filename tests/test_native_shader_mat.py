@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -32,12 +33,14 @@ from skyrim_to_hd2.native_shader_mat import (
     _SJsonInt,
     _build_anim_mod_hlsl_expr,
     _parse_and_verify_gpu_blocks,
+    _render_config_cache_is_fresh,
     build_translucent_prerequisite_zip,
     compile_hlsl,
     decode_render_config_sjson,
     disassemble_dxbc,
     dxbc_checksum,
     encode_render_config_sjson,
+    game_build_fingerprint,
     load_carrier_material,
     load_opaque_emissive_carrier,
     murmur64a,
@@ -47,6 +50,7 @@ from skyrim_to_hd2.native_shader_mat import (
     patch_opaque_emissive_carrier_toc_and_gpu,
     patch_render_config_toc,
     rebuild_dxbc_chunks,
+    validate_patched_render_config,
     validate_pixel_shader_dxbc,
     verify_gpu_program_layout,
 )
@@ -173,7 +177,67 @@ class TestNativeShaderMaterial(unittest.TestCase):
                 entry0 = struct.unpack_from("<7Q6I", p0_bytes, 72 + 32)
                 self.assertEqual((entry0[10], entry0[11]), (0, 64))
                 mf = json.loads(zf.read("manifest.json"))
-                self.assertEqual(mf["Version"], 1)
+                self.assertEqual(mf["Version"], 2)
+
+    def test_render_config_patch_preserves_new_vanilla_passes(self) -> None:
+        """A vanilla update adding passes/resources must survive the queue insertion."""
+        tree = decode_render_config_sjson(_build_synthetic_render_config())
+        tree["global_resources"] = [
+            {"name": "weather_shelter_volume", "type": "VOLUME_TEXTURE"},
+        ]
+        tree["layer_configs"]["default"].insert(
+            2,
+            {
+                "name": "wind_canopy_mask",
+                "render_targets": ["wind_canopy_mask"],
+                "depth_stencil_target": "depth_stencil_buffer",
+                "sort": "NONE",
+            },
+        )
+        raw = encode_render_config_sjson(tree)
+
+        patched = patch_render_config_toc(raw)
+        validate_patched_render_config(raw, patched)
+        patched_tree = decode_render_config_sjson(patched)
+        self.assertEqual(
+            [p.get("name") for p in patched_tree["layer_configs"]["default"]],
+            ["hdr_transparent", "hdr_screen_effects", None, "wind_canopy_mask", None],
+        )
+        self.assertEqual(patched_tree["global_resources"][0]["name"], "weather_shelter_volume")
+
+        # A prerequisite built from an older tree would drop the new pass: that must be rejected.
+        with self.assertRaises(ValueError):
+            validate_patched_render_config(patched, raw)
+
+    def test_render_config_cache_is_invalidated_by_game_build_change(self) -> None:
+        raw = _build_synthetic_render_config()
+        meta = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "build_id": "1000"}
+        self.assertTrue(_render_config_cache_is_fresh(raw, meta, {"build_id": "1000"}, 0))
+        self.assertFalse(_render_config_cache_is_fresh(raw, meta, {"build_id": "2000"}, 0))
+        self.assertFalse(_render_config_cache_is_fresh(raw, {}, {"build_id": "1000"}, 0))
+        self.assertFalse(
+            _render_config_cache_is_fresh(raw, {**meta, "sha256": "0" * 64}, {"build_id": "1000"}, 0)
+        )
+        # Without a Steam manifest the cache stays valid only if it is newer than the base archives.
+        self.assertFalse(_render_config_cache_is_fresh(raw, meta, {"data_mtime_ns": 10**18}, 1))
+        self.assertTrue(_render_config_cache_is_fresh(raw, meta, {"data_mtime_ns": 1}, 10**18))
+
+    def test_game_build_fingerprint_reads_steam_appmanifest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            steamapps = Path(td) / "steamapps"
+            data_dir = steamapps / "common" / "Helldivers 2" / "data"
+            data_dir.mkdir(parents=True)
+            (data_dir / "9ba626afa44a3aa3.patch_0").write_bytes(b"\x00" * 16)
+            (steamapps / "appmanifest_553850.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"553850"\n\t"buildid"\t\t"20261208"\n'
+                '\t"LastUpdated"\t\t"1796763000"\n}\n',
+                "utf-8",
+            )
+            fingerprint = game_build_fingerprint(data_dir)
+            self.assertEqual(fingerprint["build_id"], "20261208")
+            self.assertEqual(fingerprint["last_updated"], "1796763000")
+            # Mod patch files are ignored so installing a mod never looks like a game update.
+            self.assertEqual(fingerprint.get("data_mtime_ns", 0), 0)
 
     def test_material_compiler_auto_and_explicit_native_latex_config_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:

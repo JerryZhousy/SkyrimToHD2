@@ -12,6 +12,7 @@ from .config import ProjectConfig
 from .hd2_base_mod import discover_hd2_base_mods
 from .ias_exporter import list_ias_armors
 from .mo2 import Mo2Vfs, discover_jslot_presets, discover_outfit_mods
+from .native_shader_mat import build_translucent_prerequisite_zip, game_build_fingerprint
 from .pipeline import inspect_project, run_pipeline
 from .selector import run_interactive_selector, scan_outfit_catalog
 from .wizard import run_interactive_wizard
@@ -209,6 +210,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--import-plan", action="store_true", help="Run hd2mod import inspect/plan/validate after vpk2patch")
     p_build.add_argument("--import-apply", action="store_true", help="Apply validated import plan to HD2ModManager library (requires Manager closed)")
     p_build.add_argument("--add-to-profile", default="", help="Profile name (e.g. active) when importing")
+
+    # refresh-prereq
+    p_rp = sub.add_parser(
+        "refresh-prereq",
+        help="Rebuild the shared translucent render_config prerequisite ZIP against the installed game build",
+    )
+    p_rp.add_argument("--config", "-c", help="Path to JSON/YAML config (supplies paths and output name)")
+    p_rp.add_argument("--out-dir", default="", help="Override output directory for the prerequisite ZIP")
 
     return p
 
@@ -540,6 +549,27 @@ def main(argv: list[str] | None = None) -> int:
         cfg = _load_or_make_config(args)
         info = inspect_project(cfg)
         print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "refresh-prereq":
+        cfg = _load_or_make_config(args)
+        if not cfg.paths.hd2_game_data:
+            print("Error: paths.hd2_game_data is required to rebuild the render_config prerequisite.", file=sys.stderr)
+            return 2
+        game_data = Path(cfg.paths.hd2_game_data)
+        out_dir = Path(cfg.output_dir)
+        fingerprint = game_build_fingerprint(game_data)
+        built = build_translucent_prerequisite_zip(
+            output_zip=out_dir / f"{cfg.name}_prereq_ee6b1ba7e22d71ed.zip",
+            game_data_dir=game_data,
+            hd2mod_exe=Path(cfg.paths.hd2mod_exe) if cfg.paths.hd2mod_exe else None,
+            cache_dir=out_dir / "_work" / "_tex_cache" / "_carrier_cache",
+        )
+        print(f"[OK] Rebuilt prerequisite ZIP: {built} ({built.stat().st_size:,} bytes)")
+        print(
+            "     Vanilla render_config re-extracted and re-validated against game build "
+            f"{fingerprint.get('build_id') or 'unknown'}; every vanilla pass/queue preserved."
+        )
         return 0
 
     if args.cmd == "build":

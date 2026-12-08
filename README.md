@@ -117,6 +117,16 @@ python -m skyrim_to_hd2 build -c configs\my_outfit.json --keep-unpacked --no-jig
 python -m unittest discover -s tests -v
 ```
 
+#### 游戏大版本更新后单独刷新半透明前提包
+
+`*_prereq_ee6b1ba7e22d71ed.zip` 会整体替换游戏的 `render_config`（`0xee6b1ba7e22d71ed`），因此每次 Helldivers 2 大更新后都必须按新原版重建，否则旧包会把新版本新增的 UI/粒子渲染通道全部抹掉（例如 2026-12-08 更新后表现为 UI 放大 400%）。无需重跑整套构建，直接刷新前提包即可（会自动重新提取当前 `render_config` 并校验原版通道一个不丢）：
+
+```powershell
+python -m skyrim_to_hd2 refresh-prereq -c configs\my_outfit.json
+```
+
+刷新后把新 ZIP 覆盖导入 HD2ModManager（同名 `[Prereq] SkyrimToHD2 Semi-Transparent Latex Renderer` 会自动替换旧节点），游戏内才会恢复正确的半透明排序。
+
 ---
 
 ## 核心配置项速查

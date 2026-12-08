@@ -1169,7 +1169,11 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
             if hd2_res is not None:
                 hd2_res.logs.append(f"Built shared translucent prerequisite ZIP: {translucent_prereq_zip_path}")
         except Exception as exc:
-            warnings.append(f"Translucent render_config prerequisite ZIP export failed: {exc}")
+            warnings.append(
+                "Translucent render_config prerequisite ZIP export failed: "
+                f"{exc} — materials are routed to the s2h_translucent_* queues, so this build must not be "
+                "delivered; run `python -m skyrim_to_hd2 refresh-prereq -c <config>` and rebuild."
+            )
 
     import_result: dict[str, Any] | None = None
     if cfg.hd2.auto_import:
