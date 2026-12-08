@@ -419,8 +419,8 @@ def _step_7_export(cfg: ProjectConfig) -> None:
     cfg.hd2.ias_armor = chosen_armor if chosen_armor is not None else default_armor
 
     modes = [
-        ("both", "同时产出 IAS 双包（*_patch.zip + *.hd2irpack.zip）与原生包（*_native.zip）"),
-        ("ias", "仅产出 IAS 双包（支持自定义女性骨骼与物理）"),
+        ("both", "同时产出 IAS 2.0 单包（*_ias2.zip，未检测到 2.0 则自动回退 1.x 双包）与原生包（*_native.zip）"),
+        ("ias", "仅产出 IAS 包（默认 IAS 2.0 单包，支持自定义女性骨骼与物理）"),
         ("native", "仅产出原生骨架替换包（无需 IAS）"),
     ]
     cur_mode = cfg.hd2.output_mode or "both"

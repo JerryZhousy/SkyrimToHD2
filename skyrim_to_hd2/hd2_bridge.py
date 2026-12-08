@@ -80,7 +80,7 @@ def _is_manager_or_game_running() -> list[str]:
         return []
 
 
-def run_vpk2patch(cfg: ProjectConfig, vpk_path: Path, out_dir: Path) -> Hd2RunResult:
+def run_vpk2patch(cfg: ProjectConfig, vpk_path: Path, out_dir: Path, *, skip_import: bool = False) -> Hd2RunResult:
     """Convert generated .vpk into HD2 patch_0 + custom-model.json + sections.json via hd2mod.exe."""
     hd2mod_exe = Path(cfg.paths.hd2mod_exe)
     manager_root = Path(cfg.paths.hd2_manager_root)
@@ -158,7 +158,7 @@ def run_vpk2patch(cfg: ProjectConfig, vpk_path: Path, out_dir: Path) -> Hd2RunRe
     res.ok = True
 
     # Optional: import into HD2ModManager library (plan-gated!)
-    if cfg.hd2.auto_import:
+    if cfg.hd2.auto_import and not skip_import:
         running = _is_manager_or_game_running()
         if running:
             res.logs.append(f"Skipping auto-import because running processes detected: {', '.join(running)}")
@@ -357,6 +357,36 @@ def delete_library_mods(cfg: ProjectConfig, mod_ids: list[str], out_dir: Path, t
     summary["apply"] = _try_parse_json(p_app.stdout)
     summary["deleted"] = p_app.returncode == 0
     return summary
+
+
+def resolve_import_sources(
+    cfg: ProjectConfig,
+    *,
+    mode: str,
+    ias2_zip: Path | str | None = None,
+    ias_patch_zip: Path | str | None = None,
+    native_zip: Path | str | None = None,
+    prereq_zip: Path | str | None = None,
+) -> list[Path]:
+    """Select which built ZIP archives should be imported into HD2ModManager."""
+    target = (cfg.hd2.import_target or "auto").strip().lower()
+    if target == "none":
+        return []
+    ias_pick = ias2_zip or ias_patch_zip
+    sources: list[Path] = []
+    if target == "all":
+        sources = [Path(p) for p in (native_zip, ias_pick) if p]
+    elif target == "native":
+        sources = [Path(native_zip)] if native_zip else []
+    elif target in ("ias", "ias2", "ias_patch"):
+        pick = ias_patch_zip if (target == "ias_patch" and not ias2_zip) else ias_pick
+        sources = [Path(pick)] if pick else []
+    else:  # auto
+        pick = ias_pick if (ias_pick and mode in ("both", "ias")) else native_zip
+        sources = [Path(pick)] if pick else []
+    if prereq_zip:
+        sources.append(Path(prereq_zip))
+    return sources
 
 
 def import_sources_to_library(

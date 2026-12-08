@@ -1,13 +1,13 @@
 # SkyrimToHD2
 
-将天际 SE（MO2 环境）的服装 Mod 自动转换为 Helldivers 2 可直接导入的成品 ZIP 包。默认一次构建同时输出 **IAS 自定义女性骨骼双包**（`*_patch.zip` + `*.hd2irpack.zip`）与不依赖 IAS 的 **原生骨架直装包**（`*_native.zip`）。
+将天际 SE（MO2 环境）的服装 Mod 自动转换为 Helldivers 2 可直接导入的成品 ZIP 包。默认一次构建同时输出 **IAS 2.0 自定义女性骨骼单包**（`*_ias2.zip`，自动兼容或按需保留 1.x 双包 `*_patch.zip` + `*.hd2irpack.zip`）与不依赖 IAS 的 **原生骨架直装包**（`*_native.zip`）。
 
 ---
 
 ## 重要声明（使用必读）
 
 > [!IMPORTANT]
-> **成品发布必须署名**：使用本工具生成的任何 Mod 成品（包括但不限于 `*_patch.zip`、`*.hd2irpack.zip`、`*_native.zip` 及基于其二次修改的衍生发布包），在 Nexus Mods、Discord、贴吧、群组或任何平台公开发布时，**必须明确声明本成品使用 `SkyrimToHD2` 生成**，并附带本仓库地址：`https://github.com/JerryZhousy/SkyrimToHD2`。此外，您仍需自行遵守所转换的天际服装 Mod 及基底 HD2 角色 Mod 原作者的授权协议。
+> **成品发布必须署名**：使用本工具生成的任何 Mod 成品（包括但不限于 `*_ias2.zip`、`*_patch.zip`、`*.hd2irpack.zip`、`*_native.zip` 及基于其二次修改的衍生发布包），在 Nexus Mods、Discord、贴吧、群组或任何平台公开发布时，**必须明确声明本成品使用 `SkyrimToHD2` 生成**，并附带本仓库地址：`https://github.com/JerryZhousy/SkyrimToHD2`。此外，您仍需自行遵守所转换的天际服装 Mod 及基底 HD2 角色 Mod 原作者的授权协议。
 
 > [!WARNING]
 > **素体路线成熟度说明**：
@@ -25,7 +25,7 @@
 
 ### 双轨输出机制（`--mode both`）
 
-- **IAS 双包（`*_patch.zip` + `*.hd2irpack.zip`）**：绕开 HD2 原版男兵宽肩外八字骨架（肩宽 `0.420 m`、双踝 `0.382 m`），生成真女性比例 `.rigbin`（`HD2IRG1`、`profile_flags = 0x8`）与软体物理 `.hd2phys`（`HD2PHY1`，含胸/臀/发丝/裙摆弹簧链及球形碰撞体），把 `boss` 锁定原版锚点而将体态与高跟贴地抬升写入 `hips`，兼顾舰桥站姿与局内持枪 IK。
+- **IAS 2.0 单包（`*_ias2.zip`）**：绕开 HD2 原版男兵宽肩外八字骨架（肩宽 `0.420 m`、双踝 `0.382 m`），生成真女性比例 `.rigbin`（`HD2IRG1`、`profile_flags = 0x8`）与软体物理 `.hd2phys`（`HD2PHY1`，含胸/臀/发丝/裙摆弹簧链及球形碰撞体），把 `boss` 锁定原版锚点而将体态与高跟贴地抬升写入 `hips`，再经 `hd2mod ias convert2` 编译为单个可直接导入 `HD2ModManager` 的 IAS 2.0 成品包（含 F4 幻化外观入口、差分开关、封面图与预览宿主；如使用 IAS 1.x 可通过 `--ias-format v1` 或 `both` 输出传统双包 `*_patch.zip` + `*.hd2irpack.zip`）。
 - **原生直装包（`*_native.zip`）**：沿用原版男兵骨架重定向路径，自动替换目标护甲 Unit 并隐藏多余原版护甲层，无需安装 IAS 即可单独导入 `HD2ModManager` 使用。
 
 ---
@@ -51,7 +51,7 @@ pip install -e ".[fast]"
 | HD2 角色模组库 | `SKYRIM_TO_HD2_HD2_MODS_LIBRARY` | `hd2_mod` 路线扫描现成角色 `-本体` 与 `-材质包` |
 | Blender | `SKYRIM_TO_HD2_BLENDER_EXE` | `hd2_mod` 路线无头运行 `blender_worker.py` + `third_party\hd2sdk_ce` |
 | Helldivers 2 数据目录 | `SKYRIM_TO_HD2_HD2_GAME_DATA` | 查询目标原版护甲归档 Unit ID 与资产闭包 |
-| IAS 安装目录 | `SKYRIM_TO_HD2_IAS_ROOT` | 读取 `ArmorAssets.zip` 63 骨源表，并调用原生 C++ DLL 校验 |
+| IAS 安装目录 | `SKYRIM_TO_HD2_IAS_ROOT` | 读取 IAS 2.0 `app\Assets\Patch\Worker.zip`（或 1.x `ArmorAssets.zip`）护甲目录与骨表，并调用 `hd2mod ias convert2 / inspect2` |
 
 ---
 
@@ -107,9 +107,10 @@ python -m skyrim_to_hd2 build `
   --color-variant BlackLatex `
   --ias-posture 1.2
 
-# 按需控制输出范围
+# 按需控制输出范围与 IAS 格式
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --mode ias
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --mode native
+python -m skyrim_to_hd2 build -c configs\my_outfit.json --ias-format both --author "YourName"
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --keep-unpacked --no-jiggle
 
 # 离线单元测试
@@ -151,6 +152,8 @@ python -m unittest discover -s tests -v
 | `materials.native_translucent_latex` | `true` | 自动将连续 `alpha_blend` 半透服装/乳胶编译为原生 DXBC 预乘 Alpha 着色器（含 Fresnel 轮廓实化与清漆高光）；加 `--no-native-latex` 可退回旧 WBOIT |
 | `materials.latex_shapes` | `[]` | 显式强制走 `native_latex` 的部件/材质名子串（可用 `--latex-shapes Suit Stockings`）；配合 `latex_base_alpha_scale` / `latex_edge_alpha` 调透光度 |
 | `hd2.output_mode` | `"both"` | `"both"` / `"ias"` / `"native"` |
+| `hd2.ias_format` | `"auto"` | IAS 输出格式：`"auto"`（检测到 IAS 2.0 时产出 `*_ias2.zip`，否则回退 1.x 双包）、`"v2"`、`"v1"`、`"both"` |
+| `hd2.author` | `"SkyrimToHD2"` | 写入 IAS 2.0 `mod_info.json` 与 F4 外观面板的作者署名（`--author`） |
 | `hd2.ias_armor` | `"DP-8"` | 目标替换原版护甲代号（`hd2_mod` 路线会自动对齐基底原护甲） |
 | `outfit.toggleable_parts` | `[]` | 局内可脱穿部件名子串（如 `["jacket","dress"]`）：IAS 伴随包会额外生成 `hd2free_*.difference.ini`，在 IAS 面板出现「开启/关闭」开关 |
 | `preview.diagnostics` | `[]` | 额外诊断预览图：`"fit"`（服装/皮肤贴合距离热力图，红=穿模）、`"normals"`（法线绕序检查，品红=翻面） |
@@ -166,26 +169,26 @@ python -m unittest discover -s tests -v
 
 | 文件 | 用途 |
 | --- | --- |
-| `<name>_<护甲>_patch.zip` | IAS 模型与材质补丁包 → 导入 `HD2ModManager` 并启用 |
-| `<name>_<护甲>.hd2irpack.zip` | IAS 独立女性骨骼与物理伴随包 → 导入 `HD2IntegratedArmorSystem` 并生成运行时资源 |
+| `<name>_<护甲>_ias2.zip` | IAS 2.0 单包成品（默认生成） → 直接导入 `HD2ModManager` 并配合 IAS 2.0 引导包启用 |
+| `<name>_<护甲>_patch.zip` / `<name>_<护甲>.hd2irpack.zip` | 1.x 格式中间包/兼容双包（`ias_format="auto"`/`"v2"` 时收拢在 `_work\`，`v1`/`both` 时输出到顶层） |
 | `<name>_<护甲>_native.zip` | 原生骨架直装包 → 未装 IAS 时单独导入 `HD2ModManager` 使用 |
 | `<name>_prereq_ee6b1ba7e22d71ed.zip` | 半透明渲染前提包（仅当含 `native_latex` 半透乳胶材质时生成）→ 随 Mod 一并导入 `HD2ModManager` 并启用（多个含半透服装只需启用一份） |
 | `<name>_preview_*.png` | 源模型、重定向后及 IAS `.patch_0` 回读的多视角预览图 |
 | `<name>_diag_fit.png` / `<name>_diag_normals.png` | 可选诊断图（`--preview-diagnostics fit normals`）：贴合距离热力图与法线绕序检查 |
-| `build_report.json` | 完整构建报告（滑条、骨骼跨度、IAS C++ DLL 实时帧与装配校验结果） |
+| `build_report.json` | 完整构建报告（滑条、骨骼跨度、IAS 2.0 `convert2`/`inspect2`/`import inspect` 与可选 C++ DLL 校验结果） |
 
-### 构建后入库（HD2ModManager + IAS 库）
+### 构建后入库（HD2ModManager）
 
 构建完直接入库，不要手工拷贝目录。产物去向固定为：
 
 | 产物 | 导入目标 | 何时需要 |
 | --- | --- | --- |
-| `<name>_<护甲>_patch.zip` | HD2ModManager | 走 IAS 时必需（替换护甲 Unit 并挂上自定义骨骼） |
+| `<name>_<护甲>_ias2.zip` | HD2ModManager | IAS 2.0 必需（单包内含模型、Lua 入口、骨骼物理与封面，需同时启用 IAS 2.0 引导包） |
 | `<name>_<护甲>_native.zip` | HD2ModManager | 未装 IAS 的原生替换方案 |
 | `<name>_prereq_ee6b1ba7e22d71ed.zip` | HD2ModManager | 含半透乳胶时必需，多个半透服装共用一份 |
-| `<name>_<护甲>.hd2irpack.zip` | HD2IntegratedArmorSystem 的 Mod 库 | 走 IAS 时必需（骨骼 / `.rigbin` / `.hd2phys`） |
+| `<name>_<护甲>_patch.zip` + `*.hd2irpack.zip` | HD2ModManager + IAS 1.x 库 | 仅使用旧版 IAS 1.x（`--ias-format v1`）时需要 |
 
-同一护甲槽位不要同时启用 `*_native.zip` 与 IAS 双包。
+同一护甲槽位不要同时启用 `*_native.zip` 与 IAS 包。
 
 #### 更新已存在的同名 Mod
 
@@ -231,25 +234,25 @@ python -m skyrim_to_hd2 build -c configs\my_outfit.json --import-apply --add-to-
 
 | 取值 | 行为 |
 | --- | --- |
-| `auto` | 有 IAS 轨道就导 `*_patch.zip`，否则导 `*_native.zip` |
-| `ias_patch` / `native` | 强制只导指定那一份 |
+| `auto` | 有 IAS 轨道就导 `*_ias2.zip`（1.x 下回退 `*_patch.zip`），否则导 `*_native.zip` |
+| `ias` / `ias2` / `ias_patch` / `native` | 强制只导指定那一份 |
 | `all` | 两份都导（同一护甲槽位互斥，一般不要用） |
 | `none` | 只构建不入库 |
 
-含半透乳胶时 `*_prereq_*.zip` 会**自动追加**导入（它不占护甲槽位，重复导入是同一个 Mod）。`.hd2irpack.zip` 不参与自动入库——IAS 库只能手动部署。
+含半透乳胶时 `*_prereq_*.zip` 会**自动追加**导入（它不占护甲槽位，重复导入是同一个 Mod）。若走 1.x 模式，`.hd2irpack.zip` 仍需手动拖入 IAS 1.x 库。
 
 #### 手动入库（任何情况）
 
 自动入库本质就是下面四步，`plan` 只读、`apply` 才写库；路线 A 也可用同一套命令补导。手动跑之前同样要先关掉 `HD2ModManager.exe`（否则 `validate` 会报 `ManagerProcessRunning`），跑完再打开：
 
 ```powershell
-hd2mod import inspect  "out\<name>\<name>_<护甲>_patch.zip" --manager-root "<HD2_MANAGER_ROOT>" --json
-hd2mod import plan     "out\<name>\<name>_<护甲>_patch.zip" --output "out\<name>\hd2_import_plan.json" --manager-root "<HD2_MANAGER_ROOT>" --add-to-profile active --json
+hd2mod import inspect  "out\<name>\<name>_<护甲>_ias2.zip" --manager-root "<HD2_MANAGER_ROOT>" --json
+hd2mod import plan     "out\<name>\<name>_<护甲>_ias2.zip" --output "out\<name>\hd2_import_plan.json" --manager-root "<HD2_MANAGER_ROOT>" --add-to-profile active --json
 hd2mod import validate --plan "out\<name>\hd2_import_plan.json" --manager-root "<HD2_MANAGER_ROOT>" --json
 hd2mod import apply    --plan "out\<name>\hd2_import_plan.json" --manager-root "<HD2_MANAGER_ROOT>" --confirm --json
 ```
 
-`*_native.zip` 与 `*_prereq_*.zip` 同理各跑一遍。IAS 库没有命令行入口，只能把 `.hd2irpack.zip` 拖进「HD2综合护甲系统」的 Mod 库；同一个 irpack 重复导入会按上面的 `sdkgroup.<id>` 覆盖更新，不会堆出两份。
+`*_native.zip` 与 `*_prereq_*.zip` 同理各跑一遍。IAS 2.0 无需再单独拖入 `.hd2irpack.zip`；仅在切回 `--ias-format v1` 时才需要将 `.hd2irpack.zip` 拖进旧版 IAS 库。
 
 面向开发者的模块拓扑、基线指标与底层协议契约见 [docs/agent/README.md](docs/agent/README.md)。
 

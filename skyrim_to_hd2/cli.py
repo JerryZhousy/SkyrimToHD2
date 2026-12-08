@@ -122,6 +122,13 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
         default="DP-8" if is_init else "",
         help="Target vanilla armor code for IAS/native output (e.g. DP-8, AC-1, B-08)",
     )
+    p.add_argument(
+        "--ias-format",
+        choices=["auto", "v2", "v1", "both"],
+        default="",
+        help="IAS package format: auto | v2 (single IAS 2.0 ZIP) | v1 (legacy pair) | both",
+    )
+    p.add_argument("--author", default="", help="Author name embedded into IAS 2.0 mod_info.json")
     p.add_argument("--no-lift-sole", dest="lift_sole_to_ground", action="store_const", const=False, default=None, help="Disable boot sole ground-lift post-retarget")
     p.add_argument("--no-preview", dest="preview_enabled", action="store_const", const=False, default=None, help="Skip preview image rendering")
     p.add_argument("--preview-size", type=int, default=None, help="Square preview render resolution (width=height)")
@@ -351,6 +358,10 @@ def _load_or_make_config(args: argparse.Namespace) -> ProjectConfig:
         cfg.hd2.output_mode = args.mode
     if getattr(args, "ias_armor", ""):
         cfg.hd2.ias_armor = args.ias_armor
+    if getattr(args, "ias_format", ""):
+        cfg.hd2.ias_format = args.ias_format
+    if getattr(args, "author", ""):
+        cfg.hd2.author = args.author
     if getattr(args, "lift_sole_to_ground", None) is not None:
         cfg.hd2.lift_sole_to_ground = args.lift_sole_to_ground
     if getattr(args, "preview_enabled", None) is not None:
@@ -375,12 +386,23 @@ def _print_build_report(report) -> None:
         print(f"     BodySlide preset: body={report.bodyslide_preset_body!r} | outfit={report.bodyslide_preset_outfit!r} | morphed sets={len(report.bodyslide_morphed_sets)}")
     print(f"     Vertices: {report.total_vertices:,} | Triangles: {report.total_triangles:,} | Bones: {report.bone_count} (jiggle: {report.jiggle_bone_count})")
     print(f"     Culled hidden body tris: {report.culled_body_triangles:,} | Neck seam align delta: {report.neck_align_delta}")
+    if getattr(report, "ias2_zip_path", None):
+        v2 = getattr(report, "ias2_validation", None) or {}
+        insp2_kind = (v2.get("inspect2") or {}).get("kind")
+        imp_raw = v2.get("import_inspect") or {}
+        imp_inner = imp_raw.get("import") if isinstance(imp_raw.get("import"), dict) else {}
+        imp_mode = imp_inner.get("mode") or imp_raw.get("mode")
+        print(
+            f"     [IAS 2.0 ZIP] Standalone HD2MM model: {report.ias2_zip_path} "
+            f"(ok={v2.get('ok')}, inspect2={insp2_kind}, import={imp_mode}, "
+            f"custom_skyrim_rig={report.ias_custom_skeleton})"
+        )
     if report.ias_patch_zip_path:
         print(f"     [IAS #1 ZIP] HD2ModManager importable patch: {report.ias_patch_zip_path}")
     elif report.ias_patch_dir:
         print(f"     [IAS #1 DIR] Normal patch dir ({report.ias_armor}): {report.ias_patch_dir}")
     if report.ias_irpack_path:
-        val_ok = report.ias_validation.get("ok")
+        val_ok = "skipped" if report.ias_validation.get("skipped") else report.ias_validation.get("ok")
         val_prof = report.ias_validation.get("profiles")
         val_phys = (report.ias_validation.get("status") or {}).get("physics_configs")
         val_live = report.ias_validation.get("live_frame_retarget_ok")

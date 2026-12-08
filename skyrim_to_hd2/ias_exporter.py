@@ -19,7 +19,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import base64
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
@@ -369,6 +371,7 @@ class IasArmorTarget:
 
 
 def _find_ias_armor_assets_zip(cfg: ProjectConfig) -> Path:
+    """Legacy IAS 1.x metadata archive (`ExternalRuntime/ArmorAssets.zip`)."""
     ias_root = Path(cfg.paths.ias_root)
     zp = ias_root / "ExternalRuntime" / "ArmorAssets.zip"
     if not zp.is_file():
@@ -376,19 +379,198 @@ def _find_ias_armor_assets_zip(cfg: ProjectConfig) -> Path:
     return zp
 
 
+def _find_ias_worker_zip(cfg: ProjectConfig) -> Path | None:
+    """IAS 2.0 converter toolchain (`app/Assets/Patch/Worker.zip`), or None on a 1.x install.
+
+    A clean IAS 2.0 install ships no `ExternalRuntime/` or `Runtime/` folder, so every metadata
+    lookup below has to be able to read the stock catalog + bone table out of this ZIP instead.
+    """
+    zp = Path(cfg.paths.ias_root) / "app" / "Assets" / "Patch" / "Worker.zip"
+    return zp if zp.is_file() else None
+
+
+# HD2 equipment cell index -> IAS part slot. Cross-checked against a real `ArmorAssets.zip`
+# `metadata/parts.json` (A-9 / DP-8 / B-01 / CE-101 resolve identically): the armor-specific
+# cells are 12..17, cell 2 carries the chest armour overlay and cell 0 the helmet.
+_IAS2_CELL_TO_SLOT = {
+    0: "Head",
+    2: "Torso_Armor",
+    12: "Torso",
+    13: "Hips",
+    14: "LeftLeg",
+    15: "RightLeg",
+    16: "LeftArm",
+    17: "RightArm",
+}
+# `stock_contracts[].recipes[].shape` -> `parts.json` `resource_profile`.
+_IAS2_SHAPE_TO_PROFILE = {0: "Stocky", 1: "Slim", 3: "Shared"}
+
+_BUNDLED_SOURCE_TABLE_PATH = Path(__file__).resolve().parent / "data" / "ias_source_63.json"
+_bundled_source_table_cache: dict[str, Any] | None = None
+_ias_catalog_cache: dict[tuple[Any, ...], "_IasCatalog"] = {}
+
+
+@dataclass
+class _IasCatalog:
+    """Armor catalog normalized from either the 1.x metadata ZIP or the 2.0 `Worker.zip`."""
+
+    mode: str  # "assets" | "worker"
+    equipment: dict[str, list[dict[str, Any]]]  # "body"/"helmet" -> [{"label","key","archive"}]
+    items: dict[str, dict[str, Any]]  # armor code -> {"slots": {slot: [{"unit_id": int, "resource_profile": str}]}}
+    stock_source_archives: dict[str, str]  # unit hex -> archive hex
+    names: list[str]
+    hashes: list[int]
+    contracts: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _load_bundled_source_table_63() -> dict[str, Any] | None:
+    """Read the repo-shipped 63-bone reference table (names / hashes / 7,560-byte rest block)."""
+    global _bundled_source_table_cache
+    if _bundled_source_table_cache is not None:
+        return _bundled_source_table_cache
+    if not _BUNDLED_SOURCE_TABLE_PATH.is_file():
+        return None
+    try:
+        raw = json.loads(_BUNDLED_SOURCE_TABLE_PATH.read_text(encoding="utf-8"))
+        block = base64.b64decode(str(raw["source_block_b64"]))
+        names = [str(n) for n in raw["names"]]
+        hashes = [int(h) for h in raw["hashes"]]
+        if len(names) != 63 or len(hashes) != 63 or len(block) != 63 * 120:
+            return None
+        _bundled_source_table_cache = {"names": names, "hashes": hashes, "block": block}
+        return _bundled_source_table_cache
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _build_catalog_from_stock_catalog(data: dict[str, Any]) -> tuple[dict, dict, dict, list]:
+    """Rebuild the 1.x `equipment.json` + `parts.json` view from an IAS 2.0 `stock_catalog.json`.
+
+    `stock_descriptions[]` carries `domain` / `archive` / `appearances` / `display_name` (the
+    display name starts with the armor code, e.g. `"DP-8 山峦鳞甲"`), and `stock_contracts[]`
+    `recipes[]` carry the `shape` (0 = Stocky, 1 = Slim, 3 = Shared) plus one `cell` per piece.
+    """
+    descriptions = data.get("stock_descriptions") or []
+    contracts = data.get("stock_contracts") or []
+    equipment: dict[str, list[dict[str, Any]]] = {"body": [], "helmet": []}
+    items: dict[str, dict[str, Any]] = {}
+    unit_archive: dict[str, str] = {}
+
+    for desc in descriptions:
+        domain = str(desc.get("domain", "")).lower()
+        if domain not in ("body", "helmet"):
+            continue
+        display = str(desc.get("display_name", "")).strip()
+        archive = str(desc.get("archive", "")).lower()
+        appearances = [str(a).lower() for a in (desc.get("appearances") or [])]
+        if not display or not archive or not appearances:
+            continue
+        code = display.split()[0]
+        equipment[domain].append({"label": display, "key": appearances[0], "archive": archive})
+        slot_map = items.setdefault(code, {"slots": {}})["slots"]
+        seen: dict[str, set[str]] = {}
+
+        for contract in contracts:
+            if str(contract.get("domain", "")).lower() != domain:
+                continue
+            if str(contract.get("archive", "")).lower() != archive:
+                continue
+            if not {str(a).lower() for a in (contract.get("appearances") or [])} & set(appearances):
+                continue
+            for unit in contract.get("units") or []:
+                src = str(unit.get("source", "")).lower()
+                if src:
+                    unit_archive.setdefault(src, archive)
+            for recipe in contract.get("recipes") or []:
+                if str(recipe.get("key", "")).lower() not in appearances:
+                    continue
+                profile = _IAS2_SHAPE_TO_PROFILE.get(int(recipe.get("shape", 3)), "Shared")
+                for part in recipe.get("parts") or []:
+                    res = str(part.get("resource", "")).lower()
+                    if not res:
+                        continue
+                    cell = int(part.get("cell", -1))
+                    slot = _IAS2_CELL_TO_SLOT.get(cell, f"Extra_{cell}")
+                    bucket = seen.setdefault(slot, set())
+                    if res in bucket:
+                        continue
+                    bucket.add(res)
+                    slot_map.setdefault(slot, []).append(
+                        {"unit_id": int(res, 16), "resource_profile": profile}
+                    )
+                    unit_archive.setdefault(res, archive)
+
+    return equipment, items, unit_archive, contracts
+
+
+def _load_ias_catalog(cfg: ProjectConfig) -> _IasCatalog:
+    """Load the armor catalog, falling back to IAS 2.0's `Worker.zip` when 1.x runtime data is gone."""
+    ias_root = Path(cfg.paths.ias_root)
+    assets_zip = ias_root / "ExternalRuntime" / "ArmorAssets.zip"
+    worker_zip = _find_ias_worker_zip(cfg)
+    if assets_zip.is_file():
+        st = assets_zip.stat()
+        key: tuple[Any, ...] = ("assets", str(assets_zip), st.st_mtime_ns, st.st_size)
+    elif worker_zip is not None:
+        st = worker_zip.stat()
+        key = ("worker", str(worker_zip), st.st_mtime_ns, st.st_size)
+    else:
+        raise FileNotFoundError(
+            "IAS metadata not found: neither "
+            f"{assets_zip} nor {ias_root / 'app' / 'Assets' / 'Patch' / 'Worker.zip'} exists."
+        )
+    cached = _ias_catalog_cache.get(key)
+    if cached is not None:
+        return cached
+
+    bundled = _load_bundled_source_table_63()
+    if key[0] == "assets":
+        with zipfile.ZipFile(assets_zip) as zf:
+            equipment = json.loads(zf.read("metadata/equipment.json").decode("utf-8"))
+            parts = json.loads(zf.read("metadata/parts.json").decode("utf-8"))
+            source_catalog = json.loads(zf.read("metadata/source_catalog.json").decode("utf-8"))
+        names = [str(n) for n in source_catalog["names"]]
+        hashes = [int(h) for h in source_catalog["hashes"]]
+        catalog = _IasCatalog(
+            mode="assets",
+            equipment=equipment,
+            items=parts.get("items", {}),
+            stock_source_archives={
+                str(k).lower(): str(v).lower()
+                for k, v in (source_catalog.get("stock_source_archives") or {}).items()
+            },
+            names=names,
+            hashes=hashes,
+        )
+    else:
+        assert worker_zip is not None
+        with zipfile.ZipFile(worker_zip) as zf:
+            stock = json.loads(zf.read("converter/examples/stock_catalog.json").decode("utf-8"))
+        equipment, items, unit_archive, contracts = _build_catalog_from_stock_catalog(stock)
+        names = list(bundled["names"]) if bundled else []
+        hashes = list(bundled["hashes"]) if bundled else []
+        catalog = _IasCatalog(
+            mode="worker",
+            equipment=equipment,
+            items=items,
+            stock_source_archives=unit_archive,
+            names=names,
+            hashes=hashes,
+            contracts=contracts,
+        )
+
+    _ias_catalog_cache[key] = catalog
+    return catalog
+
+
 def list_ias_armors(cfg: ProjectConfig) -> list[dict[str, Any]]:
     """List vanilla HD2 armors with clean 1-body-archive + 1-helmet-archive IAS layouts."""
-    zp = _find_ias_armor_assets_zip(cfg)
-    with zipfile.ZipFile(zp) as zf:
-        eq = json.loads(zf.read("metadata/equipment.json").decode("utf-8"))
-        parts = json.loads(zf.read("metadata/parts.json").decode("utf-8"))
-        sc = json.loads(zf.read("metadata/source_catalog.json").decode("utf-8"))
-
-    stock_arch = sc["stock_source_archives"]
+    catalog = _load_ias_catalog(cfg)
+    stock_arch = catalog.stock_source_archives
     results = []
-    for code, p_item in sorted(parts["items"].items()):
-        b_eq = next((x for x in eq["body"] if x["label"].startswith(code + " ") or x["label"] == code), None)
-        h_eq = next((x for x in eq["helmet"] if x["label"].startswith(code + " ") or x["label"] == code), None)
+    for code, p_item in sorted(catalog.items.items()):
+        b_eq = next((x for x in catalog.equipment["body"] if x["label"].startswith(code + " ") or x["label"] == code), None)
+        h_eq = next((x for x in catalog.equipment["helmet"] if x["label"].startswith(code + " ") or x["label"] == code), None)
         if not b_eq or not h_eq:
             continue
         b_arch = b_eq["archive"].lower()
@@ -420,38 +602,33 @@ def list_ias_armors(cfg: ProjectConfig) -> list[dict[str, Any]]:
 
 def resolve_ias_armor(cfg: ProjectConfig, armor_code: str) -> IasArmorTarget:
     """Resolve a target vanilla armor (e.g., 'DP-8', 'AC-1', 'B-08') into exact IAS archives & unit slots."""
-    zp = _find_ias_armor_assets_zip(cfg)
-    with zipfile.ZipFile(zp) as zf:
-        eq = json.loads(zf.read("metadata/equipment.json").decode("utf-8"))
-        parts = json.loads(zf.read("metadata/parts.json").decode("utf-8"))
-        sc = json.loads(zf.read("metadata/source_catalog.json").decode("utf-8"))
-
-    stock_arch = sc["stock_source_archives"]
+    catalog = _load_ias_catalog(cfg)
+    stock_arch = catalog.stock_source_archives
     want = armor_code.strip().upper()
     matched_code = None
-    for code in parts["items"]:
+    for code in catalog.items:
         if code.upper() == want:
             matched_code = code
             break
     if matched_code is None:
-        for code in parts["items"]:
+        for code in catalog.items:
             if want in code.upper():
                 matched_code = code
                 break
     if matched_code is None:
         raise ValueError(f"Unknown IAS target armor code {armor_code!r}. Run `list-ias-armors` to see valid codes.")
 
-    b_eq = next((x for x in eq["body"] if x["label"].upper().startswith(matched_code.upper() + " ") or x["label"].upper() == matched_code.upper()), None)
-    h_eq = next((x for x in eq["helmet"] if x["label"].upper().startswith(matched_code.upper() + " ") or x["label"].upper() == matched_code.upper()), None)
+    b_eq = next((x for x in catalog.equipment["body"] if x["label"].upper().startswith(matched_code.upper() + " ") or x["label"].upper() == matched_code.upper()), None)
+    h_eq = next((x for x in catalog.equipment["helmet"] if x["label"].upper().startswith(matched_code.upper() + " ") or x["label"].upper() == matched_code.upper()), None)
     if not b_eq or not h_eq:
-        raise ValueError(f"Armor {matched_code!r} does not have both body and helmet entries in IAS equipment.json.")
+        raise ValueError(f"Armor {matched_code!r} does not have both body and helmet entries in the IAS catalog.")
 
     b_arch = b_eq["archive"].lower()
     h_arch = h_eq["archive"].lower()
     body_slots: dict[str, list[str]] = {}
     helmet_slots: dict[str, list[str]] = {}
 
-    for sname, sents in parts["items"][matched_code].get("slots", {}).items():
+    for sname, sents in catalog.items[matched_code].get("slots", {}).items():
         for ent in sents:
             uhex = f"{int(ent['unit_id']):016x}"
             a = stock_arch.get(uhex, "").lower()
@@ -483,17 +660,55 @@ def resolve_ias_armor(cfg: ProjectConfig, armor_code: str) -> IasArmorTarget:
     )
 
 
+def get_armor_slots_metadata(cfg: ProjectConfig, armor_code: str) -> dict[str, list[tuple[str, str]]]:
+    """Return `{slot: [(unit_hex, resource_profile), ...]}` for `armor_code`.
+
+    Works against either IAS 1.x `ArmorAssets.zip` or a clean IAS 2.0 install (metadata rebuilt
+    from `Worker.zip`'s `stock_catalog.json`), so callers no longer need to read the 1.x ZIP.
+    """
+    catalog = _load_ias_catalog(cfg)
+    want = armor_code.strip().upper()
+    matched = next((code for code in catalog.items if code.upper() == want), None)
+    if matched is None:
+        matched = next((code for code in catalog.items if want in code.upper()), None)
+    if matched is None:
+        raise ValueError(
+            f"Unknown IAS target armor code {armor_code!r}. Run `list-ias-armors` to see valid codes."
+        )
+    slots: dict[str, list[tuple[str, str]]] = {}
+    for slot_name, ents in catalog.items[matched].get("slots", {}).items():
+        slots[slot_name] = [
+            (f"{int(e['unit_id']):016x}", str(e.get("resource_profile") or "Shared"))
+            for e in ents
+        ]
+    return slots
+
+
+def iter_armor_unit_sets(cfg: ProjectConfig) -> list[tuple[str, set[str]]]:
+    """Yield `(armor_code, {unit_hex, ...})` for every catalog armor (1.x or 2.0 metadata)."""
+    catalog = _load_ias_catalog(cfg)
+    out: list[tuple[str, set[str]]] = []
+    for code, item in sorted(catalog.items.items()):
+        hexes = {
+            f"{int(ent['unit_id']):016x}"
+            for ents in item.get("slots", {}).values()
+            for ent in ents
+        }
+        out.append((code, hexes))
+    return out
+
+
 def _load_ias_source_table_63(cfg: ProjectConfig) -> tuple[bytes, list[str], dict[int, int]]:
     """Load the authoritative 63-bone HD2 avatar source table (63 x 120 bytes) & hash->source_idx map.
 
-    Reads the canonical 7,560-byte source block from an existing IAS `.rigbin` in IAS Runtime,
-    or falls back to constructing it from `ArmorAssets.zip` `metadata/source_catalog.json`.
+    Prefers the canonical 7,560-byte source block of any `HD2IRG1` `.rigbin` under `IAS/Runtime/`,
+    then the repo-shipped `data/ias_source_63.json` reference table (a clean IAS 2.0 install has
+    no `Runtime/`), and only then a synthetic identity block.
     """
-    zp = _find_ias_armor_assets_zip(cfg)
-    with zipfile.ZipFile(zp) as zf:
-        sc = json.loads(zf.read("metadata/source_catalog.json").decode("utf-8"))
-    names: list[str] = list(sc["names"])
-    hashes: list[int] = [int(h) for h in sc["hashes"]]
+    catalog = _load_ias_catalog(cfg)
+    bundled = _load_bundled_source_table_63()
+    names: list[str] = list(catalog.names) or (list(bundled["names"]) if bundled else [])
+    hashes: list[int] = list(catalog.hashes) or (list(bundled["hashes"]) if bundled else [])
     hash_to_src_idx = {h: i for i, h in enumerate(hashes)}
 
     # Locate any valid HD2IRG1 .rigbin in IAS Runtime to copy the exact 63 x 120B avatar rest table
@@ -508,7 +723,12 @@ def _load_ias_source_table_63(cfg: ProjectConfig) -> tuple[bytes, list[str], dic
         except OSError:
             continue
 
-    # Fallback: construct 63 x 120B source block with identity matrices
+    # Bundled reference table: the real HD2 avatar rest pose, so a clean IAS 2.0 install still
+    # gets the exact 63 canonical joints instead of degenerate identity matrices.
+    if bundled and list(bundled["names"]) == names:
+        return bytes(bundled["block"]), names, hash_to_src_idx
+
+    # Last resort: construct 63 x 120B source block with identity matrices
     buf = bytearray()
     for i, nm in enumerate(names):
         nb = nm.encode("ascii")[:63]
@@ -522,11 +742,9 @@ def _load_ias_source_table_63(cfg: ProjectConfig) -> tuple[bytes, list[str], dic
 
 def _load_bone_name_by_hash(cfg: ProjectConfig, extra_names: list[str]) -> dict[int, str]:
     out: dict[int, str] = {}
-    # 1. IAS 63 canonical source names
-    zp = _find_ias_armor_assets_zip(cfg)
-    with zipfile.ZipFile(zp) as zf:
-        sc = json.loads(zf.read("metadata/source_catalog.json").decode("utf-8"))
-    for nm, h in zip(sc["names"], sc["hashes"]):
+    # 1. IAS 63 canonical source names (1.x metadata ZIP, else the bundled 2.0 table)
+    catalog = _load_ias_catalog(cfg)
+    for nm, h in zip(catalog.names, catalog.hashes):
         out[int(h)] = str(nm)
 
     # 2. HD2ModManager bonehash.txt
@@ -540,6 +758,18 @@ def _load_bone_name_by_hash(cfg: ProjectConfig, extra_names: list[str]) -> dict[
                     out.setdefault(hv, parts[1])
                 except ValueError:
                     pass
+
+    # 2.5. IAS 2.0 Worker.zip bones.json (4,900+ engine bone hash -> name mappings)
+    worker_zip = _find_ias_worker_zip(cfg)
+    if worker_zip is not None:
+        try:
+            with zipfile.ZipFile(worker_zip) as zf:
+                if "bones.json" in zf.namelist():
+                    bones_map = json.loads(zf.read("bones.json").decode("utf-8"))
+                    for hk, bname in bones_map.items():
+                        out.setdefault(int(hk), str(bname))
+        except Exception:
+            pass
 
     # 3. Our generated custom/jigglebone names
     for nm in extra_names:
@@ -1126,6 +1356,45 @@ def _ias_sdk_point_unit_id(project_id: str, archive_hex: str, source_hex: str) -
     return int.from_bytes(digest, "little")
 
 
+def append_free_point_units(
+    project_id: str,
+    archive_hex: str,
+    patch_entries: list["PatchEntryPayload"],
+    extra_unit_ids: list[int],
+    hidden_toc: bytes | None,
+    hidden_gpu: bytes,
+    free_parts: list[Any],
+) -> list[int]:
+    """Declare every `off`-route SDK point Unit of `free_parts` in the patch & Stingray package.
+
+    `hd2free_*.difference.ini` routes a toggled part to its rig-less point id when switched off,
+    and `hd2mod ias convert2` resolves each `free_route` TARGET against the model's declared Units
+    ("IAS 路由在模型中找不到对应部件" otherwise). The point Units must therefore exist in
+    `<archive>.patch_0` *and* its `0xad9c6d9ed1e5e77a` package before the patch is written.
+
+    Returns the point Unit ids that were newly appended (already-present ids are skipped).
+    """
+    if not free_parts or not hidden_toc:
+        return []
+    existing = set(extra_unit_ids)
+    appended: list[int] = []
+    for part in free_parts:
+        for route in part.routes:
+            pid = _ias_sdk_point_unit_id(project_id, archive_hex, route.source_hex)
+            if pid in existing:
+                continue
+            existing.add(pid)
+            appended.append(pid)
+            extra_unit_ids.append(pid)
+            patch_entries.append(PatchEntryPayload(
+                file_id=pid,
+                type_id=TYPE_UNIT,
+                toc_data=hidden_toc,
+                gpu_data=hidden_gpu,
+            ))
+    return appended
+
+
 def stabilize_unit_lod_and_culling_bounds(
     unit_toc: bytes,
     prefer_head: bool = False,
@@ -1377,7 +1646,11 @@ def _load_ias_stock_closure_units(
     archive_hex: str,
     equip_hex: str,
 ) -> list[str]:
-    """Return authoritative stock Unit hex IDs for `(domain, archive_hex, equip_hex)` from IAS `ArmorAssets.zip`."""
+    """Return authoritative stock Unit hex IDs for `(domain, archive_hex, equip_hex)`.
+
+    Uses IAS 1.x `ArmorAssets.zip` (`bindings.json` closure ∩ `stock-assembly.json` contracts) and
+    falls back to the 2.0 `Worker.zip` `stock_catalog.json` contracts on a clean 2.0 install.
+    """
     arch = archive_hex.lower()
     eq_key = equip_hex.lower()
     try:
@@ -1406,6 +1679,32 @@ def _load_ias_stock_closure_units(
                         contract_units.append(src)
         if contract_units:
             return list(dict.fromkeys(contract_units))
+    except Exception:
+        pass
+
+    # 2.0 fallback: `stock_catalog.json` contracts carry the appearance's visible pieces under
+    # `recipes[].parts[].resource` (the sibling `units[].source` list also carries shared
+    # undergarment Units that are NOT part of this armor's own resource closure).
+    try:
+        catalog = _load_ias_catalog(cfg)
+        if catalog.mode == "worker":
+            units: list[str] = []
+            for c in catalog.contracts:
+                if str(c.get("domain", "")).lower() != domain.lower():
+                    continue
+                if str(c.get("archive", "")).lower() != arch:
+                    continue
+                if eq_key not in {str(a).lower() for a in c.get("appearances", [])}:
+                    continue
+                for recipe in c.get("recipes") or []:
+                    if str(recipe.get("key", "")).lower() != eq_key:
+                        continue
+                    for part in recipe.get("parts") or []:
+                        res = str(part.get("resource", "")).lower()
+                        if res:
+                            units.append(res)
+            if units:
+                return list(dict.fromkeys(units))
     except Exception:
         pass
     return _fetch_vanilla_archive_units(cfg, archive_hex)
@@ -1676,6 +1975,205 @@ def validate_irpack_with_ias_dll(
 
 # ── Main IAS Dual-Package Export Orchestrator ───────────────────────────────
 
+def resolve_ias_output_format(cfg: ProjectConfig) -> str:
+    """Resolve `hd2.ias_format` into the effective package format: `"v1"` or `"v2"`.
+
+    `"both"` is returned unchanged (the caller emits the 1.x pair *and* the 2.0 single ZIP).
+    `"auto"` prefers IAS 2.0 only when both `hd2mod.exe` and the 2.0 toolchain `Worker.zip`
+    are present; a clean 1.x install therefore keeps producing the legacy pair.
+    """
+    raw = (cfg.hd2.ias_format or "auto").strip().lower()
+    if raw in ("v2", "v1", "both"):
+        return raw
+    if Path(cfg.paths.hd2mod_exe).is_file() and _find_ias_worker_zip(cfg) is not None:
+        return "v2"
+    return "v1"
+
+
+def _parse_cli_json(text: str) -> dict[str, Any] | None:
+    """Extract the first JSON object (or first dict element of a JSON array) from `hd2mod` CLI output."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    idx_obj = s.find("{")
+    idx_arr = s.find("[")
+    starts = [i for i in (idx_obj, idx_arr) if i >= 0]
+    if not starts:
+        return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(s[min(starts):])
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict):
+                return item
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _contains_blocking_flag(obj: Any) -> bool:
+    """True when any nested `isBlocking` is literally `True`."""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key == "isBlocking" and value is True:
+                return True
+            if _contains_blocking_flag(value):
+                return True
+    elif isinstance(obj, list):
+        return any(_contains_blocking_flag(item) for item in obj)
+    return False
+
+
+def convert_to_ias2_package(
+    cfg: ProjectConfig,
+    raw_patch_zip: Path,
+    irpack_zip: Path,
+    output_zip: Path,
+) -> dict[str, Any]:
+    """Compile the 1.x patch + `.hd2irpack.zip` pair into an IAS 2.0 single package.
+
+    Runs `hd2mod ias convert2` into a same-directory temporary file first (`convert2` refuses an
+    existing target with `FileExistsError`) and atomically replaces `output_zip`, then validates
+    the result with `hd2mod ias inspect2` (`kind == "ready"`) and `hd2mod import inspect`
+    (`mode == "manifeststrict"`, no `isBlocking`).
+    """
+    hd2mod_exe = Path(cfg.paths.hd2mod_exe)
+    manager_root = Path(cfg.paths.hd2_manager_root)
+    ias_root = Path(cfg.paths.ias_root)
+    result: dict[str, Any] = {"ok": False, "output": str(output_zip)}
+    if not hd2mod_exe.is_file():
+        result["error"] = f"hd2mod.exe not found at {hd2mod_exe}"
+        return result
+    for label, p in (("patch", raw_patch_zip), ("irpack", irpack_zip)):
+        if not Path(p).is_file():
+            result["error"] = f"{label} package not found: {p}"
+            return result
+
+    output_zip = Path(output_zip)
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    tmp_zip = output_zip.parent / f"{output_zip.stem}.{uuid.uuid4().hex}.tmp.zip"
+
+    def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(hd2mod_exe), *args],
+            cwd=str(manager_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    try:
+        conv = _run([
+            "ias", "convert2", str(raw_patch_zip),
+            "--rig", str(irpack_zip),
+            "--output", str(tmp_zip),
+            "--manager-root", str(manager_root),
+            "--client", str(ias_root),
+        ])
+        result["convert"] = {"returncode": conv.returncode, "stdout": conv.stdout[-1500:], "stderr": conv.stderr[-1500:]}
+        if conv.returncode != 0 or not tmp_zip.is_file():
+            result["error"] = (conv.stderr or conv.stdout).strip()[:1200] or "convert2 produced no output"
+            return result
+        tmp_zip.replace(output_zip)
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+
+    insp = _run([
+        "ias", "inspect2", str(output_zip),
+        "--manager-root", str(manager_root),
+        "--client", str(ias_root),
+        "--json",
+    ])
+    insp_json = _parse_cli_json(insp.stdout) or {}
+    result["inspect2"] = insp_json
+    kind = str(insp_json.get("kind", "")).strip().lower()
+    if insp.returncode != 0 or kind != "ready":
+        result["error"] = f"inspect2 rejected the package (kind={kind or 'unknown'})"
+        return result
+
+    imp = _run([
+        "import", "inspect", str(output_zip),
+        "--manager-root", str(manager_root),
+        "--json",
+    ])
+    imp_json = _parse_cli_json(imp.stdout) or {}
+    result["import_inspect"] = imp_json
+    imp_inner = imp_json.get("import") if isinstance(imp_json.get("import"), dict) else {}
+    mode = str(imp_inner.get("mode") or imp_json.get("mode") or "").strip().lower()
+    if imp.returncode != 0 or mode != "manifeststrict" or _contains_blocking_flag(imp_json):
+        result["error"] = f"import inspect failed (mode={mode or 'unknown'}, blocking={_contains_blocking_flag(imp_json)})"
+        return result
+
+    result["ok"] = True
+    return result
+
+
+def _preview_png_bytes(preview_png: Path | None) -> bytes | None:
+    """Return PNG bytes for `preview_png` (verbatim when already PNG, else Pillow re-encode)."""
+    if preview_png is None:
+        return None
+    p = Path(preview_png)
+    if not p.is_file():
+        return None
+    if p.suffix.lower() == ".png":
+        try:
+            return p.read_bytes()
+        except OSError:
+            return None
+    try:
+        from PIL import Image
+
+        with Image.open(p) as im:
+            buf = io.BytesIO()
+            im.convert("RGBA").save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception:
+        return None
+
+
+def build_irpack_root_extras(cfg: ProjectConfig, preview_png: Path | None) -> dict[str, bytes]:
+    """Root-level `.hd2irpack.zip` entries required by IAS 2.0: `mod_info.json` (+ `icon.png`).
+
+    Both live at the archive root (never inside `HD2IndependentRig/` and never referenced from
+    `mod_group.json`) so IAS 2.0's `credits.py` / library browser can read the author and icon.
+    """
+    author = (cfg.hd2.author or "SkyrimToHD2").strip() or "SkyrimToHD2"
+    extras: dict[str, bytes] = {
+        "mod_info.json": (
+            json.dumps({"schema": "HD2ModInfo1", "author": author}, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8"),
+    }
+    icon = _preview_png_bytes(preview_png)
+    if icon:
+        extras["icon.png"] = icon
+    return extras
+
+
+def write_irpack_archive(
+    irpack_path: Path,
+    mod_group_bytes: bytes,
+    irpack_files: dict[str, bytes],
+    cfg: ProjectConfig,
+    preview_png: Path | None = None,
+) -> dict[str, bytes]:
+    """Write a `.hd2irpack.zip` with `mod_group.json`, every member, and the root extras."""
+    extras = build_irpack_root_extras(cfg, preview_png)
+    irpack_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(irpack_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mod_group.json", mod_group_bytes)
+        for rel_p in sorted(irpack_files.keys()):
+            zf.writestr(rel_p, irpack_files[rel_p])
+        for name, data in extras.items():
+            zf.writestr(name, data)
+    return extras
+
+
 def package_patch_dir_to_zip(
     patch_dir: Path,
     output_zip: Path,
@@ -1870,11 +2368,13 @@ class IasExportResult:
     ias_patch_dir: Path | None = None
     ias_patch_zip_path: Path | None = None
     irpack_zip_path: Path | None = None
+    ias2_zip_path: Path | None = None
     body_archive: str = ""
     helmet_archive: str = ""
     published_units: dict[str, str] = field(default_factory=dict)
     physics_files: list[str] = field(default_factory=list)
     validation: dict[str, Any] = field(default_factory=dict)
+    ias2_validation: dict[str, Any] = field(default_factory=dict)
     logs: list[str] = field(default_factory=list)
 
 
@@ -1930,6 +2430,7 @@ def export_ias_dual_packages(
         protected_bone_hashes=inp.protected_bone_hashes,
         irpack_files={},
         members_meta=[],
+        work_dir=work_dir,
     )
 
     # ── 2. Build Body & Helmet published units, patches, rigbins, hd2phys, isolation.ini ──
@@ -2069,6 +2570,7 @@ class _IasExportContext:
     protected_bone_hashes: set[int]
     irpack_files: dict[str, bytes]
     members_meta: list[dict[str, Any]]
+    work_dir: Path | None = None
 
 
 @dataclass
@@ -2308,6 +2810,7 @@ def _write_difference_manifest(
     archive_hex: str,
     equip_hex: str,
     emit: _DomainEmitResult,
+    free_parts: list[Any] | None = None,
 ) -> None:
     """Write `hd2free_<id>.difference.ini` so `outfit.toggleable_parts` can be switched in game."""
     from .ias_difference import (
@@ -2317,7 +2820,8 @@ def _write_difference_manifest(
         plan_free_parts,
     )
 
-    free_parts = plan_free_parts(ctx.cfg.outfit.toggleable_parts, emit.toggle_published)
+    if free_parts is None:
+        free_parts = plan_free_parts(ctx.cfg.outfit.toggleable_parts, emit.toggle_published)
     body = build_difference_manifest(
         project_id=ctx.project_id,
         archive_hex=archive_hex,
@@ -2354,16 +2858,32 @@ def _process_ias_domain(
     used_ids = _reserve_domain_unit_ids(ctx, full_slots_map, archive_hex)
     emit = _emit_domain_unit_entries(ctx, domain, archive_hex, full_slots_map, used_ids)
 
+    # Plan the difference toggles *before* writing the patch: every `off` route targets a rig-less
+    # SDK point Unit that must be declared in `<archive>.patch_0` + its Stingray package, otherwise
+    # `hd2mod ias convert2` cannot resolve the TARGET ("找不到对应部件").
+    from .ias_difference import plan_free_parts
+
+    free_parts = plan_free_parts(ctx.cfg.outfit.toggleable_parts, emit.toggle_published)
+    appended = append_free_point_units(
+        ctx.project_id, archive_hex, emit.patch_entries, emit.extra_unit_ids,
+        ctx.hidden_toc, ctx.hidden_gpu, free_parts,
+    )
+    if appended:
+        ctx.res.logs.append(
+            f"IAS {domain}: declared {len(appended)} rig-less point Unit(s) for difference toggles."
+        )
+
     _write_domain_patch(ctx, domain, archive_hex, emit)
     _write_domain_rigbin(ctx, archive_hex, emit)
     _write_isolation_manifest(ctx, domain, archive_hex, equip_hex, emit)
-    _write_difference_manifest(ctx, domain, archive_hex, equip_hex, emit)
+    _write_difference_manifest(ctx, domain, archive_hex, equip_hex, emit, free_parts=free_parts)
     _record_domain_members(ctx, archive_hex, emit)
 
 
 def _finalize_ias_export(ctx: _IasExportContext, out_dir: Path, preview_png: Path | None) -> None:
     """Copy the shared material patch, package both ZIPs and self-validate against the IAS DLL."""
     cfg, res, armor = ctx.cfg, ctx.res, ctx.armor
+    fmt = resolve_ias_output_format(cfg)
 
     # ── 3. Copy shared material & texture patch (`9ba626afa44a3aa3.patch_1` -> `.patch_0`) ──
     if ctx.mat_patch_path.is_file():
@@ -2376,8 +2896,15 @@ def _finalize_ias_export(ctx: _IasExportContext, out_dir: Path, preview_png: Pat
         res.logs.append(f"Wrote IAS material/texture patch: {dst_mat}")
 
     # ── 4. Package IAS Patch ZIP (`<name>_<armor>_patch.zip`) & IRPack (`<name>_<armor>.hd2irpack.zip`) ──
+    # When only the IAS 2.0 single ZIP is requested, the 1.x pair is just an intermediate build
+    # product and belongs in `_work/` (unless `keep_unpacked`).
+    zip_dir = out_dir
+    if fmt == "v2" and not cfg.hd2.keep_unpacked and ctx.work_dir is not None:
+        zip_dir = ctx.work_dir
+    zip_dir.mkdir(parents=True, exist_ok=True)
+
     if cfg.hd2.package_as_zip:
-        patch_zip = out_dir / f"{ctx.safe_name}_{ctx.safe_armor}_patch.zip"
+        patch_zip = zip_dir / f"{ctx.safe_name}_{ctx.safe_armor}_patch.zip"
         package_patch_dir_to_zip(
             patch_dir=ctx.ias_patch_dir,
             output_zip=patch_zip,
@@ -2398,11 +2925,8 @@ def _finalize_ias_export(ctx: _IasExportContext, out_dir: Path, preview_png: Pat
     }
     mod_group_bytes = (json.dumps(mod_group, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-    irpack_path = out_dir / f"{ctx.safe_name}_{ctx.safe_armor}.hd2irpack.zip"
-    with zipfile.ZipFile(irpack_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("mod_group.json", mod_group_bytes)
-        for rel_p in sorted(ctx.irpack_files.keys()):
-            zf.writestr(rel_p, ctx.irpack_files[rel_p])
+    irpack_path = zip_dir / f"{ctx.safe_name}_{ctx.safe_armor}.hd2irpack.zip"
+    write_irpack_archive(irpack_path, mod_group_bytes, ctx.irpack_files, cfg, preview_png)
 
     res.irpack_zip_path = irpack_path
     res.logs.append(f"Wrote IAS companion package: {irpack_path} ({len(ctx.irpack_files) + 1} files)")
@@ -2423,3 +2947,19 @@ def _finalize_ias_export(ctx: _IasExportContext, out_dir: Path, preview_png: Pat
     else:
         res.ok = False
         res.logs.append(f"IAS C++ DLL validation FAILED: {val.get('error')}")
+
+    # ── 6. Compile the IAS 2.0 single package when requested ──
+    if fmt in ("v2", "both"):
+        if res.ias_patch_zip_path is None or res.irpack_zip_path is None:
+            res.ok = False
+            res.logs.append("IAS 2.0 packaging skipped: the 1.x patch/irpack ZIP pair was not produced.")
+            return
+        ias2_path = out_dir / f"{ctx.safe_name}_{ctx.safe_armor}_ias2.zip"
+        conv = convert_to_ias2_package(cfg, res.ias_patch_zip_path, res.irpack_zip_path, ias2_path)
+        res.ias2_validation = conv
+        if conv.get("ok"):
+            res.ias2_zip_path = ias2_path
+            res.logs.append(f"Compiled IAS 2.0 single package: {ias2_path}")
+        else:
+            res.ok = False
+            res.logs.append(f"IAS 2.0 convert2/inspect2 FAILED: {conv.get('error')}")

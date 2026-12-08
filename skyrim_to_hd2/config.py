@@ -250,9 +250,19 @@ class Hd2Config:
     confirm_import: bool = False
     add_to_profile: str = ""  # e.g. "active"
     # Which built package goes into the HD2ModManager library when auto-import runs:
-    # "auto" = IAS patch when an IAS track exists, otherwise the native package; the translucent
-    # prerequisite zip is always added on top because it never collides with an armor slot.
-    import_target: str = "auto"  # "auto" | "ias_patch" | "native" | "all" | "none"
+    # "auto" = the IAS package (IAS 2.0 single ZIP when produced, else the 1.x patch) when an IAS
+    # track exists, otherwise the native package; the translucent prerequisite zip is always added
+    # on top because it never collides with an armor slot.
+    import_target: str = "auto"  # "auto" | "ias" | "ias2" | "ias_patch" | "native" | "all" | "none"
+    # IAS package format:
+    # "auto"  = IAS 2.0 single ZIP when `hd2mod.exe` + `<ias_root>/app/Assets/Patch/Worker.zip`
+    #           are both present, otherwise fall back to the 1.x patch + .hd2irpack.zip pair.
+    # "v2"    = force the IAS 2.0 single ZIP (a failed `convert2` marks the build as failed).
+    # "v1"    = keep only the 1.x pair.
+    # "both"  = emit the 1.x pair AND the IAS 2.0 single ZIP.
+    ias_format: str = "auto"  # "auto" | "v2" | "v1" | "both"
+    # Author name embedded into the .hd2irpack.zip root `mod_info.json` (IAS 2.0 `credits.py`).
+    author: str = "SkyrimToHD2"
     # `hd2mod import apply` only ever ADDS a library node, so a rebuild would pile up `_2`
     # copies. When true, any existing Mod whose display name equals the incoming manifest
     # `Name` is deleted (plan-gated) right before the new package is imported.

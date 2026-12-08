@@ -31,8 +31,10 @@ from .config import ProjectConfig
 from .hd2_bridge import (
     Hd2RunResult,
     extract_hd2_patch_unit_meshes,
+    import_sources_to_library,
     lift_patch_sole_to_ground,
     relax_patch_shoulder_hump,
+    resolve_import_sources,
     run_vpk2patch,
 )
 from .ias_exporter import (
@@ -88,7 +90,9 @@ class BuildReport:
     ias_patch_dir: str | None = None
     ias_patch_zip_path: str | None = None
     ias_irpack_path: str | None = None
+    ias2_zip_path: str | None = None
     ias_validation: dict[str, Any] = field(default_factory=dict)
+    ias2_validation: dict[str, Any] = field(default_factory=dict)
     bodyslide_preset_body: str | None = None
     bodyslide_preset_outfit: str | None = None
     bodyslide_morphed_sets: list[dict[str, Any]] = field(default_factory=list)
@@ -464,7 +468,8 @@ def _export_ias_track(
     t_warns: list[str] = []
     t_prev: str | None = None
     if not t_res.ok:
-        t_warns.append(f"IAS export validation reported an issue: {t_res.validation}")
+        detail = t_res.ias2_validation if (t_res.ias2_validation and not t_res.ias2_validation.get("ok")) else t_res.validation
+        t_warns.append(f"IAS export validation reported an issue: {detail}")
     elif cfg.preview.enabled and t_res.ias_patch_dir:
         try:
             ias_meshes = extract_ias_unique_slot_meshes(t_res.ias_patch_dir, t_res.published_units)
@@ -1099,7 +1104,7 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
     with ThreadPoolExecutor(max_workers=3) as pool:
         fut_prev = pool.submit(_build_source_prev)
         fut_rig = pool.submit(_build_ias_rig) if want_ias_rig else None
-        fut_vpk = pool.submit(run_vpk2patch, cfg, vpk_path, work_dir) if cfg.hd2.run_vpk2patch else None
+        fut_vpk = pool.submit(run_vpk2patch, cfg, vpk_path, work_dir, skip_import=True) if cfg.hd2.run_vpk2patch else None
 
         source_preview_path = fut_prev.result()
         if fut_rig is not None:
@@ -1166,6 +1171,36 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
         except Exception as exc:
             warnings.append(f"Translucent render_config prerequisite ZIP export failed: {exc}")
 
+    import_result: dict[str, Any] | None = None
+    if cfg.hd2.auto_import:
+        sources = resolve_import_sources(
+            cfg,
+            mode=output_mode,
+            ias2_zip=ias_res.ias2_zip_path if ias_res else None,
+            ias_patch_zip=ias_res.ias_patch_zip_path if ias_res else None,
+            native_zip=native_zip_path,
+            prereq_zip=translucent_prereq_zip_path,
+        )
+        if not sources:
+            if hd2_res is not None:
+                hd2_res.logs.append("Auto-import skipped: no importable package was produced")
+        else:
+            import_result = import_sources_to_library(cfg, sources, out_dir, cfg.hd2.add_to_profile)
+            if hd2_res is not None:
+                if import_result.get("skipped"):
+                    hd2_res.logs.append(f"Auto-import skipped: {import_result['skipped']}")
+                else:
+                    for entry in import_result.get("sources", []):
+                        nm = Path(entry.get("source", "?")).name
+                        if entry.get("error"):
+                            hd2_res.logs.append(f"Auto-import failed for {nm}: {entry['error']}")
+                        elif entry.get("applied"):
+                            hd2_res.logs.append(f"Imported into HD2ModManager library: {nm}")
+                        else:
+                            hd2_res.logs.append(
+                                f"Import plan validated for {nm} (pass --import-apply or set hd2.confirm_import=true to apply)"
+                            )
+
     # ── 10. Save Build Report ────────────────────────────────────────────
     all_hd2_logs = list(armpit_diag_logs) + list(jslot_diag_logs) + list(hd2_res.logs if hd2_res else [])
     if ias_res:
@@ -1188,7 +1223,9 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
         ias_patch_dir=str(ias_res.ias_patch_dir) if (ias_res and ias_res.ias_patch_dir) else None,
         ias_patch_zip_path=str(ias_res.ias_patch_zip_path) if (ias_res and ias_res.ias_patch_zip_path) else None,
         ias_irpack_path=str(ias_res.irpack_zip_path) if (ias_res and ias_res.irpack_zip_path) else None,
+        ias2_zip_path=str(ias_res.ias2_zip_path) if (ias_res and ias_res.ias2_zip_path) else None,
         ias_validation=ias_res.validation if ias_res else {},
+        ias2_validation=ias_res.ias2_validation if ias_res else {},
         bodyslide_preset_body=body_bs.name if body_bs else None,
         bodyslide_preset_outfit=outfit_bs.name if outfit_bs else None,
         bodyslide_morphed_sets=morphed_sets_log,
@@ -1217,6 +1254,7 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
             for m in compiled_materials
         ],
         hd2_logs=all_hd2_logs,
+        import_result=import_result,
         warnings=warnings,
     )
 

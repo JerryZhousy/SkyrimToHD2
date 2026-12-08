@@ -37,7 +37,13 @@ from .bodyslide import (
     resolve_preset,
 )
 from .config import ProjectConfig
-from .hd2_bridge import _run_hd2mod, _try_parse_json, import_sources_to_library, run_vpk2patch
+from .hd2_bridge import (
+    _run_hd2mod,
+    _try_parse_json,
+    import_sources_to_library,
+    resolve_import_sources,
+    run_vpk2patch,
+)
 from .ias_exporter import (
     IasExportResult,
     PatchEntryPayload,
@@ -54,16 +60,22 @@ from .ias_exporter import (
     _make_hidden_dummy_unit,
     _normalize_ias_unit_topology,
     _stable_u64,
+    append_free_point_units,
     build_hd2phys_bytes,
     build_rigbin_bytes,
     build_stingray_package_bytes,
+    convert_to_ias2_package,
+    get_armor_slots_metadata,
+    iter_armor_unit_sets,
     murmur32_hd2,
     package_patch_dir_to_zip,
     parse_patch_toc,
     read_unit_transform_info,
     resolve_ias_armor,
+    resolve_ias_output_format,
     stabilize_unit_lod_and_culling_bounds,
     validate_irpack_with_ias_dll,
+    write_irpack_archive,
     write_patch_triad,
 )
 from .ias_difference import (
@@ -376,21 +388,15 @@ def _measure_unit_world_z_bounds(cfg: ProjectConfig, unit_toc: bytes, unit_gpu: 
 
 
 def _detect_armor_code_from_units(cfg: ProjectConfig, unit_hexes: set[str]) -> str | None:
-    """Identify which vanilla HD2 armor (e.g. DP-8, SS-15, RS-67, TG-8) a base mod replaces."""
+    """Identify which vanilla HD2 armor (e.g. DP-8, SS-15, RS-67, TG-8) a base mod replaces.
+
+    Reads the armor catalog through `iter_armor_unit_sets`, so it works on a clean IAS 2.0 install
+    (metadata rebuilt from `Worker.zip`) as well as the legacy `ExternalRuntime/ArmorAssets.zip`.
+    """
     try:
-        ias_zip = Path(cfg.paths.ias_root) / "ExternalRuntime" / "ArmorAssets.zip"
-        if not ias_zip.is_file():
-            return None
-        with zipfile.ZipFile(ias_zip) as zf:
-            parts = json.loads(zf.read("metadata/parts.json").decode("utf-8"))
         best_code = None
         best_hits = 0
-        for code, p_item in parts.get("items", {}).items():
-            cand = {
-                f"{int(ent['unit_id']):016x}"
-                for sents in p_item.get("slots", {}).values()
-                for ent in sents
-            }
+        for code, cand in iter_armor_unit_sets(cfg):
             hits = len(unit_hexes & cand)
             if hits > best_hits:
                 best_hits = hits
@@ -1159,8 +1165,63 @@ def _compile_outfit_materials_to_hd2(
     dummy_tagged_shapes: list[tuple[NifShape, str, bool]] = []
     shape_to_mat_name: dict[int, str] = {}
 
-    # 1 tiny dummy triangle per unique CompiledMaterial so `vpk2patch` converts every VMT+VTF into
-    # `patch_1` + `sections.json` without retargeting/segmenting 200k+ vertices that Route B discards!
+    # `hd2mod vpk2patch` validates that every required ValveBiped chain bone carries skinned
+    # vertices near its real spatial joint position; seed the first dummy shape with one tiny
+    # triangle anchored at each core Skyrim bone's world coordinate, and 1 triangle for the rest.
+    core_bones = [
+        "NPC Pelvis [Pelv]",
+        "NPC Spine [Spn0]",
+        "NPC Spine1 [Spn1]",
+        "NPC Spine2 [Spn2]",
+        "NPC Neck [Neck]",
+        "NPC Head [Head]",
+        "NPC L Clavicle [LClv]",
+        "NPC L UpperArm [LUar]",
+        "NPC L Forearm [LLar]",
+        "NPC L Hand [LHnd]",
+        "NPC R Clavicle [RClv]",
+        "NPC R UpperArm [RUar]",
+        "NPC R Forearm [RLar]",
+        "NPC R Hand [RHnd]",
+        "NPC L Thigh [LThg]",
+        "NPC L Calf [LClf]",
+        "NPC L Foot [Lft ]",
+        "NPC L Toe0 [LToe]",
+        "NPC R Thigh [RThg]",
+        "NPC R Calf [RClf]",
+        "NPC R Foot [Rft ]",
+        "NPC R Toe0 [RToe]",
+    ]
+    core_bones = [b for b in core_bones if b in skel.world_mats] or ["NPC Pelvis [Pelv]"]
+
+    def _make_skeleton_carrier_shape(mat_name: str) -> NifShape:
+        verts_l, nrms_l, uvs_l, tris_l, bi_l, bw_l = [], [], [], [], [], []
+        tri_off = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0]], dtype=np.float64)
+        for bi, bname in enumerate(core_bones):
+            origin = skel.world_mats[bname][:3, 3] if bname in skel.world_mats else np.array([0.0, 0.0, 60.0])
+            verts_l.append(origin[None, :] + tri_off)
+            nrms_l.append(np.array([[0.0, -1.0, 0.0]] * 3, dtype=np.float64))
+            uvs_l.append(np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64))
+            base_v = bi * 3
+            tris_l.append(np.array([[base_v, base_v + 1, base_v + 2]], dtype=np.int32))
+            bi_arr = np.zeros((3, 4), dtype=np.int32)
+            bi_arr[:, 0] = bi
+            bi_l.append(bi_arr)
+            bw_l.append(np.array([[1.0, 0.0, 0.0, 0.0]] * 3, dtype=np.float32))
+        return NifShape(
+            name=mat_name,
+            source_nif="dummy",
+            vertices=np.vstack(verts_l),
+            normals=np.vstack(nrms_l),
+            uvs=np.vstack(uvs_l),
+            triangles=np.vstack(tris_l),
+            colors=None,
+            bone_names=list(core_bones),
+            bone_indices=np.vstack(bi_l),
+            bone_weights=np.vstack(bw_l),
+            shader=NifShader(),
+        )
+
     dummy_verts = np.array([[0.0, 0.0, 60.0], [1.0, 0.0, 60.0], [0.0, 1.0, 60.0]], dtype=np.float64)
     dummy_nrms = np.array([[0.0, -1.0, 0.0], [0.0, -1.0, 0.0], [0.0, -1.0, 0.0]], dtype=np.float64)
     dummy_uvs = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
@@ -1174,21 +1235,25 @@ def _compile_outfit_materials_to_hd2(
             cmat = mat_compiler.compile_shape_material(s, role)
             shape_to_mat_name[id(s)] = cmat.name
             if cmat.name not in seen_cm_names:
+                is_first = not seen_cm_names
                 seen_cm_names.add(cmat.name)
                 compiled_materials.append(cmat)
-                dummy_sh = NifShape(
-                    name=cmat.name,
-                    source_nif="dummy",
-                    vertices=dummy_verts,
-                    normals=dummy_nrms,
-                    uvs=dummy_uvs,
-                    triangles=dummy_tris,
-                    colors=None,
-                    bone_names=["NPC Pelvis [Pelv]"],
-                    bone_indices=dummy_bi,
-                    bone_weights=dummy_bw,
-                    shader=NifShader(),
-                )
+                if is_first:
+                    dummy_sh = _make_skeleton_carrier_shape(cmat.name)
+                else:
+                    dummy_sh = NifShape(
+                        name=cmat.name,
+                        source_nif="dummy",
+                        vertices=dummy_verts,
+                        normals=dummy_nrms,
+                        uvs=dummy_uvs,
+                        triangles=dummy_tris,
+                        colors=None,
+                        bone_names=["NPC Pelvis [Pelv]"],
+                        bone_indices=dummy_bi,
+                        bone_weights=dummy_bw,
+                        shader=NifShader(),
+                    )
                 dummy_tagged_shapes.append((dummy_sh, cmat.name, False))
 
     # Build minimal carrier VPK so `hd2mod vpk2patch` invokes SourceMaterialConverter on every unique outfit material
@@ -1501,6 +1566,23 @@ def _export_ias_for_merged_base_mod(
                         gpu_data=hidden_gpu,
                     ))
 
+        # Plan the difference toggles before writing the patch: each `off` route targets a rig-less
+        # SDK point Unit that must be declared in the patch + Stingray package, or `convert2` fails
+        # with "IAS 路由在模型中找不到对应部件".
+        free_parts = plan_free_parts(
+            cfg.outfit.toggleable_parts,
+            toggle_published,
+            labels_by_source=unit_roles or {},
+        )
+        appended = append_free_point_units(
+            project_id, archive_hex, patch_entries, extra_unit_ids,
+            hidden_toc, hidden_gpu, free_parts,
+        )
+        if appended:
+            res.logs.append(
+                f"IAS {domain}: declared {len(appended)} rig-less point Unit(s) for difference toggles."
+            )
+
         vanilla_assets = _fetch_vanilla_archive_assets(cfg, archive_hex)
         pkg_bytes = build_stingray_package_bytes(vanilla_assets, extra_unit_ids)
         patch_entries.insert(0, PatchEntryPayload(
@@ -1533,11 +1615,6 @@ def _export_ias_for_merged_base_mod(
         member_paths.append(iso_rel)
 
         # `hd2free_*.difference.ini`: in-game detach switches for `outfit.toggleable_parts`
-        free_parts = plan_free_parts(
-            cfg.outfit.toggleable_parts,
-            toggle_published,
-            labels_by_source=unit_roles or {},
-        )
         diff_body = build_difference_manifest(
             project_id=project_id,
             archive_hex=archive_hex,
@@ -1570,8 +1647,12 @@ def _export_ias_for_merged_base_mod(
     dst_mat = ias_patch_dir / "9ba626afa44a3aa3.patch_0"
     write_patch_triad(dst_mat, hdr_prefix, material_patch_entries)
 
+    fmt = resolve_ias_output_format(cfg)
+    zip_dir = work_dir if (fmt == "v2" and not cfg.hd2.keep_unpacked) else out_dir
+    zip_dir.mkdir(parents=True, exist_ok=True)
+
     if cfg.hd2.package_as_zip:
-        patch_zip = out_dir / f"{safe_name}_{safe_armor}_patch.zip"
+        patch_zip = zip_dir / f"{safe_name}_{safe_armor}_patch.zip"
         package_patch_dir_to_zip(
             patch_dir=ias_patch_dir,
             output_zip=patch_zip,
@@ -1590,11 +1671,9 @@ def _export_ias_for_merged_base_mod(
         "name": f"{cfg.name} ({armor.code})",
         "schema": "HD2RuntimeGroup1",
     }
-    irpack_path = out_dir / f"{safe_name}_{safe_armor}.hd2irpack.zip"
-    with zipfile.ZipFile(irpack_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("mod_group.json", (json.dumps(mod_group, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
-        for rel_p in sorted(irpack_files.keys()):
-            zf.writestr(rel_p, irpack_files[rel_p])
+    mod_group_bytes = (json.dumps(mod_group, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    irpack_path = zip_dir / f"{safe_name}_{safe_armor}.hd2irpack.zip"
+    write_irpack_archive(irpack_path, mod_group_bytes, irpack_files, cfg, preview_png)
     res.irpack_zip_path = irpack_path
 
     val = validate_irpack_with_ias_dll(cfg, irpack_path, ias_patch_dir=ias_patch_dir)
@@ -1606,6 +1685,25 @@ def _export_ias_for_merged_base_mod(
             f"physics={(val.get('status') or {}).get('physics_configs')}, "
             f"live_frame_ok={val.get('live_frame_retarget_ok')}"
         )
+    elif val.get("skipped"):
+        res.logs.append(f"IAS C++ DLL validation skipped: {val.get('reason')}")
+    else:
+        res.logs.append(f"IAS C++ DLL validation FAILED: {val.get('error')}")
+
+    if fmt in ("v2", "both"):
+        if res.ias_patch_zip_path is None or res.irpack_zip_path is None:
+            res.ok = False
+            res.logs.append("IAS 2.0 packaging skipped: the 1.x patch/irpack ZIP pair was not produced.")
+        else:
+            ias2_path = out_dir / f"{safe_name}_{safe_armor}_ias2.zip"
+            conv = convert_to_ias2_package(cfg, res.ias_patch_zip_path, res.irpack_zip_path, ias2_path)
+            res.ias2_validation = conv
+            if conv.get("ok"):
+                res.ias2_zip_path = ias2_path
+                res.logs.append(f"Compiled IAS 2.0 single package: {ias2_path}")
+            else:
+                res.ok = False
+                res.logs.append(f"IAS 2.0 convert2/inspect2 FAILED: {conv.get('error')}")
     return res, used_custom_rig, len(jiggle_bone_names)
 
 
@@ -1738,22 +1836,10 @@ def _plan_cross_armor_retarget(
 ) -> dict[str, Any]:
     """Map base HD2 mod visual/helmet/spare units onto a different target vanilla HD2 armor."""
     target_armor = resolve_ias_armor(cfg, target_armor_code)
-    ias_zip = Path(cfg.paths.ias_root) / "ExternalRuntime" / "ArmorAssets.zip"
-    if not ias_zip.is_file():
-        raise FileNotFoundError(f"ArmorAssets.zip not found at {ias_zip} for cross-armor retargeting.")
-    with zipfile.ZipFile(ias_zip) as zf:
-        parts = json.loads(zf.read("metadata/parts.json").decode("utf-8"))
-    t_item = parts.get("items", {}).get(target_armor.code)
-    if not t_item:
-        raise ValueError(f"Target armor {target_armor.code!r} not found in ArmorAssets.zip parts.json")
-
-    # slot_name -> list[(hex_id, profile_str)]
-    t_slots_meta: dict[str, list[tuple[str, str]]] = {}
-    for s_nm, ents in t_item.get("slots", {}).items():
-        t_slots_meta[s_nm] = [
-            (f"{int(e['unit_id']):016x}", str(e.get("resource_profile") or "Shared"))
-            for e in ents
-        ]
+    # slot_name -> list[(hex_id, profile_str)] straight from the catalog (1.x or 2.0 metadata)
+    t_slots_meta: dict[str, list[tuple[str, str]]] = get_armor_slots_metadata(cfg, target_armor.code)
+    if not t_slots_meta:
+        raise ValueError(f"Target armor {target_armor.code!r} has no slot metadata in the IAS catalog")
 
     src_to_dst: dict[str, list[str]] = {}
     used_dst: set[str] = set()
@@ -2922,7 +3008,8 @@ def _export_ias_track(build: _RouteBBuild) -> tuple[Any, bool, int, str | None, 
     t_logs.extend(t_res.logs)
     t_prev: str | None = None
     if not t_res.ok:
-        t_warns.append(f"IAS export validation reported warning: {t_res.validation}")
+        detail = t_res.ias2_validation if (t_res.ias2_validation and not t_res.ias2_validation.get("ok")) else t_res.validation
+        t_warns.append(f"IAS export validation reported warning: {detail}")
     elif cfg.preview.enabled and t_res.ias_patch_dir:
         ias_world_meshes: list[tuple[str, np.ndarray, np.ndarray]] = []
         for pf in sorted(t_res.ias_patch_dir.glob("*.patch_0")):
@@ -3026,20 +3113,16 @@ def _import_route_b_stage(build: _RouteBBuild) -> None:
         build.hd2_logs.append("Auto-import skipped: hd2.import_target = none")
         return
 
-    ias_zip = getattr(build.ias_res, "ias_patch_zip_path", None) if build.ias_res else None
-    native_zip = build.native_zip_path
-    sources: list[Path] = []
-    if target == "all":
-        sources = [Path(p) for p in (native_zip, ias_zip) if p]
-    elif target == "native":
-        sources = [Path(native_zip)] if native_zip else []
-    elif target == "ias_patch":
-        sources = [Path(ias_zip)] if ias_zip else []
-    else:  # auto
-        pick = ias_zip if (ias_zip and build.mode in ("both", "ias")) else native_zip
-        sources = [Path(pick)] if pick else []
-    if build.prereq_zip_path:
-        sources.append(Path(build.prereq_zip_path))
+    ias2_zip = getattr(build.ias_res, "ias2_zip_path", None) if build.ias_res else None
+    ias_patch_zip = getattr(build.ias_res, "ias_patch_zip_path", None) if build.ias_res else None
+    sources = resolve_import_sources(
+        cfg,
+        mode=build.mode,
+        ias2_zip=ias2_zip,
+        ias_patch_zip=ias_patch_zip,
+        native_zip=build.native_zip_path,
+        prereq_zip=build.prereq_zip_path,
+    )
     if not sources:
         build.hd2_logs.append("Auto-import skipped: no importable package was produced")
         return
@@ -3090,7 +3173,9 @@ def _write_route_b_report(build: _RouteBBuild):
         ias_patch_dir=str(ias_res.ias_patch_dir) if (ias_res and ias_res.ias_patch_dir) else None,
         ias_patch_zip_path=str(ias_res.ias_patch_zip_path) if (ias_res and ias_res.ias_patch_zip_path) else None,
         ias_irpack_path=str(ias_res.irpack_zip_path) if (ias_res and ias_res.irpack_zip_path) else None,
+        ias2_zip_path=str(ias_res.ias2_zip_path) if (ias_res and ias_res.ias2_zip_path) else None,
         ias_validation=ias_res.validation if ias_res else {},
+        ias2_validation=ias_res.ias2_validation if ias_res else {},
         bodyslide_preset_body=build.body_bs.name if build.body_bs else None,
         bodyslide_preset_outfit=build.outfit_bs.name if build.outfit_bs else None,
         bodyslide_morphed_sets=build.morphed_sets_log,

@@ -49,3 +49,6 @@ skyrim-to-hd2 = "skyrim_to_hd2.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["skyrim_to_hd2*"]
+
+[tool.setuptools.package-data]
+skyrim_to_hd2 = ["data/*.json"]
