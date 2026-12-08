@@ -12,7 +12,7 @@
 python -m skyrim_to_hd2 list-presets --filter milltina
 python -m skyrim_to_hd2 list-ias-armors --filter DP-8
 python -m skyrim_to_hd2 list-hd2-mods --filter milltina
-python -m skyrim_to_hd2 list-outfits --filter dark
+python -m skyrim_to_hd2 list-outfits --filter cat
 python -m skyrim_to_hd2 list-jslots --filter erin
 python -m skyrim_to_hd2 wizard -o configs\my_outfit.json
 python -m skyrim_to_hd2 select --outfit-mod "<PATH_TO_MO2>\mods\MyOutfitMod" --list-only
@@ -65,7 +65,7 @@ python -m skyrim_to_hd2 build -c configs\my_outfit.json
 
 改动几何、骨架、材质、`.jslot`、Blender 拟合或导出协议后，完成以下五项再交付：
 
-1. 跑通受影响路线的完整构建（路线 A / 路线 B 参考 `configs\example_erin.example.json` 与 `configs\example_hd2mod.example.json`），确认 `build_report.json` 的 `warnings` 为空。
+1. 跑通受影响路线的完整构建（默认以 `Cat Walker` 作为功能完成后的基线测试服装：路线 A 用 `configs\example_cat_walker_erin.json`、路线 B 用 `configs\example_cat_walker_milltina_hd2mod.json`，跨护甲专项可补测 `configs\cat_walker_milltina_o3_uf16.json`；脱敏模板见 `configs\example_erin.example.json` 与 `configs\example_hd2mod.example.json`），确认 `build_report.json` 的 `warnings` 为空。
 2. 确认控制台与 `build_report.json` 中 `IAS DLL validated=True`、`live_frame_ok=True`（`live_frame_retarget_ok: true`），且 `profiles > 0`、`assemblies == 2`、`checked_units > 0`、开启物理时 `physics > 0`。
 3. 用 `hd2mod.exe import inspect <zip> --manager-root <HD2_MANAGER_ROOT> --json` 验证产出的 `*_native.zip` 与 `*_patch.zip` 均为 `mode: manifeststrict` 且无 `isBlocking: true`。
 4. 涉及外观、脸型、高跟裸脚、肩臂体态或贴图改动时，检查 `_work\_jslot_baked_face_512.png`（路线 A）、`*_preview_source.png`、`*_preview_hd2.png` 与 `*_preview_ias.png`，不凭日志盲判视觉效果。

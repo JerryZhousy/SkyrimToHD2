@@ -63,7 +63,7 @@ pip install -e ".[fast]"
 python -m skyrim_to_hd2 list-presets --filter milltina
 python -m skyrim_to_hd2 list-ias-armors --filter DP-8
 python -m skyrim_to_hd2 list-hd2-mods --filter milltina
-python -m skyrim_to_hd2 list-outfits --filter rebel
+python -m skyrim_to_hd2 list-outfits --filter cat
 python -m skyrim_to_hd2 list-jslots --filter erin
 ```
 
