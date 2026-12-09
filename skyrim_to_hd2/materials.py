@@ -1173,6 +1173,7 @@ class MaterialCompiler:
         textures: dict[str, bytes] = {}
         sh = shape.shader
         mcfg = self.cfg.materials
+        emissive_gain = float(getattr(mcfg, "emissive_gain", 1.0) or 1.0)
 
         # 1-5. Resolve/decode diffuse, bake FaceGen facetint, then hair/skin/vertex-color tints
         diffuse_stage = self._resolve_diffuse_and_tints(shape, role_prefix, sh)
@@ -1383,7 +1384,7 @@ class MaterialCompiler:
                         if pk > 1e-4:
                             ec /= pk
                         emissive_color_out = (float(ec[0]), float(ec[1]), float(ec[2]))
-                        emissive_intensity_out = float(np.clip(sh.emissive_mult * 2.5, 1.8, 4.5))
+                        emissive_intensity_out = float(np.clip(sh.emissive_mult * 2.5, 1.8, 4.5)) * emissive_gain
                 except Exception:
                     pass
         elif (
@@ -1402,7 +1403,7 @@ class MaterialCompiler:
             if pk > 1e-4:
                 tinted /= pk
             emissive_color_out = (float(tinted[0]), float(tinted[1]), float(tinted[2]))
-            emissive_intensity_out = float(np.clip(sh.emissive_mult * 2.5, 1.8, 4.0))
+            emissive_intensity_out = float(np.clip(sh.emissive_mult * 2.5, 1.8, 4.0)) * emissive_gain
             diag.append(
                 f"uniform HD2 emissive enabled color={tuple(round(c, 2) for c in emissive_color_out)} "
                 f"intensity={emissive_intensity_out:.1f}"
@@ -1417,7 +1418,7 @@ class MaterialCompiler:
             glow_stem = f"{mat_name}_g"
             textures[glow_stem] = encode_vtf_rgba8888(g_rgba)
             emissive_color_out = merged_emissive_rgb or (0.2, 0.85, 1.0)
-            emissive_intensity_out = float(np.clip(max(merged_emissive_mult, 1.0) * 0.16, 0.40, 0.75))
+            emissive_intensity_out = float(np.clip(max(merged_emissive_mult, 1.0) * 0.16, 0.40, 0.75)) * emissive_gain
             diag.append(
                 f"merged overlay HD2 emissive enabled color={tuple(round(c, 2) for c in emissive_color_out)} "
                 f"intensity={emissive_intensity_out:.2f}"

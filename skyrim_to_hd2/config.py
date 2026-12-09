@@ -234,6 +234,7 @@ class MaterialConfig:
     emissive_wave_freq: float = 4.5  # Spatial ripple frequency along `emissive_wave_dir`
     emissive_wave_dir: list[float] = field(default_factory=lambda: [0.25, 1.0])  # UV-space wave direction
     emissive_wave_strength: float = 0.65  # Flowing wave blend strength [0..1]
+    emissive_gain: float = 1.0  # Global multiplier on computed emissive intensity (tune down when the game brightens emissive)
 
 
 @dataclass
