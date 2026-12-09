@@ -275,6 +275,15 @@ class Hd2Config:
     # open in the first place). The game is never touched — a running helldivers2.exe still
     # aborts the import instead of being killed.
     import_restart_manager: bool = True
+    # Post-build recompression of the emitted *.zip packages (see skyrim_to_hd2/pack.py):
+    # "off"   = keep exactly what the writers produced (default, deflate level 1 for speed)
+    # "zip9"  = rewrite every *.zip in place at zlib level 9 (same ZIP container, ~5-9% smaller)
+    # "lzma2" = additionally emit a sibling *.7z (LZMA2, solid); HD2ModManager imports .7z directly
+    # "both"  = zip9 first, then the .7z sibling
+    package_compression: str = "off"  # "off" | "zip9" | "lzma2" | "both"
+    package_compression_level: int = 9  # zlib level for "zip9", LZMA2 level for "lzma2"
+    # "lzma2"/"both" keep the .zip next to the .7z so auto-import still has a .zip to apply.
+    package_compression_keep_zip: bool = True
     vpk2patch_extra_args: list[str] = field(default_factory=list)
 
 

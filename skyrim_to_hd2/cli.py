@@ -225,6 +225,35 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--import-plan", action="store_true", help="Run hd2mod import inspect/plan/validate after vpk2patch")
     p_build.add_argument("--import-apply", action="store_true", help="Apply validated import plan to HD2ModManager library (requires Manager closed)")
     p_build.add_argument("--add-to-profile", default="", help="Profile name (e.g. active) when importing")
+    p_build.add_argument(
+        "--compress",
+        choices=["off", "zip9", "lzma2", "both"],
+        default=None,
+        help="Post-build recompression: zip9 = rewrite *.zip at zlib level 9, lzma2 = also emit a *.7z sibling (LZMA2)",
+    )
+    p_build.add_argument("--compress-level", type=int, default=None, help="Compression level for --compress (default 9)")
+    p_build.add_argument(
+        "--compress-remove-zip",
+        action="store_true",
+        help="With --compress lzma2/both: delete the *.zip once the verified *.7z exists (auto-import keeps it)",
+    )
+
+    # compress (standalone post-build recompression of existing packages)
+    p_cmp = sub.add_parser(
+        "compress",
+        help="Recompress already-built *.zip packages (zip9 in place, or LZMA2 .7z siblings the manager imports directly)",
+    )
+    p_cmp.add_argument("targets", nargs="+", help="*.zip files or directories to scan recursively")
+    p_cmp.add_argument(
+        "--method",
+        choices=["zip9", "lzma2", "both"],
+        default="zip9",
+        help="zip9 = deflate level 9 in place (same ZIP container) | lzma2 = emit *.7z | both",
+    )
+    p_cmp.add_argument("--level", type=int, default=9, help="zlib level for zip9, LZMA2 level for lzma2 (default 9)")
+    p_cmp.add_argument("--remove-zip", action="store_true", help="With --method lzma2/both: delete the *.zip after a verified *.7z")
+    p_cmp.add_argument("--config", "-c", help="Optional config (locates HD2ModManager's bundled 7z.exe)")
+    p_cmp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     # refresh-prereq
     p_rp = sub.add_parser(
@@ -738,9 +767,37 @@ def main(argv: list[str] | None = None) -> int:
             cfg.hd2.confirm_import = True
         if args.add_to_profile:
             cfg.hd2.add_to_profile = args.add_to_profile
+        if args.compress:
+            cfg.hd2.package_compression = args.compress
+        if args.compress_level:
+            cfg.hd2.package_compression_level = args.compress_level
+        if args.compress_remove_zip:
+            cfg.hd2.package_compression_keep_zip = False
 
         report = run_pipeline(cfg)
         _print_build_report(report)
+        return 0
+
+    if args.cmd == "compress":
+        from .pack import compress_packages, format_report, resolve_7z_exe, results_to_json
+
+        cfg = ProjectConfig.load(args.config) if args.config else ProjectConfig()
+        if args.method in ("lzma2", "both") and resolve_7z_exe(cfg) is None:
+            print("Error: 7z.exe not found (HD2ModManager bundled 7-Zip or Program Files).", file=sys.stderr)
+            return 2
+        results = compress_packages(
+            args.targets,
+            method=args.method,
+            level=args.level,
+            keep_zip=not args.remove_zip,
+            sevenzip_exe=resolve_7z_exe(cfg),
+        )
+        if args.json:
+            print(results_to_json(results))
+        else:
+            print(format_report(results))
+            saved = sum(r["saved"] for r in results)
+            print(f"Total saved: {saved / 1048576:.1f} MB across {len(results)} artifact(s)")
         return 0
 
     return 1

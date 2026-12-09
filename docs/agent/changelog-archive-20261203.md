@@ -72,3 +72,14 @@
 | 2026-12-06 | `hd2_base_ias_rig.py`, `ias_exporter.py`, `config.py`, `tests\*`, `docs\agent\*` | 乳摇改为「近平移」：单支点旋转的位移比恒为「到支点距离之比」，支点在胸壁时乳根只有乳尖的 `0.47` 位移，所以根部永远显得僵。把首节模拟骨 `phys_breast_l` 推到 `chest+(±0.050,-0.200,-0.010)`（胸后 `20 cm`，距胸峰 `44.5 cm`），乳根/乳尖比升到 `0.76`，再用小锥角 `14°`（递进 `1.00/0.70/0.20/0.08` → `14/9.8/2.8/1.1°`）把总幅度压回来；权重场与胸峰测量改用乳房中心 `_2` 作参考（支点已远离解剖位置）；`physics=14`、`warnings=[]`、81 项 `unittest` 全通 |
 | 2026-12-06 | `config.py`, `hd2_base_ias_rig.py`, `ias_exporter.py`, `configs\evilfall_re_b_milltina.json`, `README.md`, `tests\*`, `docs\agent\*` | 彻底关闭 `evilfall_re_b_milltina` 胸部摇晃并调柔外套物理：新增 `rig.ias_breast_physics` 独立开关并在 `evilfall_re_b_milltina.json` 置为 `false` + `breast_physics_weight=0.0`（跳过 `phys_breast_*` 建链与刚性胸饰重锁，保留臀/裙/发/尾/外套物理，`Bones=117` / `jiggle=54`）；`ias_exporter.py` 拆出 `is_jacket_cloth`（`k=4.8 / d=0.24 / 20°`）并收紧 `is_tape`（`k=3.6 / d=0.20 / 24°`），`Core.frame` 实测外套后摆/飘带/宽袖摆角由 `26.2°/46.4°/34.0°` 降至 `15.5°/26.8°/17.1°`；`warnings=[]`、`physics=14`、`live_frame_ok=True`、三包 `manifeststrict`、81 项 `unittest` 全通 |
 | 2026-12-06 | `hd2_base_ias_rig.py`, `ias_exporter.py`, `config.py`, `README.md`, `tests\*`, `docs\agent\*` | 修复胸链 `*_rt` 锚点反向并重调后胸壁双段乳摇：多节链 `add_chain` 改沿 `j1 - j0` 布置 `*_rt` 消除静息 `+4.71 cm` 反向上浮，将 `phys_breast_l/r` 移至后胸壁 `chest+(±0.060,-0.055,-0.010)`、`phys_breast_l/r_2` 置回 `chest+(±0.105,+0.125,-0.005)` 并恢复 `24%` 外丘二次滞后与等权刚性胸饰同步，参数定标为 `k=14.0 / d=0.48 / g=-0.45 / 10° / weight=0.90`（`Core.frame` 实测 `idle=-0.75 cm`、`walk=6.12 cm`、`sprint=10.53 cm`、`stop=3.93 cm / 2` 次软弹）；`evilfall_re_b_milltina` 全构建 `warnings=[]`、`physics=14`、`live_frame_ok=True`、三包 `manifeststrict`、81 项 `unittest` 全通 |
+
+## 归档补充：2026-12-08 台账行（2026-12-09 按「表超 8 行移出最旧行」约定迁入）
+
+> [状态 2026-12-09]：以下四行为 `status-and-handover.md` 第 5 节 2026-12-08 条目原文，逐字保留。
+
+| 日期 | 涉及文件 | 变更摘要 |
+| --- | --- | --- |
+| 2026-12-08 | `hd2_anim.py`, `cli.py`, `skyrim_to_hd2\data\bone_map_hd2_90_to_91_20261208.json`, `tests\test_hd2_anim.py`, `README.md`, `docs\agent\*` | 修复 12-08 玩家骨架 90→91 重排导致的动作 Mod 失效：新增 Stingray 动画/骨架编解码与 `scan-anim-mods`/`repair-anim-patch` 子命令及 90→91 映射表 |
+| 2026-12-08 | `native_shader_mat.py`, `cli.py`, `tests\test_native_shader_mat.py`, `README.md`, `docs\agent\*` | 修复 12-08 更新后 `prereq_ee6b1ba7e22d71ed.zip` 覆盖旧版 `render_config` 导致的 UI/粒子崩坏：缓存绑定 Steam `buildid`、增加超集校验与 `refresh-prereq` 子命令 |
+| 2026-12-08 | `AGENTS.md`, `README.md`, `docs\agent\*` | 将交付门默认测试基线由 `Dark Rebel` 切换为 `Cat Walker`（路线 A/B `DP-8` 及跨护甲 `O-3→UF-16` 三套 IAS 2.0 基线全通） |
+| 2026-12-08 | `config.py`, `ias_exporter.py`, `data\ias_source_63.json`, `hd2_base_mod.py`, `hd2_bridge.py`, `pipeline.py`, `cli.py`, `wizard.py`, `tests\test_ias2_packaging.py`, `README.md`, `docs\agent\*` | 完成 IAS 2.0 单包全链路适配（`Worker.zip` 回退、`convert2`/`inspect2`、`hd2free_*.difference.ini` 点位补齐与默认入库优先 `*_ias2.zip`） |

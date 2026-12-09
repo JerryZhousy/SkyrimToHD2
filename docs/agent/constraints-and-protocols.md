@@ -97,3 +97,12 @@ IAS 的局内可脱穿开关由伴随包内 `HD2IndependentRig/hd2free_<16hex>.d
 - **回写宽度必须与解码宽度一致**：`joint_reweight` 的 `_DecodedStream.bw_fmt` 与 `hd2_base_ias_rig.stream_states["bw_fmt"]` 承载该信息，写回时 `UNIT_BW_BYTES[bw_fmt]` 决定切片长度与 `float16/float32` 打包方式；任何 `bw_off : bw_off + 8` 的硬编码都会在 `fmt 3` 或 `fmt 29` 上踩坏邻接组件。
 - **`fmt 28` 骨索引只寻址 256 根骨**：`BONE_INDEX = fmt 28` 时调色板宽度必须 `<= UNIT_BONE_INDEX_PALETTE_MAX (256)`。实测 309 个 Mod 的库中调色板已达 `248`，而 `hd2_base_ias_rig` 还要追加 `phys_*` 物理骨，因此 `joint_reweight._decode_unit` 在 `len(remap) > 256` 时跳过该 Unit，`hd2_base_ias_rig` 在重建调色板超限时直接 `raise ValueError`（禁止依赖 `astype(np.uint8)` 的静默回绕把两根不同的骨合成一根）。
 - **未知格式必须中止游标推进，不能当作 0 字节**：`hd2_bridge` 预览回读与 `hd2_base_mod` 的边界提取此前用 `fmt_sizes.get(eff_fmt, 0)`，遇到未知格式会零推进并读到错误偏移，现改为跳过该流。
+
+## 9. 成品包容器与压缩契约（2026-12-09）
+
+`HD2ModManager` 的导入链是 .NET `System.IO.Compression.ZipArchive` + 自带 `SevenZipArchiveExtractor`（内部 `7z.exe` 位于 `bin\third_party\7zip\7z.exe`，报错文案为 `7-Zip extraction failed with exit code` / `7-Zip listing failed with exit code`），所以**外层包可用的容器只有 `ZIP`（store/deflate）与 `7z`（LZMA/LZMA2，含 solid）/ `RAR`**，扩展名识别集为 `.zip` / `.rar` / `.7z`。
+
+- **`ZIP` 内成员只能用 `ZIP_STORED` 或 `ZIP_DEFLATED`**：.NET `ZipArchive` 没有 LZMA/BZIP2 解码器，用 `zipfile.ZIP_LZMA` 写出的包在 `import inspect` 阶段**仍会通过**（该命令只读 `manifest.json` 与文件名，`requiresDerivedInformation=true`、`plannedFiles=[]`），但 `apply` 真正解包成员时会失败——所以不能用 `inspect` 通过来反推压缩方法合法。
+- **LZX/CAB 不可用**：ZIP 容器无 LZX 编码器，管理器也没有 CAB 读取路径；LZX 只能当外部分发压缩（`makecab` + `CompressionType=LZX`），导入前必须解包。
+- 同一份 262.7 MB `.gpu_resources` 负载实测（zlib 9 / lzma2 / LZX 均单线程）：deflate-1 `55.2 MB`（2.3 s，当前默认）→ deflate-9 `49.4 MB`（12.9 s）→ LZMA2 `38.8 MB`（26.6 s，整包 solid 后 `42.8 MB`）→ LZX `43.2 MB`（83.5 s）。即 **LZMA2 在体积与耗时上都优于 LZX**，没有理由走 CAB。
+- `pack.repack_zip_to_7z` 必须解包到**同盘**临时目录再 `7z a`（跨盘会多一次全量拷贝），且 `7z` 的 `cwd` 是临时目录，输出路径必须 `resolve()` 成绝对路径，否则 `.7z` 会落在临时目录里被一并删除。

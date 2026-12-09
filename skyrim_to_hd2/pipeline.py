@@ -106,6 +106,7 @@ class BuildReport:
     materials: list[dict[str, Any]] = field(default_factory=list)
     hd2_logs: list[str] = field(default_factory=list)
     import_result: dict[str, Any] | None = None
+    package_compression: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -1176,6 +1177,43 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
             )
 
     import_result: dict[str, Any] | None = None
+    compression_results: list[dict[str, Any]] = []
+    if cfg.hd2.package_compression and cfg.hd2.package_compression != "off":
+        from .pack import compress_packages
+
+        pkg_targets = [
+            p
+            for p in (
+                native_zip_path,
+                ias_res.ias_patch_zip_path if ias_res else None,
+                ias_res.ias2_zip_path if ias_res else None,
+                ias_res.irpack_zip_path if ias_res else None,
+                translucent_prereq_zip_path,
+            )
+            if p is not None and Path(p).is_file()
+        ]
+        try:
+            compression_results = compress_packages(
+                pkg_targets,
+                method=cfg.hd2.package_compression,
+                level=int(cfg.hd2.package_compression_level or 9),
+                keep_zip=bool(cfg.hd2.package_compression_keep_zip or cfg.hd2.auto_import),
+            )
+            for entry in compression_results:
+                msg = (
+                    f"Recompressed {Path(entry['path']).name}: "
+                    f"{entry['before'] / 1048576:.1f} MB -> {entry['after'] / 1048576:.1f} MB "
+                    f"({entry['method']})"
+                )
+                if hd2_res is not None:
+                    hd2_res.logs.append(msg)
+        except Exception as exc:
+            warnings.append(
+                f"Post-build package recompression failed ({cfg.hd2.package_compression}): {exc} — "
+                "the original packages are untouched and still importable."
+            )
+            compression_results = []
+
     if cfg.hd2.auto_import:
         sources = resolve_import_sources(
             cfg,
@@ -1259,6 +1297,7 @@ def run_pipeline(cfg: ProjectConfig) -> BuildReport:
         ],
         hd2_logs=all_hd2_logs,
         import_result=import_result,
+        package_compression=compression_results,
         warnings=warnings,
     )
 

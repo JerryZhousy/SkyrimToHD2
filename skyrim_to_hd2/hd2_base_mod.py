@@ -2376,6 +2376,7 @@ class _RouteBBuild:
     mode: str = "both"
     prereq_zip_path: Path | None = None
     import_result: dict[str, Any] | None = None
+    compression_results: list[dict[str, Any]] = field(default_factory=list)
 
 
 def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
@@ -2400,8 +2401,54 @@ def run_hd2_base_mod_pipeline(cfg: ProjectConfig):
     _render_route_b_diagnostics(build)
     _export_route_b_tracks(build)
     _build_route_b_prereq_stage(build)
+    _compress_route_b_packages(build)
     _import_route_b_stage(build)
     return _write_route_b_report(build)
+
+
+def _compress_route_b_packages(build: _RouteBBuild) -> None:
+    """Optionally re-encode the emitted packages (see `skyrim_to_hd2/pack.py`).
+
+    Runs after every ZIP exists but before the import stage, so a `zip9` rewrite is what actually
+    gets imported. The `.zip` is always kept while auto-import is on — the importer needs it.
+    """
+    cfg = build.cfg
+    method = (cfg.hd2.package_compression or "off").strip().lower()
+    if method == "off":
+        return
+    from .pack import compress_packages
+
+    ias_res = build.ias_res
+    targets = [
+        p
+        for p in (
+            build.native_zip_path,
+            getattr(ias_res, "ias_patch_zip_path", None) if ias_res else None,
+            getattr(ias_res, "ias2_zip_path", None) if ias_res else None,
+            getattr(ias_res, "irpack_zip_path", None) if ias_res else None,
+            build.prereq_zip_path,
+        )
+        if p is not None and Path(p).is_file()
+    ]
+    try:
+        build.compression_results = compress_packages(
+            targets,
+            method=method,
+            level=int(cfg.hd2.package_compression_level or 9),
+            keep_zip=bool(cfg.hd2.package_compression_keep_zip or cfg.hd2.auto_import),
+        )
+    except Exception as exc:
+        build.warnings.append(
+            f"Post-build package recompression failed ({method}): {exc} — "
+            "the original packages are untouched and still importable."
+        )
+        build.compression_results = []
+        return
+    for entry in build.compression_results:
+        build.hd2_logs.append(
+            f"Recompressed {Path(entry['path']).name}: "
+            f"{entry['before'] / 1048576:.1f} MB -> {entry['after'] / 1048576:.1f} MB ({entry['method']})"
+        )
 
 
 def _prepare_route_b_base_mod(build: _RouteBBuild) -> None:
@@ -3198,6 +3245,7 @@ def _write_route_b_report(build: _RouteBBuild):
         materials=[{"name": k, "material_id_hex": f"0x{v:016x}"} for k, v in sorted(build.mat_name_to_id.items())],
         hd2_logs=build.hd2_logs,
         import_result=build.import_result,
+        package_compression=build.compression_results,
         warnings=build.warnings,
     )
     (build.out_dir / "build_report.json").write_text(

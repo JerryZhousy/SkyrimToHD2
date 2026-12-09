@@ -185,6 +185,9 @@ python -m skyrim_to_hd2 repair-anim-patch `
 | `hd2.ias_armor` | `"DP-8"` | 目标替换原版护甲代号（`hd2_mod` 路线会自动对齐基底原护甲） |
 | `outfit.toggleable_parts` | `[]` | 局内可脱穿部件名子串（如 `["jacket","dress"]`）：IAS 伴随包会额外生成 `hd2free_*.difference.ini`，在 IAS 面板出现「开启/关闭」开关 |
 | `preview.diagnostics` | `[]` | 额外诊断预览图：`"fit"`（服装/皮肤贴合距离热力图，红=穿模）、`"normals"`（法线绕序检查，品红=翻面） |
+| `hd2.package_compression` | `"off"` | 构建后重压成品包：`"off"` / `"zip9"`（原地 zlib 9，同 ZIP 容器）/ `"lzma2"`（另出 `*.7z`）/ `"both"`，详见「产物压缩」 |
+| `hd2.package_compression_level` | `9` | `zip9` 的 zlib 等级 / `lzma2` 的 LZMA2 等级 |
+| `hd2.package_compression_keep_zip` | `true` | `lzma2`/`both` 时保留 `.zip`（自动入库必须有 `.zip`，此时强制保留） |
 
 > [!NOTE]
 > IAS 的 `free_part` 以槽位（`Torso`/`Hips`/`LeftArm`…）为键，且同一部件的每个选项必须为全部 Unit 提供互不相同的目标 profile，因此**同一槽位只能有一个双态开关**：落在同一槽位的多个 `toggleable_parts` 令牌会被合并（如 `jacket` + `dress` 都属 `Torso` 时合成一个开关）。
@@ -281,6 +284,28 @@ hd2mod import apply    --plan "out\<name>\hd2_import_plan.json" --manager-root "
 ```
 
 `*_native.zip` 与 `*_prereq_*.zip` 同理各跑一遍。IAS 2.0 无需再单独拖入 `.hd2irpack.zip`；仅在切回 `--ias-format v1` 时才需要将 `.hd2irpack.zip` 拖进旧版 IAS 库。
+
+#### 产物压缩（减小 ZIP 体积）
+
+`*_ias2.zip` / `*_native.zip` 里绝大部分是 `.gpu_resources`，默认为了速度只用了 **deflate level 1**。两种压法，都在打包之后跑，不影响包内布局与 `manifest.json`：
+
+| 方式 | 容器 | 实测（`Cat Walker` DP-8，`cat_walker_milltina_ias2.zip` 320.9 MB 原始负载） | 能否直接导入管理器 |
+| --- | --- | --- | --- |
+| `zip9` | ZIP / deflate 9 | 80.0 MB → **75.7 MB**（−5.4%，约 13 s） | 能，容器与成员完全不变 |
+| `lzma2` | 7z / LZMA2 solid | 80.0 MB → **42.8 MB**（−46.5%，约 29 s） | 能，管理器自带 `7z.exe` 且导入器支持 `.zip` / `.rar` / `.7z`（`ias inspect2` = `ready`） |
+
+LZX（CAB）不可行：ZIP 容器没有 LZX 编码器，管理器的导入链也没有 CAB 读取路径，只能当外部分发压缩，导入前还得解包。
+
+```powershell
+# 构建时顺带压缩（"zip9" | "lzma2" | "both"）
+python -m skyrim_to_hd2 build -c configs\my_outfit.json --compress both
+
+# 或者对已经构建好的产物补压（可传目录，会递归找 *.zip）
+python -m skyrim_to_hd2 compress "out\my_outfit" --method both
+python -m skyrim_to_hd2 compress "out\my_outfit\*_ias2.zip" --method lzma2 --remove-zip
+```
+
+等价配置：`"hd2": { "package_compression": "both", "package_compression_level": 9 }`。压完的结果会写进 `build_report.json` 的 `package_compression` 字段。`lzma2` 默认保留 `.zip`（`--remove-zip` 才删，自动入库时永远保留），因为 IAS 库/管理器侧仍以 `.zip` 为主路径；`.7z` 适合直接拖进管理器或对外分发。
 
 面向开发者的模块拓扑、基线指标与底层协议契约见 [docs/agent/README.md](docs/agent/README.md)。
 
