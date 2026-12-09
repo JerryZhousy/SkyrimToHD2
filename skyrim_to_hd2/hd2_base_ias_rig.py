@@ -28,7 +28,16 @@ except ImportError:
     _igl = None
 
 from .config import ProjectConfig
-from .ias_exporter import PatchEntryPayload, TYPE_UNIT
+from .ias_exporter import (
+    TYPE_UNIT,
+    UNIT_BI_FMT_SUPPORTED,
+    UNIT_BONE_INDEX_PALETTE_MAX,
+    UNIT_BW_BYTES,
+    UNIT_BW_FMT_SUPPORTED,
+    UNIT_NRM_FMT_SUPPORTED,
+    UNIT_POS_FMT_SUPPORTED,
+    PatchEntryPayload,
+)
 from .ias_rig import (
     IasExtraBone,
     _col_to_row16,
@@ -1229,23 +1238,40 @@ def upgrade_merged_units_to_ias_custom_rig(
             st_vo, _st_vs, st_io, _st_is = struct.unpack_from("<IIII", toc, s_at + 416)
 
             pos_off = nrm_off = bw_off = -1
+            pos_fmt = nrm_fmt = bw_fmt = -1
             bi_comps: list[tuple[int, int]] = []  # (eff_fmt, byte_offset)
             cur_b = 0
+            fmt_ok = True
             for ci in range(n_comp):
                 kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, s_at + 8 + 20 * ci)
                 eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
-                bsz = fmt_sizes[eff_fmt]
+                bsz = fmt_sizes.get(eff_fmt)
+                if bsz is None:
+                    # Unknown component width: the cursor cannot be advanced safely.
+                    fmt_ok = False
+                    break
                 if kind == 0 and cidx == 0:
-                    pos_off = cur_b
+                    pos_off, pos_fmt = cur_b, eff_fmt
                 elif kind == 1 and cidx == 0:
-                    nrm_off = cur_b
+                    nrm_off, nrm_fmt = cur_b, eff_fmt
                 elif kind == 7 and cidx == 0:
-                    bw_off = cur_b
+                    bw_off, bw_fmt = cur_b, eff_fmt
                 elif kind == 6:
                     bi_comps.append((eff_fmt, cur_b))
                 cur_b += bsz
 
-            upgradable = (st_verts > 0 and pos_off >= 0 and nrm_off >= 0 and bw_off >= 0 and bool(bi_comps))
+            # Only formats we can round-trip at a fixed byte width may be rewritten in place;
+            # `fmt 29` (4 B `vec4_1010102`) weights would be clobbered by an 8 B `half4` write.
+            fmt_ok = fmt_ok and (
+                pos_fmt in UNIT_POS_FMT_SUPPORTED
+                and bw_fmt in UNIT_BW_FMT_SUPPORTED
+                and (nrm_off < 0 or nrm_fmt in UNIT_NRM_FMT_SUPPORTED)
+                and bool(bi_comps)
+                and all(f in UNIT_BI_FMT_SUPPORTED for f, _ in bi_comps)
+            )
+            upgradable = (
+                fmt_ok and st_verts > 0 and pos_off >= 0 and nrm_off >= 0 and bw_off >= 0
+            )
             if upgradable:
                 vbuf_all = np.frombuffer(gpu, dtype=np.uint8, count=st_verts * st_stride, offset=st_vo).reshape(st_verts, st_stride).copy()
                 idx_dt = np.uint32 if st_idx_t == 1 else np.uint16
@@ -1259,6 +1285,7 @@ def upgrade_merged_units_to_ias_custom_rig(
                     "pos_off": pos_off,
                     "nrm_off": nrm_off,
                     "bw_off": bw_off,
+                    "bw_fmt": bw_fmt,
                     "bi_comps": bi_comps,
                     "vbuf_all": vbuf_all,
                     "ibuf_all": ibuf_all,
@@ -1644,6 +1671,16 @@ def upgrade_merged_units_to_ias_custom_rig(
             active_hashes = [_murmur32_hd2("head" if is_helmet else "hips")]
         real_indices = [hash_to_node_idx[h] for h in active_hashes]
         hash_to_pal_slot = {h: slot_i for slot_i, h in enumerate(active_hashes)}
+        # `fmt 28` bone indices spend one byte per slot, so a palette wider than 256 would wrap
+        # via `astype(np.uint8)` and silently merge two distinct bones. Observed donor palettes
+        # already reach 248 before IAS appends its `phys_*` bones, so fail loudly here instead.
+        if len(active_hashes) > UNIT_BONE_INDEX_PALETTE_MAX and any(
+            f == 28 for ss in stream_states if ss["upgradable"] for f, _ in ss["bi_comps"]
+        ):
+            raise ValueError(
+                f"Unit {uhex} needs a {len(active_hashes)}-bone skin palette but its bone indices "
+                f"are 4-byte (`fmt 28`), which can only address {UNIT_BONE_INDEX_PALETTE_MAX} bones"
+            )
         ibm_bytes_list = [_invert_rigid_row16_bytes(new_worlds_row[ri]) for ri in real_indices]
 
         bone_info_off_new = struct.unpack_from("<I", toc, 0x58)[0]
@@ -1706,7 +1743,8 @@ def upgrade_merged_units_to_ias_custom_rig(
             total_up_verts += s_verts
             pos_f32 = ss["all_new_pos"].astype(np.float32)
             oct_u32 = _encode_oct_normals_vec(ss["all_new_nrm"])
-            bw_f16 = ss["all_new_w"].astype(np.float16)
+            bw_bytes = UNIT_BW_BYTES[ss["bw_fmt"]]
+            bw_pack = ss["all_new_w"].astype(np.float16) if ss["bw_fmt"] == 35 else ss["all_new_w"].astype(np.float32)
 
             pal_idx_arr = np.zeros((s_verts, 4), dtype=np.uint32)
             s_h = ss["all_new_h"]
@@ -1722,10 +1760,14 @@ def upgrade_merged_units_to_ias_custom_rig(
             vb = ss["vbuf_all"]
             vb[:, ss["pos_off"] : ss["pos_off"] + 12] = pos_f32.view(np.uint8).reshape(s_verts, 12)
             vb[:, ss["nrm_off"] : ss["nrm_off"] + 4] = oct_u32.view(np.uint8).reshape(s_verts, 4)
-            vb[:, ss["bw_off"] : ss["bw_off"] + 8] = bw_f16.view(np.uint8).reshape(s_verts, 8)
+            vb[:, ss["bw_off"] : ss["bw_off"] + bw_bytes] = (
+                np.ascontiguousarray(bw_pack).view(np.uint8).reshape(s_verts, bw_bytes)
+            )
             for bic_fmt, bic_off in ss["bi_comps"]:
                 if bic_fmt == 28:
-                    vb[:, bic_off : bic_off + 4] = pal_idx_arr.astype(np.uint8)
+                    # Palette width is validated <= 256 above, so this clip can never silently
+                    # merge two distinct bones.
+                    vb[:, bic_off : bic_off + 4] = np.clip(pal_idx_arr, 0, 255).astype(np.uint8)
                 elif bic_fmt == 24:
                     vb[:, bic_off : bic_off + 16] = pal_idx_arr.astype(np.uint32).view(np.uint8).reshape(s_verts, 16)
 

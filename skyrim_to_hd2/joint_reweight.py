@@ -29,7 +29,17 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .ias_exporter import TYPE_UNIT, PatchEntryPayload, murmur32_hd2 as _murmur32_hd2
+from .ias_exporter import (
+    TYPE_UNIT,
+    UNIT_BI_FMT_SUPPORTED,
+    UNIT_BONE_INDEX_PALETTE_MAX,
+    UNIT_BW_BYTES,
+    UNIT_BW_FMT_SUPPORTED,
+    UNIT_NRM_FMT_SUPPORTED,
+    UNIT_POS_FMT_SUPPORTED,
+    PatchEntryPayload,
+    murmur32_hd2 as _murmur32_hd2,
+)
 
 
 _FMT_SIZES: dict[int, int] = {
@@ -617,6 +627,7 @@ class _DecodedStream:
     pos_off: int
     nrm_off: int
     bw_off: int
+    bw_fmt: int
     bi_comps: list[tuple[int, int]]
     vbuf_all: np.ndarray
     ibuf_all: np.ndarray
@@ -756,6 +767,7 @@ def _decode_unit(ent: PatchEntryPayload) -> _DecodedUnit | None:
             continue
 
         pos_off = nrm_off = bw_off = -1
+        pos_fmt = nrm_fmt = bw_fmt = -1
         bi_comps: list[tuple[int, int]] = []
         cur_b = 0
         ok_fmt = True
@@ -767,16 +779,27 @@ def _decode_unit(ent: PatchEntryPayload) -> _DecodedUnit | None:
                 break
             bsz = _FMT_SIZES[eff_fmt]
             if kind == 0 and cidx == 0:
-                pos_off = cur_b
+                pos_off, pos_fmt = cur_b, eff_fmt
             elif kind == 1 and cidx == 0:
-                nrm_off = cur_b
+                nrm_off, nrm_fmt = cur_b, eff_fmt
             elif kind == 7 and cidx == 0:
-                bw_off = cur_b
+                bw_off, bw_fmt = cur_b, eff_fmt
             elif kind == 6:
                 bi_comps.append((eff_fmt, cur_b))
             cur_b += bsz
 
+        # Formats must be ones we can round-trip at a fixed byte width; anything else
+        # (notably `fmt 29` bone weights) is skipped instead of being mis-decoded.
         if (not ok_fmt) or pos_off < 0 or bw_off < 0 or not bi_comps:
+            decoded_streams.append(None)
+            continue
+        if pos_fmt not in UNIT_POS_FMT_SUPPORTED or bw_fmt not in UNIT_BW_FMT_SUPPORTED:
+            decoded_streams.append(None)
+            continue
+        if nrm_off >= 0 and nrm_fmt not in UNIT_NRM_FMT_SUPPORTED:
+            decoded_streams.append(None)
+            continue
+        if any(f not in UNIT_BI_FMT_SUPPORTED for f, _ in bi_comps):
             decoded_streams.append(None)
             continue
 
@@ -786,13 +809,21 @@ def _decode_unit(ent: PatchEntryPayload) -> _DecodedUnit | None:
         decoded_streams.append(
             _DecodedStream(
                 st_i=s_idx, st_verts=st_verts, st_stride=st_stride, st_vo=st_vo,
-                pos_off=pos_off, nrm_off=nrm_off, bw_off=bw_off, bi_comps=bi_comps,
-                vbuf_all=vbuf_all, ibuf_all=ibuf_all,
+                pos_off=pos_off, nrm_off=nrm_off, bw_off=bw_off, bw_fmt=bw_fmt,
+                bi_comps=bi_comps, vbuf_all=vbuf_all, ibuf_all=ibuf_all,
             )
         )
 
     if not any(ds is not None for ds in decoded_streams):
         return None
+
+    # `fmt 28` bone indices spend one byte per slot, so a palette wider than 256 would wrap
+    # silently on write-back (observed donor palettes already reach 248 and IAS appends the
+    # `phys_*` bones). Refuse the Unit instead of corrupting its skinning.
+    if any(f == 28 for ds in decoded_streams if ds is not None for f, _ in ds.bi_comps):
+        max_pal = max((len(rm) for _ri, rms in old_bone_infos for rm in rms), default=0)
+        if max_pal > UNIT_BONE_INDEX_PALETTE_MAX:
+            return None
 
     m_cnt = struct.unpack_from("<I", toc, mesh_info_off)[0]
     slice_done: set[tuple[int, int, int]] = set()
@@ -826,7 +857,13 @@ def _decode_unit(ent: PatchEntryPayload) -> _DecodedUnit | None:
         else:
             nrm_w = np.tile(np.array([[0.0, 1.0, 0.0]]), (vc, 1))
 
-        raw_bw = vslice[:, ds.bw_off : ds.bw_off + 8].copy().view(np.float16).reshape(vc, 4).astype(np.float64)
+        # Decode BONE_WEIGHT at its real component width (fmt 35 = half4, fmt 3 = float4);
+        # the format was validated against `UNIT_BW_FMT_SUPPORTED` in `_decode_unit`.
+        bw_bytes = UNIT_BW_BYTES[ds.bw_fmt]
+        if ds.bw_fmt == 35:
+            raw_bw = vslice[:, ds.bw_off : ds.bw_off + bw_bytes].copy().view(np.float16).reshape(vc, 4).astype(np.float64)
+        else:  # fmt 3: four float32 weights
+            raw_bw = vslice[:, ds.bw_off : ds.bw_off + bw_bytes].copy().view(np.float32).reshape(vc, 4).astype(np.float64)
         bi0_fmt, bi0_off = ds.bi_comps[0]
         if bi0_fmt == 28:
             raw_bi = vslice[:, bi0_off : bi0_off + 4].copy().astype(np.int32)
@@ -1276,15 +1313,21 @@ def apply_native_joint_weights(
             if slice_changed:
                 ds = du.streams[sl.st_i]
                 assert ds is not None
-                ds.vbuf_all[sl.v_start : sl.v_end, ds.bw_off : ds.bw_off + 8] = (
-                    sl.raw_bw.astype(np.float16).view(np.uint8).reshape(vc, 8)
+                bw_bytes = UNIT_BW_BYTES[ds.bw_fmt]
+                bw_pack = sl.raw_bw.astype(np.float16) if ds.bw_fmt == 35 else sl.raw_bw.astype(np.float32)
+                ds.vbuf_all[sl.v_start : sl.v_end, ds.bw_off : ds.bw_off + bw_bytes] = (
+                    np.ascontiguousarray(bw_pack).view(np.uint8).reshape(vc, bw_bytes)
                 )
                 for bic_fmt, bic_off in ds.bi_comps:
                     if bic_fmt == 28:
-                        ds.vbuf_all[sl.v_start : sl.v_end, bic_off : bic_off + 4] = sl.raw_bi.astype(np.uint8)
+                        # Palette width is validated <= 256 in `_decode_unit`, so this clip can
+                        # never silently merge two distinct bones.
+                        ds.vbuf_all[sl.v_start : sl.v_end, bic_off : bic_off + 4] = np.clip(
+                            sl.raw_bi, 0, 255
+                        ).astype(np.uint8)
                     elif bic_fmt == 24:
                         ds.vbuf_all[sl.v_start : sl.v_end, bic_off : bic_off + 16] = (
-                            sl.raw_bi.astype(np.uint32).view(np.uint8).reshape(vc, 16)
+                            np.clip(sl.raw_bi, 0, None).astype(np.uint32).view(np.uint8).reshape(vc, 16)
                         )
                 ds.changed = True
 

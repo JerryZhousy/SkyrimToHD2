@@ -40,6 +40,24 @@ from .config import ProjectConfig
 
 TYPE_UNIT = 0xE0A48D0BE9A7453F
 TYPE_PACKAGE = 0xAD9C6D9ED1E5E77A
+
+# ── Stingray Unit Stream#0 vertex component formats ───────────────────────────
+#
+# Only formats this project can read *and* write back at the same byte width may be
+# touched in place. Third-party donor mods really do carry `BONE_WEIGHT = fmt 29`
+# (`vec4_1010102`, 4 bytes, e.g. `03-airi-daizaibunny`); decoding it as the usual 8-byte
+# `half4` reads 4 bytes of the neighbouring `BONE_INDEX` component (negative weights and
+# NaNs) and writing it back 8 bytes wide clobbers those bone indices — silent skinning
+# corruption that still passes `hd2mod import patch inspect`. Any Unit whose component
+# formats fall outside these sets must be left untouched, never mis-decoded.
+UNIT_POS_FMT_SUPPORTED = (2,)  # 12 B `float3`
+UNIT_NRM_FMT_SUPPORTED = (30,)  # 4 B octahedral
+UNIT_BW_FMT_SUPPORTED = (35, 3)  # 8 B `half4` / 16 B `float4`
+UNIT_BI_FMT_SUPPORTED = (28, 24)  # 4 B `u8x4` / 16 B `u32x4`
+UNIT_BW_BYTES = {35: 8, 3: 16}
+# `fmt 28` bone indices spend one byte per slot, so a palette wider than 256 wraps silently.
+UNIT_BONE_INDEX_PALETTE_MAX = 256
+
 PATCH_TOC_MAGIC = 4026531857
 PATCH_ENTRY_SIZE = 80
 PATCH_TYPE_SIZE = 32

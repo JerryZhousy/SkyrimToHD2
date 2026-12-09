@@ -1781,9 +1781,15 @@ def _extract_lod0_from_unit_entries(entries: list[PatchEntryPayload]) -> list[tu
             for ci in range(n_comp):
                 kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, sat + 8 + 20 * ci)
                 eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
+                size = fmt_sizes.get(eff_fmt)
+                if size is None:
+                    # Unknown component width: the cursor cannot be advanced safely, so the
+                    # position offset of this stream is unusable.
+                    pos_off = -1
+                    break
                 if kind == 0 and cidx == 0:
                     pos_off = cur_b
-                cur_b += fmt_sizes.get(eff_fmt, 0)
+                cur_b += size
             streams_meta.append((n_verts, stride, n_idx, idx_type, v_off_b, i_off_b, pos_off))
 
         n_meshes = struct.unpack_from("<I", toc, mi_base)[0]

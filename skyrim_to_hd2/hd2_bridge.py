@@ -547,13 +547,20 @@ def extract_hd2_patch_unit_meshes(
         v_off_b, _v_sz, i_off_b, _i_sz = struct.unpack_from("<IIII", toc, sat + 416)
         pos_off = -1
         cur_b = 0
+        fmt_ok = True
         for ci in range(n_comp):
             kind, fmt, cidx, _ = struct.unpack_from("<IIIQ", toc, sat + 8 + 20 * ci)
             eff_fmt = (fmt + 4) if (ver in (1, 10800436, 10800437) and fmt > 16) else fmt
+            size = fmt_sizes.get(eff_fmt)
+            if size is None:
+                # Unknown component width: the cursor cannot be advanced safely, and a silent
+                # zero advance would read the positions out of the wrong bytes.
+                fmt_ok = False
+                break
             if kind == 0 and cidx == 0:
                 pos_off = cur_b
-            cur_b += fmt_sizes.get(eff_fmt, 0)
-        if pos_off < 0 or n_verts == 0 or n_idx == 0:
+            cur_b += size
+        if (not fmt_ok) or pos_off < 0 or n_verts == 0 or n_idx == 0:
             continue
         raw = np.frombuffer(e.gpu_data, dtype=np.uint8, count=n_verts * stride, offset=v_off_b).reshape(n_verts, stride)
         pos = raw[:, pos_off : pos_off + 12].copy().view(np.float32).reshape(n_verts, 3)
