@@ -19,5 +19,5 @@
 | `next-roadmap-20261204.md` | 规划文档（2026-12-04） | 阶段 1–3 提交后后续可推进事项路线图（P0 实机/差分/pose、P1 去 Blender 与 LOD 评估、P2 阶段 4 开源生态扩展、P3 工程化收尾） |
 | `changelog-archive-20261203.md` | 历史快照（2026-12-03，归档不改写） | `status-and-handover.md` 第 5 节压缩前 28 条逐轮长记录原文（2026-11-28 建仓 ~ 12-03），含各轮根因、偏移与实测数字；现行做法是 Git 记录 + 活文档一行摘要 |
 | `animation-mod-12-08-breakage-20261208.md` | 历史快照（2026-12-08） | 12-08 更新把玩家骨架从 90 骨改成 91 骨并重排索引后，动作 Mod 全部失效的取证（37/90 索引重合）、17 个精确锚点的来源、`data/bone_map_hd2_90_to_91_20261208.json` 映射方法与 `scan-anim-mods` / `repair-anim-patch` 用法 |
-| `material-set-12-08-breakage-20261209.md` | 历史快照（2026-12-09） | 12-08 重出版材质体系后，`native_latex` / `native_anim_emissive` 依赖的两个载体（`0x26f45179` / `0x8798da02`）被删除、材质头 `288→290`、贴图槽 `12→13`，导致服装发白过曝的取证与 `--no-native-latex --no-anim-emissive` 临时方案 |
+| `material-set-12-08-breakage-20261209.md` | 历史快照（2026-12-09，已实机结案） | 12-08 后不透明自发光服装整面发白/发青的排查与根治：实测反汇编证实 `native_anim_emissive`（`0x8798da02`）的 `world` 拼接误匹配 `MAD(0x32)` 而非 `MUL(0x38)` 被原版 `idata` 覆盖回全表面发光，同时修复 `_imm_tokens` 单分量标量立即数编码并将 `emissive_toc_intensity` 默认改回 `0.0`，已实机复验通过并替换 `out/evilfall_re_b_milltina` 与库内旧包 |
 | `pipeline-evolution-20261129.md` | 历史快照（2026-11-29，归档不改写） | 汇总建仓至双管线成型共 11 轮会话的演进脉络、实机报错根因以及被推翻的早期方案（含 `shoulder_drop_m = 0.040`、`a_ch.min() < 245`、脚部面片直接裁切等反例） |

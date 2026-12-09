@@ -574,12 +574,12 @@ def _src_cb_reg_w(cb_slot: int, cb_vec: int) -> list[int]:
 
 
 def _imm_tokens(values: tuple[float, ...]) -> list[int]:
-    """SM5.0 IMM32 operand tokens for 1..4 float components (padded to 4 dwords)."""
+    """SM5.0 IMM32 operand tokens: 1-component scalar (`0x4001`) or 4-component vector (`0x4002`)."""
     vals = list(values)[:4] or [0.0]
-    num_comp = len(vals) - 1  # SM5 encodes `num_comp` as components-1
-    op0 = 2 | (0 << 2) | (0 << 4) | (_OP_TYPE_IMM32 << 12) | (num_comp & 0x3)
-    if num_comp == 0:
+    if len(vals) == 1:
+        op0 = 1 | (_OP_TYPE_IMM32 << 12)
         return [op0, struct.unpack("<I", struct.pack("<f", float(vals[0])))[0]]
+    op0 = 2 | (_OP_TYPE_IMM32 << 12)
     packed = [struct.unpack("<I", struct.pack("<f", float(v)))[0] for v in vals]
     while len(packed) < 4:
         packed.append(0)
@@ -2320,17 +2320,25 @@ def _find_opaque_emissive_hook_span(
     variant_kind: str,
 ) -> int:
     """Locate the exact vanilla instruction consuming `r7` emissive in `0x8798da02f15ceb89`:
-      - `world` (`b=25..33, p=0`): `mul_sat r0.xyz, r7.yzwy, l(0.007812...)` (`opcode 0x32` + `_sat` before `exp o5`)
+      - `world` (`b=25..33, p=0`): `mul_sat r0.xyz, r7.yzwy, l(0.007812...)` (`opcode 0x38` + `_sat` before `exp o5`)
       - `ui`/`thumb` (`b=0..9, p=4`): `add r0.xyz, r7.xywx, r0.xyzx` (`opcode 0x00` before `mad r1.xyz, cb3[0]...` tonemap)
     """
-    target_op = 0x32 if variant_kind == "world" else 0x00
+    target_op = 0x38 if variant_kind == "world" else 0x00
     for idx in range(len(spans) - 1, -1, -1):
         s, e = spans[idx]
         if (tokens[s] & 0x7FF) != target_op:
             continue
-        # Inspect source operands after opcode + dst (skip dst `r0`)
-        if e - s < 6:
-            continue
+        if variant_kind == "world":
+            # Require `_sat` modifier (bit 13), `dst == r0`, and `exp o5` (`0x19`) within 3 instructions
+            if not (tokens[s] & (1 << 13)):
+                continue
+            if e - s < 6 or not _operand_reads_temp(tokens[s + 1], tokens[s + 1 : s + 3], 0):
+                continue
+            if idx + 3 >= len(spans) or (tokens[spans[idx + 3][0]] & 0x7FF) != 0x19:
+                continue
+        else:
+            if e - s < 6 or not _operand_reads_temp(tokens[s + 1], tokens[s + 1 : s + 3], 0):
+                continue
         # Search for 2-dword TEMP r7 operand anywhere in source tail of instruction
         for off in range(s + 3, e - 1):
             if _operand_reads_temp(tokens[off], tokens[off : off + 2], 7):

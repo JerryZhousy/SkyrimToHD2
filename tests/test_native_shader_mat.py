@@ -32,6 +32,7 @@ from skyrim_to_hd2.native_shader_mat import (
     QUEUE_WORLD_PREREQ,
     _SJsonInt,
     _build_anim_mod_hlsl_expr,
+    _imm_tokens,
     _parse_and_verify_gpu_blocks,
     _render_config_cache_is_fresh,
     build_translucent_prerequisite_zip,
@@ -421,6 +422,14 @@ class TestNativeShaderMaterial(unittest.TestCase):
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_UI_FALLBACK)), g2[:prog_off])
         self.assertIn(struct.pack("<I", pass_hash32(QUEUE_THUMB_FALLBACK)), g2[:prog_off])
 
+    def test_sm5_imm_tokens_encoding(self) -> None:
+        # 1-component scalar IMM32 uses D3D10_SB_OPERAND_1_COMPONENT (1) + 1 payload dword (`0x4001`)
+        self.assertEqual(_imm_tokens((0.0,)), [0x4001, 0])
+        self.assertEqual(_imm_tokens((1.0,)), [0x4001, 0x3F800000])
+        # 2..4-component vector IMM32 uses D3D10_SB_OPERAND_4_COMPONENT (2) + 4 payload dwords (`0x4002`)
+        self.assertEqual(_imm_tokens((1.0, 1.0, 1.0)), [0x4002, 0x3F800000, 0x3F800000, 0x3F800000, 0])
+        self.assertEqual(_imm_tokens((0.0, 0.0, 0.0, 0.0)), [0x4002, 0, 0, 0, 0])
+
     def test_anim_mod_hlsl_modes_and_material_config_roundtrip(self) -> None:
         cfg = ProjectConfig.from_dict({"materials": {
             "native_animated_emissive": True,
@@ -522,6 +531,21 @@ class TestNativeShaderMaterial(unittest.TestCase):
                 self.assertIn("cb0[43].w", asm_op)
             else:
                 self.assertNotIn("cb0[43].w", asm_op)
+                # Scalar time=0 immediate must disassemble cleanly as `l(0)`, never eat the next instruction
+                self.assertIn(".z, l(0)\n", asm_op)
+            if bi == 25:
+                # Regression guard: world splice MUST land right before `mul_sat r0.xyz, r7.yzwy, l(0.007812...)`
+                # (opcode 0x38), NEVER at the earlier `mad r11.xyz, r7.wwww` (opcode 0x32) where vanilla idata overwrites r7.
+                lines_op = [ln.strip() for ln in asm_op.splitlines()]
+                mov_r7_idxs = [i for i, ln in enumerate(lines_op) if ln.startswith("mov r7.yzw, r")]
+                self.assertGreaterEqual(len(mov_r7_idxs), 2)
+                last_mov_r7 = mov_r7_idxs[-1]
+                sincos_idx = next(i for i, ln in enumerate(lines_op) if ln.startswith("sincos "))
+                self.assertGreater(sincos_idx, mov_r7_idxs[0], "Spliced emissive animation ran before vanilla idata clobber!")
+                self.assertTrue(
+                    lines_op[last_mov_r7 + 1].startswith("mul_sat r0.xyz, r7.yzwy, l(0.007812"),
+                    f"Unexpected instruction after spliced `mov r7.yzw`: {lines_op[last_mov_r7 + 1]}",
+                )
         # Ensure float3 TOC var 0xC985395A did NOT overwrite adjacent float3 var 0x37D22807
         self.assertGreater(len(nt_op), 136)
 

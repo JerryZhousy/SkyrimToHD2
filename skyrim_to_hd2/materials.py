@@ -2317,7 +2317,7 @@ def _make_emissive_anim_params(
         emissive_intensity=float(emissive_intensity),
         has_emissive_tex=bool(has_emissive_tex),
         cutout_threshold=float(cutout_threshold),
-        toc_intensity=float(getattr(mcfg, "emissive_toc_intensity", 1.0)),
+        toc_intensity=float(getattr(mcfg, "emissive_toc_intensity", 0.0)),
     )
 
 
