@@ -1403,7 +1403,7 @@ class MaterialCompiler:
             if pk > 1e-4:
                 tinted /= pk
             emissive_color_out = (float(tinted[0]), float(tinted[1]), float(tinted[2]))
-            emissive_intensity_out = float(np.clip(sh.emissive_mult * 2.5, 1.8, 4.0)) * emissive_gain
+            emissive_intensity_out = float(np.clip(sh.emissive_mult * 2.5, 1.8, 4.0)) * emissive_gain * float(getattr(mcfg, "emissive_gain_uniform", 1.0) or 0.0)
             diag.append(
                 f"uniform HD2 emissive enabled color={tuple(round(c, 2) for c in emissive_color_out)} "
                 f"intensity={emissive_intensity_out:.1f}"
