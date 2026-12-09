@@ -236,6 +236,7 @@ class MaterialConfig:
     emissive_wave_strength: float = 0.65  # Flowing wave blend strength [0..1]
     emissive_gain: float = 1.0  # Global multiplier on computed emissive intensity (tune down when the game brightens emissive)
     emissive_gain_uniform: float = 1.0  # Extra multiplier for whole-surface self-illum (no glow mask); 0 keeps the surface unlit
+    emissive_toc_intensity: float = 1.0  # Value written into the material TOC emissive variable (shader already bakes its own intensity; 1.0 avoids a double multiply)
 
 
 @dataclass

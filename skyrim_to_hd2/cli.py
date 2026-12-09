@@ -117,6 +117,7 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
     p.add_argument("--no-anim-emissive", dest="native_animated_emissive", action="store_const", const=False, default=None, help="Fallback to static emissive instead of native animated emissive shaders")
     p.add_argument("--emissive-gain", type=float, default=None, help="Global multiplier on computed emissive intensity (default 1.0; lower it when the game brightens emissive)")
     p.add_argument("--emissive-gain-uniform", type=float, default=None, help="Extra multiplier for whole-surface self-illum (no glow mask); 0 keeps the surface unlit")
+    p.add_argument("--emissive-toc-intensity", type=float, default=None, help="Value written into the material TOC emissive variable (default 1.0 = neutral)")
     p.add_argument("--latex-shapes", nargs="+", default=None, help="Explicit shape/material substrings to render as semi-transparent native latex")
     p.add_argument("--latex-alpha-scale", type=float, default=None, help="Base alpha multiplier for translucent latex [0..1] (default: 1.0)")
     p.add_argument("--latex-edge-alpha", type=float, default=None, help="Grazing-angle Fresnel edge opacity ceiling [0..1] (default: 0.85)")
@@ -400,6 +401,8 @@ def _load_or_make_config(args: argparse.Namespace) -> ProjectConfig:
         cfg.materials.emissive_gain = float(args.emissive_gain)
     if getattr(args, "emissive_gain_uniform", None) is not None:
         cfg.materials.emissive_gain_uniform = float(args.emissive_gain_uniform)
+    if getattr(args, "emissive_toc_intensity", None) is not None:
+        cfg.materials.emissive_toc_intensity = float(args.emissive_toc_intensity)
     if getattr(args, "latex_shapes", None) is not None:
         cfg.materials.latex_shapes = list(args.latex_shapes)
     if getattr(args, "latex_alpha_scale", None) is not None:

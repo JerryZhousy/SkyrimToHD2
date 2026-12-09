@@ -712,6 +712,7 @@ class EmissiveAnimParams:
     emissive_intensity: float = 0.0  # Additive HDR scale (0.0 keeps the carrier's own emissive untouched)
     has_emissive_tex: bool = True  # False -> treat the emissive texel as `l(1, 1, 1)`
     cutout_threshold: float = 0.0  # > 0 discards alpha below this threshold (sharp decal silhouette)
+    toc_intensity: float | None = None  # Written into the TOC `0x02f6dc5b` variable; None reuses `emissive_intensity`
 
     def normalized_mode(self) -> str:
         mode = str(self.mode or "none").strip().lower()
@@ -2457,6 +2458,7 @@ def patch_opaque_emissive_carrier_toc_and_gpu(
                         float(params.emissive_rgb[2]),
                     )
                 elif vid == 0x02F6DC5B and at + 4 <= len(new_toc):
-                    struct.pack_into("<f", new_toc, at, float(params.emissive_intensity))
+                    toc_value = params.toc_intensity if params.toc_intensity is not None else params.emissive_intensity
+                    struct.pack_into("<f", new_toc, at, float(toc_value))
 
     return _patch_carrier_toc_slots(new_toc, tex_ids, len(new_gpu)), new_gpu
