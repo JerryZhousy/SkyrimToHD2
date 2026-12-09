@@ -465,7 +465,10 @@ def _print_build_report(report) -> None:
     elif report.ias_patch_dir:
         print(f"     [IAS #1 DIR] Normal patch dir ({report.ias_armor}): {report.ias_patch_dir}")
     if report.ias_irpack_path:
-        val_ok = "skipped" if report.ias_validation.get("skipped") else report.ias_validation.get("ok")
+        if report.ias_validation.get("notApplicable"):
+            val_ok = "n/a"
+        else:
+            val_ok = "skipped" if report.ias_validation.get("skipped") else report.ias_validation.get("ok")
         val_prof = report.ias_validation.get("profiles")
         val_phys = (report.ias_validation.get("status") or {}).get("physics_configs")
         val_live = report.ias_validation.get("live_frame_retarget_ok")

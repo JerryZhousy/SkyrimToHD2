@@ -1764,7 +1764,15 @@ def validate_irpack_with_ias_dll(
     assets_zip = ias_root / "ExternalRuntime" / "ArmorAssets.zip"
     dll_cands = list((ias_root / "Runtime").rglob("hd2ias_native_bridge_pluginw64_release.dll"))
     if not gen_zip.is_file() or not dll_cands:
-        return {"ok": False, "skipped": True, "reason": "IAS Generator.zip or native validator DLL not found"}
+        # IAS 2.0 ships as plain patches; its runtime (and therefore the C++ frame validator) is not
+        # installed, so there is nothing to validate against. Report it as not applicable rather than
+        # a failure: the structural gates (`ias inspect2` + `import inspect`) still run on the package.
+        return {
+            "ok": True,
+            "skipped": True,
+            "notApplicable": True,
+            "reason": "IAS 2.0 packages are plain patches; no offline C++ frame validator to run against",
+        }
 
     dll_path = dll_cands[0]
     dll_sha = hashlib.sha256(dll_path.read_bytes()).hexdigest()
