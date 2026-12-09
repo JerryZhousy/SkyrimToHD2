@@ -114,6 +114,7 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
     p.add_argument("--no-alpha-dither", dest="semi_transparent_dither", action="store_const", const=False, default=None, help="Disable alpha_test dithering for translucent parts")
     p.add_argument("--alpha-test-threshold", type=float, default=None, help="Alpha test threshold (default: 0.45)")
     p.add_argument("--no-native-latex", dest="native_translucent_latex", action="store_const", const=False, default=None, help="Fallback to legacy WBOIT translucent.material instead of native DXBC latex")
+    p.add_argument("--no-anim-emissive", dest="native_animated_emissive", action="store_const", const=False, default=None, help="Fallback to static emissive instead of native animated emissive shaders")
     p.add_argument("--latex-shapes", nargs="+", default=None, help="Explicit shape/material substrings to render as semi-transparent native latex")
     p.add_argument("--latex-alpha-scale", type=float, default=None, help="Base alpha multiplier for translucent latex [0..1] (default: 1.0)")
     p.add_argument("--latex-edge-alpha", type=float, default=None, help="Grazing-angle Fresnel edge opacity ceiling [0..1] (default: 0.85)")
@@ -391,6 +392,8 @@ def _load_or_make_config(args: argparse.Namespace) -> ProjectConfig:
         cfg.materials.alpha_test_threshold = float(args.alpha_test_threshold)
     if getattr(args, "native_translucent_latex", None) is not None:
         cfg.materials.native_translucent_latex = args.native_translucent_latex
+    if getattr(args, "native_animated_emissive", None) is not None:
+        cfg.materials.native_animated_emissive = args.native_animated_emissive
     if getattr(args, "latex_shapes", None) is not None:
         cfg.materials.latex_shapes = list(args.latex_shapes)
     if getattr(args, "latex_alpha_scale", None) is not None:
