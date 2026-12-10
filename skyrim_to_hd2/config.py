@@ -281,7 +281,12 @@ class Hd2Config:
     # "lzma2" = additionally emit a sibling *.7z (LZMA2, solid); HD2ModManager imports .7z directly
     # "both"  = zip9 first, then the .7z sibling
     package_compression: str = "off"  # "off" | "zip9" | "lzma2" | "both"
-    package_compression_level: int = 9  # zlib level for "zip9", LZMA2 level for "lzma2"
+    package_compression_level: int = 9  # zlib level for "zip9"
+    # LZMA2 preset for the "lzma2" sibling. Defaults sit on the knee of the curve measured on
+    # cat_walker_milltina_ias2 (320.9 MB payload): -mx=5 + 8 MB dict = 6.6 s / 45.6 MB, versus
+    # -mx=9 (128 MB dict) = 30.6 s / 42.8 MB. -mx=3 is 4.8 s / 50.7 MB if even that is too slow.
+    package_compression_7z_level: int = 5
+    package_compression_7z_dict: str = "8m"
     # "lzma2"/"both" keep the .zip next to the .7z so auto-import still has a .zip to apply.
     package_compression_keep_zip: bool = True
     vpk2patch_extra_args: list[str] = field(default_factory=list)

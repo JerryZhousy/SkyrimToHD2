@@ -231,7 +231,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Post-build recompression: zip9 = rewrite *.zip at zlib level 9, lzma2 = also emit a *.7z sibling (LZMA2)",
     )
-    p_build.add_argument("--compress-level", type=int, default=None, help="Compression level for --compress (default 9)")
+    p_build.add_argument("--compress-level", type=int, default=None, help="zlib level for --compress zip9 (default 9)")
+    p_build.add_argument(
+        "--compress-7z-level",
+        type=int,
+        default=None,
+        help="LZMA2 -mx for the .7z sibling (default 5; 3 = faster, 9 = smallest)",
+    )
+    p_build.add_argument("--compress-7z-dict", default=None, help="LZMA2 dictionary for the .7z sibling (default 8m)")
     p_build.add_argument(
         "--compress-remove-zip",
         action="store_true",
@@ -250,7 +257,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default="zip9",
         help="zip9 = deflate level 9 in place (same ZIP container) | lzma2 = emit *.7z | both",
     )
-    p_cmp.add_argument("--level", type=int, default=9, help="zlib level for zip9, LZMA2 level for lzma2 (default 9)")
+    p_cmp.add_argument("--level", type=int, default=9, help="zlib level for zip9 (default 9)")
+    p_cmp.add_argument("--7z-level", dest="lzma_level", type=int, default=5, help="LZMA2 -mx for the .7z sibling (default 5)")
+    p_cmp.add_argument("--7z-dict", dest="lzma_dict", default="8m", help="LZMA2 dictionary for the .7z sibling (default 8m)")
     p_cmp.add_argument("--remove-zip", action="store_true", help="With --method lzma2/both: delete the *.zip after a verified *.7z")
     p_cmp.add_argument("--config", "-c", help="Optional config (locates HD2ModManager's bundled 7z.exe)")
     p_cmp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
@@ -771,6 +780,10 @@ def main(argv: list[str] | None = None) -> int:
             cfg.hd2.package_compression = args.compress
         if args.compress_level:
             cfg.hd2.package_compression_level = args.compress_level
+        if args.compress_7z_level:
+            cfg.hd2.package_compression_7z_level = args.compress_7z_level
+        if args.compress_7z_dict:
+            cfg.hd2.package_compression_7z_dict = args.compress_7z_dict
         if args.compress_remove_zip:
             cfg.hd2.package_compression_keep_zip = False
 
@@ -791,6 +804,8 @@ def main(argv: list[str] | None = None) -> int:
             level=args.level,
             keep_zip=not args.remove_zip,
             sevenzip_exe=resolve_7z_exe(cfg),
+            lzma_level=args.lzma_level,
+            lzma_dict=args.lzma_dict,
         )
         if args.json:
             print(results_to_json(results))

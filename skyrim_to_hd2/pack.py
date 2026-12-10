@@ -28,6 +28,10 @@ from typing import Any, Iterable, Sequence
 # Bundled 7-Zip inside HD2ModManager (preferred: same binary the importer shells out to).
 _BUNDLED_7Z_REL = ("bin/third_party/7zip/7z.exe", "third_party/7zip/7z.exe")
 
+# LZMA2 preset defaults — see `repack_zip_to_7z` for the measured curve.
+DEFAULT_LZMA2_LEVEL = 5
+DEFAULT_LZMA2_DICT = "8m"
+
 
 def resolve_7z_exe(cfg: Any | None = None) -> Path | None:
     """Return a usable `7z.exe`, preferring HD2ModManager's bundled copy."""
@@ -142,13 +146,18 @@ def _extract_zip(zip_path: Path, dest: Path) -> None:
 def repack_zip_to_7z(
     zip_path: str | Path,
     out_path: str | Path | None = None,
-    level: int = 9,
+    level: int = DEFAULT_LZMA2_LEVEL,
+    dict_size: str = DEFAULT_LZMA2_DICT,
     sevenzip_exe: Path | None = None,
 ) -> dict[str, Any]:
     """Emit an LZMA2 `.7z` sibling of `zip_path` and verify it with `7z t`.
 
     The archive root mirrors the ZIP root (no wrapper directory), so the manager's
     strict manifest discovery finds ``manifest.json`` exactly where it expects it.
+
+    `level` maps to 7-Zip's `-mx` and `dict_size` caps the LZMA2 dictionary. The defaults
+    (`-mx=5`, 8 MB) sit on the knee of the time/size curve for HD2 payloads: ~6.6 s for
+    `cat_walker_milltina_ias2` vs ~31 s at `-mx=9`, and only 2.8 MB (6 %) bigger.
     """
     src = Path(zip_path).resolve()
     if not src.is_file():
@@ -162,12 +171,25 @@ def repack_zip_to_7z(
     out = (Path(out_path) if out_path else src.with_suffix(".7z")).resolve()
     work = src.with_name(src.name + ".7zsrc")
     _purge_dir(work)
+    if out.exists():
+        # `7z a` would otherwise *update* the old archive and keep stale members.
+        out.unlink()
     try:
         _extract_zip(src, work)
         top = sorted(p.name for p in work.iterdir())
         if not top:
             raise RuntimeError(f"{src.name} has no members to repack")
-        cmd = [str(exe), "a", "-t7z", "-m0=lzma2", f"-mx={level}", "-ms=on", str(out), *top, "-y"]
+        cmd = [
+            str(exe),
+            "a",
+            "-t7z",
+            f"-mx={level}",
+            f"-m0=lzma2:d={dict_size}",
+            "-ms=on",
+            str(out),
+            *top,
+            "-y",
+        ]
         proc = subprocess.run(cmd, cwd=str(work), capture_output=True, text=True)
         if proc.returncode != 0 or not out.is_file():
             raise RuntimeError(f"7z pack failed (rc={proc.returncode}): {(proc.stdout or '')[-400:]}")
@@ -182,7 +204,7 @@ def repack_zip_to_7z(
     return {
         "path": str(out),
         "source": str(src),
-        "method": f"lzma2-{level}",
+        "method": f"lzma2-mx{level}-d{dict_size}",
         "before": before,
         "after": after,
         "saved": before - after,
@@ -210,9 +232,12 @@ def compress_packages(
     keep_zip: bool = True,
     sevenzip_exe: Path | None = None,
     min_size_bytes: int = 8 * 1024 * 1024,
+    lzma_level: int = DEFAULT_LZMA2_LEVEL,
+    lzma_dict: str = DEFAULT_LZMA2_DICT,
 ) -> list[dict[str, Any]]:
     """Apply `method` (`zip9` | `lzma2` | `both`) to every resolved `.zip` target.
 
+    `level` is the zlib level for `zip9`; `lzma_level` / `lzma_dict` drive the `.7z` sibling.
     `min_size_bytes` skips the `.7z` sibling for tiny packages (`.hd2irpack.zip`,
     prerequisite zips) where LZMA2 buys nothing and would just clutter the output dir.
     """
@@ -225,7 +250,12 @@ def compress_packages(
         if method in ("lzma2", "both"):
             if zpath.stat().st_size < min_size_bytes:
                 continue
-            entry = repack_zip_to_7z(zpath, level=level, sevenzip_exe=sevenzip_exe)
+            entry = repack_zip_to_7z(
+                zpath,
+                level=lzma_level,
+                dict_size=lzma_dict,
+                sevenzip_exe=sevenzip_exe,
+            )
             results.append(entry)
             if not keep_zip:
                 Path(zpath).unlink(missing_ok=True)

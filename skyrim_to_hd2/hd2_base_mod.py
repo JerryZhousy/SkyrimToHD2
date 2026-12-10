@@ -2436,6 +2436,8 @@ def _compress_route_b_packages(build: _RouteBBuild) -> None:
             method=method,
             level=int(cfg.hd2.package_compression_level or 9),
             keep_zip=bool(cfg.hd2.package_compression_keep_zip or cfg.hd2.auto_import),
+            lzma_level=int(getattr(cfg.hd2, "package_compression_7z_level", 5) or 5),
+            lzma_dict=str(getattr(cfg.hd2, "package_compression_7z_dict", "8m") or "8m"),
         )
     except Exception as exc:
         build.warnings.append(

@@ -186,7 +186,9 @@ python -m skyrim_to_hd2 repair-anim-patch `
 | `outfit.toggleable_parts` | `[]` | 局内可脱穿部件名子串（如 `["jacket","dress"]`）：IAS 伴随包会额外生成 `hd2free_*.difference.ini`，在 IAS 面板出现「开启/关闭」开关 |
 | `preview.diagnostics` | `[]` | 额外诊断预览图：`"fit"`（服装/皮肤贴合距离热力图，红=穿模）、`"normals"`（法线绕序检查，品红=翻面） |
 | `hd2.package_compression` | `"off"` | 构建后重压成品包：`"off"` / `"zip9"`（原地 zlib 9，同 ZIP 容器）/ `"lzma2"`（另出 `*.7z`）/ `"both"`，详见「产物压缩」 |
-| `hd2.package_compression_level` | `9` | `zip9` 的 zlib 等级 / `lzma2` 的 LZMA2 等级 |
+| `hd2.package_compression_level` | `9` | `zip9` 的 zlib 等级 |
+| `hd2.package_compression_7z_level` | `5` | `.7z` 的 LZMA2 `-mx`（`3` 更快、`9` 最小；实测曲线见「产物压缩」） |
+| `hd2.package_compression_7z_dict` | `"8m"` | `.7z` 的 LZMA2 字典大小（`8m` / `16m` / `32m`） |
 | `hd2.package_compression_keep_zip` | `true` | `lzma2`/`both` 时保留 `.zip`（自动入库必须有 `.zip`，此时强制保留） |
 
 > [!NOTE]
@@ -292,17 +294,33 @@ hd2mod import apply    --plan "out\<name>\hd2_import_plan.json" --manager-root "
 | 方式 | 容器 | 实测（`Cat Walker` DP-8，`cat_walker_milltina_ias2.zip` 320.9 MB 原始负载） | 能否直接导入管理器 |
 | --- | --- | --- | --- |
 | `zip9` | ZIP / deflate 9 | 80.0 MB → **75.7 MB**（−5.4%，约 13 s） | 能，容器与成员完全不变 |
-| `lzma2` | 7z / LZMA2 solid | 80.0 MB → **42.8 MB**（−46.5%，约 29 s） | 能，管理器自带 `7z.exe` 且导入器支持 `.zip` / `.rar` / `.7z`（`ias inspect2` = `ready`） |
+| `lzma2` | 7z / LZMA2 solid | 80.0 MB → **45.6 MB**（−43%，约 7 s，默认 `-mx=5` + 8 MB 字典） | 能，管理器自带 `7z.exe` 且导入器支持 `.zip` / `.rar` / `.7z`（`ias inspect2` = `ready`） |
 
-LZX（CAB）不可行：ZIP 容器没有 LZX 编码器，管理器的导入链也没有 CAB 读取路径，只能当外部分发压缩，导入前还得解包。
+LZMA2 的档位是「时间换体积」，同一份负载实测（7-Zip 25.00，含 1.2 s 解包 + 0.5 s 校验）：
+
+| `-mx` / 字典 | 压缩耗时 | `.7z` 体积 | 相对 `zip9` |
+| --- | --- | --- | --- |
+| `-mx=1` / 256 KB | 1.6 s | 59.4 MB | −21% |
+| `-mx=2` / 1 MB | 2.6 s | 54.3 MB | −28% |
+| `-mx=3` / 4 MB | 4.8 s | 50.7 MB | −33% |
+| `-mx=3` / 16 MB | 6.1 s | 48.0 MB | −37% |
+| **`-mx=5` / 8 MB（默认）** | **6.6 s** | **45.6 MB** | **−40%** |
+| `-mx=5` / 16 MB | 10.2 s | 44.4 MB | −41% |
+| `-mx=5` / 32 MB | 18.4 s | 43.7 MB | −42% |
+| `-mx=9` / 128 MB | 30.6 s | 42.8 MB | −43% |
+
+`-mx=7` 与 `-mx=9` 在本项目负载上体积完全相同（42.8 MB），都是 30 s 上下，没有理由选更慢的。默认取 `-mx=5` + 8 MB 字典：比 `-mx=9` 快 4.6 倍，只大 2.8 MB（6%）。要更快就 `--7z-level 3`（4.8 s / 50.7 MB），要极限体积再 `--7z-level 9`。
+
+LZX（CAB）不可行：ZIP 容器没有 LZX 编码器，管理器的导入链也没有 CAB 读取路径，只能当外部分发压缩，导入前还得解包（实测 43.2 MB / 83.5 s，体积耗时都输给 LZMA2）。
 
 ```powershell
 # 构建时顺带压缩（"zip9" | "lzma2" | "both"）
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --compress both
+python -m skyrim_to_hd2 build -c configs\my_outfit.json --compress lzma2 --compress-7z-level 3   # 更快
 
 # 或者对已经构建好的产物补压（可传目录，会递归找 *.zip）
 python -m skyrim_to_hd2 compress "out\my_outfit" --method both
-python -m skyrim_to_hd2 compress "out\my_outfit\*_ias2.zip" --method lzma2 --remove-zip
+python -m skyrim_to_hd2 compress "out\my_outfit\*_ias2.zip" --method lzma2 --remove-zip --7z-level 5 --7z-dict 8m
 ```
 
 等价配置：`"hd2": { "package_compression": "both", "package_compression_level": 9 }`。压完的结果会写进 `build_report.json` 的 `package_compression` 字段。`lzma2` 默认保留 `.zip`（`--remove-zip` 才删，自动入库时永远保留），因为 IAS 库/管理器侧仍以 `.zip` 为主路径；`.7z` 适合直接拖进管理器或对外分发。

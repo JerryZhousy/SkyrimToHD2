@@ -114,6 +114,7 @@ class PackCompressionTests(unittest.TestCase):
         self.assertEqual(len(results), 2)
         self.assertTrue(any(m.startswith("zip-deflate") for m in methods))
         self.assertTrue(any(m.startswith("lzma2") for m in methods))
+        self.assertIn("lzma2-mx5-d8m", methods, "default LZMA2 preset should be mx=5 + 8 MB dict")
 
     @unittest.skipIf(resolve_7z_exe() is None, "7z.exe not available")
     def test_small_packages_skip_the_7z_sibling(self) -> None:
