@@ -103,6 +103,8 @@ HD2ModManager\mods 现成角色 (-本体 + -材质包/-material) + MO2 天际服
 
 后续迭代优先级：先完成 `evilfall_re_b_milltina` 启用 `prereq_ee6b1ba7e22d71ed.zip` 后的实机半透乳胶与腋下/持枪动态复验，并评估无前提 `hdr_screen_effects` 回退可行性；`hd2free_*.difference.ini` 已打通（`outfit.toggleable_parts` -> IAS 面板「开启/关闭」开关，隐藏态走 SDK point 身份，`PanelCatalog.read` 实测 `mode=FREE`），待在游戏内确认开关生效与脱穿后无残留碰撞体，并决定是否为同槽位多令牌提供多档位（需克隆等价 rig 以满足 target 唯一性）；最后视需求评估 `.hd2pose`（`HD2POSE1`）角度驱动修型曲线或非头部 `.jslot` 骨骼缩放。
 
+**未结案的路线 B 遗留（详见 `docs/agent/nightveil-trancer-handover-20261211.md`）**：`NightveilTrancer × DarkDreamDesire → DS-191` 目前成品可交付（`warnings=[]`、`inspect2=ready`、`manifeststrict`），但脚踝处**裤腿与皮肤仍未对齐**——`587a756` 让腿部覆件跟随的只是 `calf_fade` 那一路位移，而踝部皮肤是被踮脚姿态（绕 `A_cur` 旋转 + `delta_foot`）摆放的，靴口处 `calf_fade ≈ 0` 导致两者分家（实测踝段 `z 0.12~0.24 m` 裤腿质心落后身体 `15~20 mm`，`z > 0.20 m` 外露率 `5.0%`）。正解是把 `calf_records` 扩成含 `(A_cur, R_plantar, delta_foot, z_ankle_lo/hi)` 的完整脚部变换，在重放时按 `wf_s` 同构做双路混合。另有鞋底 ±3.4° 内旋倾角（源 NIF 前掌内缘低 `5.3 mm`，左右镜像；绕靴口质心掰平会让裤腿穿出鞋帮，需与上一项同一套「同步旋转」框架）与靴头前下缘露趾（缺可靠「闭口/露趾」判据）两项。
+
 ## 5. 近期变更台账
 
 仓库已由 Git 管理（主分支 `main`，跟踪 `origin/main`；2026-12-03 起在 `refactor/split-stage-functions` 分支做超长函数拆分），完整历史以 `git log` 为准：`git log --oneline` 看脉络，`git show <sha>` 看单次改动全貌。本节只保留最近几轮的一行摘要，用于快速对齐"上一轮改了什么"，不再堆逐条过程记录；2026-12-03 之前的 28 条长记录已原文归档到 `docs/agent/changelog-archive-20261203.md`。
