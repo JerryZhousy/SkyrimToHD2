@@ -1007,6 +1007,7 @@ def _pose_hd2_bare_feet_into_boots(
     ref_foot_faces: np.ndarray | None,
     leg_cover_verts: np.ndarray | None = None,
     leg_cover_faces: np.ndarray | None = None,
+    calf_records: list[tuple[float, np.ndarray, float, float]] | None = None,
 ) -> int:
     """Pose & conform an HD2 base mod's bare feet (`l_foot/l_ball/l_toe`, `r_foot/r_ball/r_toe`)
     into high-heel arched boots WITHOUT deleting any foot triangles — keeping peep-toes, open heels,
@@ -1217,7 +1218,8 @@ def _pose_hd2_bare_feet_into_boots(
             dx_calf = float(np.clip(x_ank_shoe - float(A_cur[0]), -0.008, 0.008))
             dz_calf = float(np.clip(delta_foot[2], -0.005, 0.025))
             delta_calf = np.array([dx_calf, dy_calf, dz_calf], dtype=np.float64)
-            calf_fade = 1.0 - _smoothstep01((p_side[:, 2] - 0.10) / 0.14)
+            calf_lo, calf_hi = 0.10, 0.24
+            calf_fade = 1.0 - _smoothstep01((p_side[:, 2] - calf_lo) / 0.14)
         else:
             # Boot ships an exact `feetShape` shoe last. The leg-covering garment (stockings/tights/legging)
             # was already fitted BEFORE this foot pose, so a long calf blend translated the native shin out
@@ -1225,7 +1227,12 @@ def _pose_hd2_bare_feet_into_boots(
             # only — everything above the boot opening must stay where the garment was fitted.
             delta_calf = delta_foot
             calf_ceiling = min(max(boot_top_z - 0.005, 0.14), 0.19)
-            calf_fade = 1.0 - _smoothstep01((p_side[:, 2] - 0.12) / max(calf_ceiling - 0.12, 0.03))
+            calf_lo, calf_hi = 0.12, calf_ceiling
+            calf_fade = 1.0 - _smoothstep01((p_side[:, 2] - calf_lo) / max(calf_hi - calf_lo, 0.03))
+        if calf_records is not None:
+            # Publish the exact field applied to the native shin so leg-covering garments (fitted and saved
+            # BEFORE this pose) can be displaced identically and stay welded to the calf at the boot collar.
+            calf_records.append((1.0 if is_left else -1.0, delta_calf.copy(), float(calf_lo), float(calf_hi)))
         p_calf_lifted = p_side + calf_fade[:, None] * delta_calf
         p_blended = wf_s[:, None] * p_foot_posed + (1.0 - wf_s[:, None]) * p_calf_lifted
         pts[idx_side] = p_blended
@@ -1725,6 +1732,8 @@ def main() -> None:
     fitted_leg_cover_v_list: list[np.ndarray] = []
     fitted_leg_cover_f_list: list[np.ndarray] = []
     fitted_leg_cover_v_off = 0
+    leg_cover_units: list[tuple[int, object, object, np.ndarray, np.ndarray, np.ndarray]] = []
+    heel_follow_logs: list[str] = []
 
     modified_units: dict[str, dict[str, str]] = {}
     out_unit_dir = Path(job["work_dir"]) / "blender_units"
@@ -1812,7 +1821,12 @@ def main() -> None:
             & ((regs == REG_L_LEG) | (regs == REG_R_LEG))
         )
         leg_cov_f_m = leg_cov_v_m[faces[:, 0]] & leg_cov_v_m[faces[:, 1]] & leg_cov_v_m[faces[:, 2]]
-        if np.any(leg_cov_f_m):
+        has_leg_cover = bool(np.any(leg_cov_f_m))
+        # Heel-follow mask: leg-covering garment vertices only. Boot shells are excluded because the foot
+        # pose already places the native foot inside them — displacing the shell would shear the shoe.
+        _boot_v = is_boot_v.astype(bool) if is_boot_v is not None else np.zeros(len(fitted_v), dtype=bool)
+        follow_v_m = leg_cov_v_m & ~_boot_v
+        if has_leg_cover:
             fitted_leg_cover_v_list.append(fitted_v.copy())
             fitted_leg_cover_f_list.append(faces[leg_cov_f_m].copy() + fitted_leg_cover_v_off)
             fitted_leg_cover_v_off += len(fitted_v)
@@ -1994,7 +2008,14 @@ def main() -> None:
                 "rigid_breast_capsules": grp_rigid_capsules,
             }
 
-            bpy.data.objects.remove(out_obj, do_unlink=True)
+            if has_leg_cover and bool(np.any(follow_v_m)):
+                # Keep alive: the foot pose displaces the native shin afterwards, and this garment must ride
+                # along or the calf/instep step appears at the boot collar.
+                leg_cover_units.append(
+                    (target_uid, out_obj, dest_ent, mw_inv_np.copy(), fitted_v.copy(), follow_v_m.copy())
+                )
+            else:
+                bpy.data.objects.remove(out_obj, do_unlink=True)
 
         group_reports.append({
             "name": g_name,
@@ -2011,6 +2032,7 @@ def main() -> None:
     fitted_leg_cover_f_all = np.vstack(fitted_leg_cover_f_list) if fitted_leg_cover_f_list else None
     if has_boots and job.get("trim_feet_for_boots", True) and fitted_boot_v_all is not None and fitted_boot_f_all is not None:
         foot_uids = [int(x, 16) if isinstance(x, str) else int(x) for x in job.get("foot_bearing_unit_ids", [])]
+        calf_records: list[tuple[float, np.ndarray, float, float]] = []
         for f_uid in foot_uids:
             objs = loaded_objs_by_uid.get(f_uid, [])
             if not objs:
@@ -2025,6 +2047,7 @@ def main() -> None:
                 ref_foot_faces=raw_ref_foot_f,
                 leg_cover_verts=fitted_leg_cover_v_all,
                 leg_cover_faces=fitted_leg_cover_f_all,
+                calf_records=calf_records,
             )
             if n_def > 0:
                 ent = unit_dict[f_uid]
@@ -2052,6 +2075,53 @@ def main() -> None:
                     pts_after = np.array([list(mw @ v.co) for v in obj.data.vertices], dtype=np.float32)
                     tris_after = np.array([list(p.vertices) for p in obj.data.polygons if len(p.vertices) == 3], dtype=np.int32)
                     trimmed_body_preview[f_uid] = (pts_after, tris_after)
+
+        # Ride the leg-covering garments (stockings/tights/legging) along with the re-posed shin. They were
+        # fitted AND saved before this pose, so without this the calf and the instep separate at the boot
+        # collar — the exact "instep not aligned with calf" step seen in previews.
+        if calf_records and leg_cover_units:
+            opts_follow = settings.get_settings_dict()
+            opts_follow["AutoLods"] = True
+            for t_uid, g_obj, g_ent, g_mw_inv, g_world, g_mask in leg_cover_units:
+                v_new = g_world.astype(np.float64).copy()
+                moved = False
+                for side_sign, delta, z_lo, z_hi in calf_records:
+                    sel = (np.sign(v_new[:, 0]) == side_sign) & g_mask
+                    if not np.any(sel):
+                        continue
+                    span = max(float(z_hi) - float(z_lo), 0.02)
+                    fade = 1.0 - _smoothstep01((v_new[sel, 2] - float(z_lo)) / span)
+                    # Below the ankle the native foot is placed by the shoe last, not by the calf field, so the
+                    # garment must NOT ride the calf there — it would be shoved out through the shoe's vamp.
+                    fade = fade * _smoothstep01((v_new[sel, 2] - 0.11) / 0.05)
+                    fade = np.clip(fade, 0.0, 1.0)
+                    if float(fade.max()) <= 0.0:
+                        continue
+                    v_new[sel] += fade[:, None] * np.asarray(delta, dtype=np.float64)
+                    moved = True
+                if not moved:
+                    bpy.data.objects.remove(g_obj, do_unlink=True)
+                    continue
+                loc_new = (v_new @ g_mw_inv[:3, :3].T + g_mw_inv[:3, 3]).astype(np.float32)
+                g_obj.data.vertices.foreach_set("co", loc_new.ravel())
+                g_obj.data.update()
+                bpy.ops.object.select_all(action='DESELECT')
+                g_obj.select_set(True)
+                bpy.context.view_layer.objects.active = g_obj
+                model = sdk.GetObjectsMeshData(sdk.Global_TocManager, sdk.Global_BoneNames)
+                for m_idx, m_data in model[str(t_uid)].items():
+                    g_ent.LoadedData.RawMeshes[m_idx] = m_data
+                g_ent.Save(BlenderOpts=opts_follow)
+                follow_toc = _update_unit_culling_bounds(bytes(g_ent.TocData), loc_new, margin=0.45)
+                hex_id = f"0x{t_uid:016x}"
+                (out_unit_dir / f"{hex_id}.toc.bin").write_bytes(follow_toc)
+                (out_unit_dir / f"{hex_id}.gpu.bin").write_bytes(bytes(g_ent.GpuData))
+                if hex_id in modified_units:
+                    modified_units[hex_id]["role"] = f"heel_follow:{modified_units[hex_id]['role']}"
+                bpy.data.objects.remove(g_obj, do_unlink=True)
+            heel_follow_logs.append(
+                f"heel-follow: displaced {len(leg_cover_units)} leg-cover unit(s) with the re-posed shin"
+            )
 
     # Save combined world-space preview bundle (post-trim HD2 body + head + fitted Skyrim outfit)
     preview_body_v = []
@@ -2111,6 +2181,7 @@ def main() -> None:
         "extracted_body_vertices": int(len(hd2_verts)),
         "extracted_body_triangles": int(len(hd2_faces)),
         "trimmed_leg_faces": int(trimmed_leg_faces_total),
+        "heel_follow_logs": heel_follow_logs,
         "modified_units": modified_units,
         "outfit_groups": group_reports,
         "preview_npz": str(preview_npz),
