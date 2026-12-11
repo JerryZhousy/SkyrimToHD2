@@ -1,6 +1,6 @@
 # 现行状态、模块拓扑与交接台账
 
-最后更新：2026-12-09。本文件属于活文档，每次改动 `skyrim_to_hd2/` 模块、配置或重新生成基线产物后必须同步更新。
+最后更新：2026-12-11。本文件属于活文档，每次改动 `skyrim_to_hd2/` 模块、配置或重新生成基线产物后必须同步更新。
 
 ## 1. 当前成品基线
 
@@ -9,6 +9,8 @@
 路线 A 基线（参考 `configs\example_erin.example.json` / `configs\example_cat_walker_erin.json`，目标护甲 `DP-8`）采用纯 Python 天际自建素体管线：`[Erin] CBBE 3BBB Body Amazing` 身体实时套用 `Vanta Luxe` 预设，服装取 `[SSE] Cat Walker - 3BA - SliderSet with strap zap`（启用 `Hide Straps` Zap 剔除多余挂带、搭配 `Tail White` / `HeadPhone Pink` / `Jacket Camo 1` 及 `toggleable_parts=["jacket","belt"]`），经 `smooth_armpit_weight_cliffs` 羽化外套腋下 A-pose 权重断崖，头模使用成年修长比例 RaceMenu `.jslot` 预设搭配银发 `BDOR Myriad`、`Icecream_Eyes\Blue.dds` 3D 蓝瞳与 `head_scale = 1.19` 头身比（总计 `124,718` 顶点 / `207,953` 三角面）。IAS 轨由 `ias_rig.py` 直通真实天际女体骨骼比例，经 `convert2` 产出单包 `cat_walker_self_use_DP-8_ias2.zip`（`23` 部件 / `11` 物理姿态配置 / `11` 原生预览宿主、`inspect2=ready`、`import=manifeststrict`、`warnings=[]`）。
 
 路线 B 基线（参考 `configs\example_hd2mod.example.json` / `configs\example_cat_walker_milltina_hd2mod.json`，目标护甲 `DP-8`）采用现成 HD2 角色 Mod 基底管线：自动解析 `HD2ModManager\mods` 下的 `milltina lune eclipse 替换dp-8 换弹中_AR693388`（关联 `-本体` 与 `-材质包`），经仓库内置专属 BodySlide 预设 `Milltina Lune Eclipse`（`configs\Milltina Lune Eclipse.xml`）与无头 Blender 5.3 + `third_party\hd2sdk_ce` 穿戴拟合 `[SSE] Cat Walker - 3BA - SliderSet with strap zap`（同上 Zap 与配色，总计 `80,223` 顶点 / `127,803` 三角面），对封闭绑带高跟靴内的原生裸脚做贴地与防穿袜重摆且不删减任何脚部面片（`culled_body_triangles = 0`）。IAS 轨由 `hd2_base_ias_rig.py` 施加共享 $C^\infty$ 空间微分同胚自定义女性骨骼（`206` 骨 / `62` 物理节点）与 `hd2free_*.difference.ini`（`jacket+belt` 差分开关与对应无 rig 点位 Unit），经 `convert2` 产出单包 `cat_walker_milltina_DP-8_ias2.zip`（`27` 部件 / `16` 物理姿态配置 / `23` 原生预览宿主、`inspect2=ready`、`import=manifeststrict`、`warnings=[]`）。
+
+跨护甲基线（`configs\nightveil_trancer_milltina.json`，2026-12-11 新增）以 `VRC Milltina 【幻艶夢欲 DarkDreamDesire】 替换 CPG-48`（`-本体` + `-材质包-白色材质包`，`6` 视觉身体 Unit / `1` 头盔 Unit / `16` 空闲槽位）为素体，跨护甲重映射到目标护甲 `DS-191`，拟合 `NightveilTrancer 夜幕幻舞` 的 `Black White` 配色全套 `6` 件（Jacket / Inner / Boots / Tail / Wings / Horns，2K 材质，解包目录 `_work\_extract_nightveil`）；每件 NIF 自带 `.m`（主材质）+ `.m2`（`shared\black.dds` 纯黑共面壳）+ `.mg`（`BSEffectShader` 发光层）三层，配置里按 `outfit.exclude_shapes` 显式剔除 `.m2`/`.t2`/`.t3`/`head_horn.h*` 死壳与 `*CollisionBody`/`VirtualGround`，8 个共面发光层由去重合并进基材 `emissive_overlays`（总计 `170,190` 顶点 / `214,819` 三角面 / `193` 骨含 `62` 物理、`culled_body_triangles = 0`）；`output_mode = "ias"` 只出单包 `nightveil_trancer_milltina_DS-191_ias2.zip`（`97.4 MB`、`25` 模型部件 / `8` 份物理与姿态配置 / `13` native hosts、`inspect2=ready`、`import=manifeststrict`、`warnings=[]`）与共享半透前提包 `*_prereq_ee6b1ba7e22d71ed.zip`。
 
 仓库 `tests\` 目录提供 111 项纯 `unittest` 自动化回归测试（`python -m pytest tests -q`，105 通过 / 6 跳过，耗时约 `9.1 s`；含新增 `tests\test_pack_compression.py` 覆盖 zip9 原地重写与 7z 重打包），在原有 85 项基础上新增 `tests\test_ias2_packaging.py` 覆盖 `Hd2Config` (`ias_format`/`author`)、无 `ExternalRuntime`/`Runtime` 时基于 `Worker.zip` (`stock_catalog.json` + `bones.json`) 与内置 `data\ias_source_63.json` 的完整目录/63 骨回退、`append_free_point_units` 差分点位 Unit 补齐、`mod_info.json` + `icon.png` 根目录打包、`convert_to_ias2_package` (`convert2` + `inspect2` 数组 JSON + `import.mode`) 与 `resolve_import_sources` 优先入库 IAS 2.0 单包；另新增 3 项 `render_config` 前提包版本绑定用例、6 项 `hd2_anim` 编解码/重映射用例与 `test_sm5_imm_tokens_encoding` / `world` 拼接点紧邻 `mul_sat` 回归断言。
 
@@ -89,6 +91,7 @@ HD2ModManager\mods 现成角色 (-本体 + -材质包/-material) + MO2 天际服
 | `Cat Walker`（Milltina 基底） | 路线 B → `DP-8` | 现成角色身体/4K-8K 材质提取、`Hide Straps` Zap、封闭靴防穿袜、差分开关与共享微分同胚 IAS 2.0 单包 |
 | `EvilFall Re`（B 版半透乳胶/PVC + 发光管线） | 路线 B → `DP-8` | 半透 `native_latex` 原生 DXBC 预乘乳胶/PVC 叠 2048px 全彩 `alphaclip` 网格壳与文字贴花、胸罩薄纱升级半透亮黑乳胶 + `*_prereq_ee6b1ba7e22d71ed.zip`、柔和版 `3` 节前飘带与外套后摆/宽袖物理、关闭乳摇（`ias_breast_physics=False`，胸面与刚性胸饰锁回 `chest` 仅留臀/裙/尾/发/外套物理）、面罩低于眼底 `8.0 mm`、封闭细高跟裸脚防穿底、SMP `.mover` 剔除 |
 | `Cat Walker`（跨护甲重映射 + Zap） | 路线 B → `O-3 → UF-16` | 跨护甲槽位重映射、`Hide Straps` Zap 剔除多余背带、封闭绑带高跟靴裸脚/小腿防穿袜、`DXT5` 非 DX10 DDS 解码与 IAS 2.0 单包 |
+| `NightveilTrancer`（`DarkDreamDesire` 素体 + 6 件全套） | 路线 B → `CPG-48 → DS-191` | 6 件套（外套/内衬/靴子/尾巴/翅膀/头角）分槽、`.m/.m2/.mg` 三层共面壳剔除与 8 个发光层合并、内衬内嵌 `3BA`/`Feet` 素体去重、露踝高跟靴裸脚踮脚重摆、跨护甲 `16` 空闲槽位重映射与仅 IAS 单包输出 |
 
 ## 4. 待实机确认项与后续迭代队列
 
@@ -106,6 +109,7 @@ HD2ModManager\mods 现成角色 (-本体 + -材质包/-material) + MO2 天际服
 
 | 日期 | 涉及文件 | 摘要 |
 | --- | --- | --- |
+| 2026-12-11 | `configs\nightveil_trancer_milltina.json`, `docs\agent\*` | 新增跨护甲专项配置：`DarkDreamDesire`（CPG-48 本体 + 白色材质包）→ `DS-191`，拟合 `NightveilTrancer` `Black White` 全套 6 件并仅出 IAS 单包；按 `.m2/.t2/.t3/head_horn.h*` 死壳与 `*CollisionBody`/`VirtualGround` 显式排除，8 个共面发光层合并进基材；`170,190` 顶点 / `214,819` 三角面 / `193` 骨、`25` 部件 / `8` 物理姿态 / `13` native hosts、`warnings=[]`、`inspect2=ready`、`manifeststrict` |
 | 2026-12-10 | `pack.py`, `config.py`, `cli.py`, `pipeline.py`, `hd2_base_mod.py`, `tests\test_pack_compression.py`, `README.md`, `docs\agent\*` | LZMA2 档位下放到 `-mx=5` + 8 MB 字典（新增 `hd2.package_compression_7z_level` / `_7z_dict` 与 `--compress-7z-level` / `--7z-level`、`--7z-dict`）：`cat_walker_milltina_ias2` 由 `-mx=9` 的 30.6 s / 42.8 MB 变为 6.6 s / 45.6 MB（快 4.6 倍、大 6%），`-mx=7` 与 `-mx=9` 实测体积完全相同；重建基线 `warnings=[]`，`.7z` 仍 `import=manifeststrict` / `ias inspect2=ready` |
 | 2026-12-09 | `pack.py`, `pipeline.py`, `config.py`, `cli.py`, `tests\test_pack_compression.py`, `README.md`, `docs\agent\*` | 新增构建后成品包重压（`hd2.package_compression` = `off`/`zip9`/`lzma2`/`both` + `compress` 子命令）：`zip9` 原地重写为 deflate 9（同容器，`cat_walker_milltina_ias2` 80.0→75.7 MB），`lzma2` 另出 solid `.7z`（80.0→42.8 MB，管理器导入器自带 `7z.exe` 且接受 `.zip`/`.rar`/`.7z`，`import inspect` 均 `manifeststrict` 无阻塞项）；LZX/CAB 不可用，6 项新用例、`pytest` 105 通过 / 6 跳过 |
 | 2026-12-09 | `ias_exporter.py`, `joint_reweight.py`, `hd2_base_ias_rig.py`, `hd2_bridge.py`, `hd2_base_mod.py`, `third_party\hd2sdk_ce\stingray\unit.py`, `tests\test_pipeline_regressions.py`, `docs\agent\*` | 从 `origin/refactor/split-stage-functions` 语义移植 `778b956` 的 Unit 顶点格式修复（该分支与本地 47 个提交属并行重构线，文本合并产生 42 处互斥冲突已放弃）：`BONE_WEIGHT` 按 `bw_fmt` 真实宽度读写（`fmt 35` 8 B `half4` / `fmt 3` 16 B `float4`）、组件格式白名单拒收 `fmt 29` 与未知格式、`fmt 28` 调色板 >256 骨拒绝回写；vendored `unit.py` 直取远端版本。新增 4 项合成 Stingray Unit 用例，`pytest` 99 通过 / 6 跳过 |
