@@ -1219,8 +1219,13 @@ def _pose_hd2_bare_feet_into_boots(
             delta_calf = np.array([dx_calf, dy_calf, dz_calf], dtype=np.float64)
             calf_fade = 1.0 - _smoothstep01((p_side[:, 2] - 0.10) / 0.14)
         else:
+            # Boot ships an exact `feetShape` shoe last. The leg-covering garment (stockings/tights/legging)
+            # was already fitted BEFORE this foot pose, so a long calf blend translated the native shin out
+            # through the suit (bare calf poking through the stocking). Keep the blend inside the boot shaft
+            # only — everything above the boot opening must stay where the garment was fitted.
             delta_calf = delta_foot
-            calf_fade = 1.0 - _smoothstep01((p_side[:, 2] - 0.12) / 0.28)
+            calf_ceiling = min(max(boot_top_z - 0.005, 0.14), 0.19)
+            calf_fade = 1.0 - _smoothstep01((p_side[:, 2] - 0.12) / max(calf_ceiling - 0.12, 0.03))
         p_calf_lifted = p_side + calf_fade[:, None] * delta_calf
         p_blended = wf_s[:, None] * p_foot_posed + (1.0 - wf_s[:, None]) * p_calf_lifted
         pts[idx_side] = p_blended
