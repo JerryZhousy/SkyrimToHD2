@@ -1055,6 +1055,50 @@ class TestConfigAndCli(unittest.TestCase):
         self.assertFalse(is_smp_mover_shape(_shape("EFR_BreastToy.m")))
         self.assertFalse(is_smp_mover_shape(_shape("EFR_BreastTube.l")))
 
+    def test_embedded_outfit_hands_are_body_skin_not_cloth(self) -> None:
+        """A glove NIF's own `Hands` shape must be treated as embedded body skin.
+
+        EvilFall RE ships `FemaleHands_1.dds` on `SBP_33_HANDS` inside the Gloves NIF; exporting it
+        next to the HD2 base body's hands left two different hands inside the same translucent
+        glove. The gloves themselves sit on the same slot 33 but use envmap/glow shaders, so the
+        classifier must keep them as cloth.
+        """
+        from skyrim_to_hd2.body_cull import is_body_skin_shape, is_hand_skin_shape
+
+        def _shape(name: str, *, shader_type: int, diffuse: str, slot: int) -> NifShape:
+            shader = NifShader()
+            shader.shader_type = shader_type
+            shader.textures = [diffuse]
+            return NifShape(
+                name=name, source_nif="gloves.nif",
+                vertices=np.zeros((3, 3), dtype=np.float32),
+                normals=np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float32), (3, 1)),
+                uvs=np.zeros((3, 2), dtype=np.float32), colors=None,
+                triangles=np.array([[0, 1, 2]], dtype=np.int32),
+                bone_names=["NPC L Hand [LHnd]"], bone_indices=np.zeros((3, 4), dtype=np.int32),
+                bone_weights=np.array([[1.0, 0.0, 0.0, 0.0]] * 3, dtype=np.float32),
+                shader=shader, body_partitions=[slot],
+            )
+
+        hands = _shape(
+            "Hands", shader_type=5,
+            diffuse=r"textures\actors\character\female\FemaleHands_1.dds", slot=33,
+        )
+        self.assertTrue(is_hand_skin_shape(hands))
+        self.assertTrue(is_body_skin_shape(hands))
+
+        # Slot 33 alone is not enough: the glove shell is envmap-shaded leather.
+        glove = _shape(
+            "EFR_Glove.m", shader_type=1,
+            diffuse=r"Textures\EvilFall Re\MainBlack.UV_Base_color B.dds", slot=33,
+        )
+        self.assertFalse(is_hand_skin_shape(glove))
+        self.assertFalse(is_body_skin_shape(glove))
+
+        # Skin shader without the hand texture/slot is still not a hand (e.g. face/neck shells).
+        skin_shell = _shape("Neck", shader_type=5, diffuse=r"textures\actors\character\female\FemaleBody_1.dds", slot=32)
+        self.assertFalse(is_hand_skin_shape(skin_shell))
+
     def test_rigid_breast_capsule_locks_piece_onto_breast_spring_bone(self) -> None:
         """A `phys_tag == 6` nipple toy exported 100% on `chest` must be re-locked rigidly onto
         `phys_breast_l/r` inside its capsule, and only there."""

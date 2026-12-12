@@ -17,11 +17,41 @@ except ImportError:
     _igl = None
 
 
+# BSDismember slot 33 = SBP_33_HANDS (same slot the outfit's own gloves occupy).
+SBP_HANDS = 33
+
+
+def is_hand_skin_shape(shape: NifShape) -> bool:
+    """Identify a bare hand skin mesh embedded in an outfit NIF.
+
+    Glove NIFs routinely ship the character's own hands (`FemaleHands_1.dds`, skin shader,
+    `SBP_33_HANDS`) because Skyrim needs them to fill the finger openings at runtime. Both the
+    native route (Skyrim `femalehands.nif`) and the `hd2_mod` route (the extracted HD2 character
+    body) already supply hands, so exporting the outfit copy lays a second, differently shaped
+    hand on top of the first — inside a translucent latex glove it reads as two hands fighting
+    for the same fingers. Must be classified as embedded body skin, not cloth.
+
+    Only a *skin* shader counts: gloves themselves also sit on slot 33 but use
+    `BSLightingShaderProperty` type 1 (envmap) / 2 (glow), so they stay untouched.
+    """
+    if shape.shader.shader_type != 5:
+        return False
+    low_tex = shape.shader.diffuse_path.lower()
+    low_name = shape.name.strip().lower()
+    if "femalehands" in low_tex:
+        return True
+    if SBP_HANDS in shape.body_partitions:
+        return True
+    return low_name in ("hand", "hands") or low_name.startswith(("hand.", "hands."))
+
+
 def is_body_skin_shape(shape: NifShape) -> bool:
     """Heuristically identify embedded 3BA/CBBE/Erin skin body shapes inside an outfit NIF."""
     low_name = shape.name.lower()
     low_tex = shape.shader.diffuse_path.lower()
     if any(k in low_name for k in ("vagina", "anus", "clit", "pussy")):
+        return True
+    if is_hand_skin_shape(shape):
         return True
     if shape.shader.shader_type == 5 and (
         "femalebody" in low_tex or "3ba" in low_name or "cbbe" in low_name or "softbody" in low_name or "erin" in low_name

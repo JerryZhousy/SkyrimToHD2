@@ -16,6 +16,7 @@ from .body_cull import (
     extract_translucent_patterned_net_shells,
     is_body_skin_shape,
     is_eye_overlay_or_helper_head_shape,
+    is_hand_skin_shape,
     split_sheer_uniform_islands,
 )
 from .bodyslide import (
@@ -662,8 +663,17 @@ def _split_outfit_part_shapes(
         if is_body_skin_shape(s):
             if any(k in s.name.lower() for k in ("vagina", "anus", "clit", "pussy")):
                 continue
+            if is_hand_skin_shape(s) and not cfg.body.include_hands:
+                # The outfit is the only hand source in this build (`--no-hands`); keep it.
+                part_non_skin.append(s)
+                continue
             # Keep arched high-heel feet embedded inside boots (slot 37), deduplicate torso body!
             if 37 not in s.body_partitions and cfg.outfit.deduplicate_embedded_body and cfg.body.preset.lower() != "none":
+                if is_hand_skin_shape(s):
+                    stage.diag_logs.append(
+                        f"[{part_label}] dropped embedded hand skin shape {s.name} "
+                        f"({len(s.vertices)}v/{len(s.triangles)}t) — the base body supplies the hands"
+                    )
                 continue
             part_kept_skin.append(s)
         else:

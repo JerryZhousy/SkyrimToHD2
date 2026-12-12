@@ -1,6 +1,6 @@
 # 现行状态、模块拓扑与交接台账
 
-最后更新：2026-12-11。本文件属于活文档，每次改动 `skyrim_to_hd2/` 模块、配置或重新生成基线产物后必须同步更新。
+最后更新：2026-12-12。本文件属于活文档，每次改动 `skyrim_to_hd2/` 模块、配置或重新生成基线产物后必须同步更新。
 
 ## 1. 当前成品基线
 
@@ -89,7 +89,7 @@ HD2ModManager\mods 现成角色 (-本体 + -材质包/-material) + MO2 天际服
 | --- | --- | --- |
 | `Cat Walker`（Erin + `Vanta Luxe`） | 路线 A → `DP-8` | 纯 Python 素体/颈环焊接、`.jslot` 成年比例头模、`Hide Straps` Zap 与 IAS 2.0 单包及原生包 |
 | `Cat Walker`（Milltina 基底） | 路线 B → `DP-8` | 现成角色身体/4K-8K 材质提取、`Hide Straps` Zap、封闭靴防穿袜、差分开关与共享微分同胚 IAS 2.0 单包 |
-| `EvilFall Re`（B 版半透乳胶/PVC + 发光管线） | 路线 B → `DP-8` | 半透 `native_latex` 原生 DXBC 预乘乳胶/PVC 叠 2048px 全彩 `alphaclip` 网格壳与文字贴花、胸罩薄纱升级半透亮黑乳胶 + `*_prereq_ee6b1ba7e22d71ed.zip`、柔和版 `3` 节前飘带与外套后摆/宽袖物理、关闭乳摇（`ias_breast_physics=False`，胸面与刚性胸饰锁回 `chest` 仅留臀/裙/尾/发/外套物理）、面罩低于眼底 `8.0 mm`、封闭细高跟裸脚防穿底、SMP `.mover` 剔除 |
+| `EvilFall Re`（B 版半透乳胶/PVC + 发光管线） | 路线 B → `DP-8` | 半透 `native_latex` 原生 DXBC 预乘乳胶/PVC 叠 2048px 全彩 `alphaclip` 网格壳与文字贴花、胸罩薄纱升级半透亮黑乳胶 + `*_prereq_ee6b1ba7e22d71ed.zip`、柔和版 `3` 节前飘带与外套后摆/宽袖物理、关闭乳摇（`ias_breast_physics=False`，胸面与刚性胸饰锁回 `chest` 仅留臀/裙/尾/发/外套物理）、面罩低于眼底 `8.0 mm`、封闭细高跟裸脚防穿底、SMP `.mover` 剔除、手套 NIF 内嵌 `Hands`（`FemaleHands_1.dds`，`6,374v/11,776t`）按素体皮肤去重 |
 | `Cat Walker`（跨护甲重映射 + Zap） | 路线 B → `O-3 → UF-16` | 跨护甲槽位重映射、`Hide Straps` Zap 剔除多余背带、封闭绑带高跟靴裸脚/小腿防穿袜、`DXT5` 非 DX10 DDS 解码与 IAS 2.0 单包 |
 | `NightveilTrancer`（`DarkDreamDesire` 素体 + 6 件全套） | 路线 B → `CPG-48 → DS-191` | 6 件套（外套/内衬/靴子/尾巴/翅膀/头角）分槽、`.m/.m2/.mg` 三层共面壳剔除与 8 个发光层合并、内衬内嵌 `3BA`/`Feet` 素体去重、露踝高跟靴裸脚踮脚重摆、跨护甲 `16` 空闲槽位重映射与仅 IAS 单包输出 |
 
@@ -111,6 +111,7 @@ HD2ModManager\mods 现成角色 (-本体 + -材质包/-material) + MO2 天际服
 
 | 日期 | 涉及文件 | 摘要 |
 | --- | --- | --- |
+| 2026-12-12 | `body_cull.py`, `hd2_base_mod.py`, `pipeline.py`, `tests\test_pipeline_regressions.py`, `docs\agent\*` | 修掉手套 NIF 内嵌 `Hands` 与基底素体手叠成「两只手」：新增 `is_hand_skin_shape`（`shader_type==5` 且 `femalehands` 贴图 / `SBP_33_HANDS` / 名为 `Hands`），并让 `is_body_skin_shape` 认它，路线 B `_filter_outfit_shapes` 与路线 A `_split_outfit_part_shapes` 按内嵌素体去重（路线 A 在 `--no-hands` 时保留服装手）。`evilfall_re_b_milltina` 重建后 `254,493` 顶点 / `333,505` 三角面（原 `260,867`/`345,281`）、`warnings=[]`、`inspect2=ready`、两包 `manifeststrict` |
 | 2026-12-11 | `blender_worker.py`, `docs\agent\*` | 让腿部覆件跟随踮脚位移场，消除靴口「脚背与小腿错位」：`_pose_hd2_bare_feet_into_boots` 经 `calf_records` 出参暴露每侧 `(side, delta_calf, z_lo, z_hi)`，调用方对踮脚前已保存的裤腿 Unit 重放同一 `fade` 并重新 `ent.Save()`（保存块不再删除带 `leg_cov` 的 Blender 对象）；跟随掩码剔除靴壳、`z < 0.11 m` 用 smoothstep 压回 0（否则鞋被平移、裤腿被推出鞋面）。基线 `cat_walker_milltina` 重建后 `80,223` 顶点 / `127,803` 三角面 / `206` 骨与 `warnings=[]` 不变 |
 | 2026-12-11 | `blender_worker.py`, `docs\agent\*` | 修复含内嵌 `feetShape` 的高跟靴把基底小腿拽出紧身裤：`_pose_hd2_bare_feet_into_boots` 的 `calf_fade` 由固定 `0.12 → 0.40 m` 改为收敛到靴筒开口（`min(max(boot_top_z - 0.005, 0.14), 0.19)`），因腿部覆件在踮脚前已拟合、长过渡带会把胫骨按 `delta_foot` 平移而裤子不跟随；`NightveilTrancer` 实测 `z 0.09~0.33 m` 外露率 `17.3% → 2.6%`（`z > 0.20 m`），基线 `cat_walker_milltina` 无 `feetShape` 走另一分支，重建后 `80,223` 顶点 / `127,803` 三角面与 `warnings=[]` 完全不变 |
 | 2026-12-11 | `configs\nightveil_trancer_milltina.json`, `docs\agent\*` | 新增跨护甲专项配置：`DarkDreamDesire`（CPG-48 本体 + 白色材质包）→ `DS-191`，拟合 `NightveilTrancer` `Black White` 全套 6 件并仅出 IAS 单包；按 `.m2/.t2/.t3/head_horn.h*` 死壳与 `*CollisionBody`/`VirtualGround` 显式排除，8 个共面发光层合并进基材；`170,190` 顶点 / `214,819` 三角面 / `193` 骨、`25` 部件 / `8` 物理姿态 / `13` native hosts、`warnings=[]`、`inspect2=ready`、`manifeststrict` |

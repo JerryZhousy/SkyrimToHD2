@@ -25,6 +25,7 @@ from .body_cull import (
     deduplicate_coplanar_overlays_and_glass_sheaths,
     extract_translucent_patterned_net_shells,
     is_body_skin_shape,
+    is_hand_skin_shape,
     is_smp_mover_shape,
     split_sheer_uniform_islands,
 )
@@ -2077,6 +2078,16 @@ def _filter_outfit_shapes(
             if is_smp_mover_shape(s):
                 # HDT-SMP collision proxy: invisible in Skyrim, must never reach HD2 (see body_cull).
                 hd2_logs.append(f"[{label}] skipped HDT-SMP collision proxy {s.name}")
+                continue
+            if is_hand_skin_shape(s):
+                # Glove NIFs ship the Skyrim 3BA hands (`FemaleHands_1.dds`, slot 33). The extracted
+                # HD2 character body already carries its own hands, so exporting this copy leaves a
+                # second, differently shaped hand inside the same glove — through a translucent
+                # latex glove it reads as two hands overlapping on every finger.
+                hd2_logs.append(
+                    f"[{label}] dropped embedded hand skin shape {s.name} "
+                    f"({len(s.vertices)}v/{len(s.triangles)}t) — the HD2 base body supplies the hands"
+                )
                 continue
             if is_body_skin_shape(s):
                 # If boots embed a high-heel arched foot (`feetShape`, slot 37), capture it as the
