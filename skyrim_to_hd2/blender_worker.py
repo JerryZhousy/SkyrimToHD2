@@ -176,87 +176,55 @@ def _lift_glove_off_hand(
     body_verts: np.ndarray,
     body_bvh: BVHTree,
     strap_shift_m: float = 0.0,
-    clearance_m: float = 0.0005,
-    max_lift_m: float = 0.004,
+    hug_min_m: float = 0.0004,
+    hug_max_m: float = 0.0035,
+    reach_m: float = 0.030,
     x_min: float = 0.58,
     z_lo: float = 1.00,
     z_hi: float = 1.42,
-) -> tuple[np.ndarray, int, int]:
-    """Lift hand-region glove vertices that are sunk into the base body's hand onto the skin.
+) -> tuple[np.ndarray, int]:
+    """Shrink-wrap the glove's hand region onto the HD2 base hand (layer-preserving).
 
-    Gloves are authored around the Skyrim hand and the artist sank the back-of-hand strap ~3 mm into
-    that hand (21.6% of its vertices sit inside the hand mesh) so it reads as tight latex. Pass 2A's
-    normal/tangential guards skip most of it — fingers are thin and the strap normal often opposes
-    the local hand normal — so over the HD2 base hand the strap ends up *inside* the fingers and
-    reads as the glove cutting through them. This pass lifts only sunk vertices, and only by the
-    penetration depth (capped), so the band keeps hugging the surface it lies on: a large clearance
-    here visibly floats the wrist cuff ring off the forearm.
+    The glove's cuff, back-of-hand strap and its end loop are all authored around the *Skyrim* hand,
+    and `_compute_sky_to_hd2_cage_delta` deliberately skips `|x| > 0.63 m`, so that whole region is
+    never fitted: it keeps the Skyrim hand's position while the HD2 hand sits ~1-2 cm elsewhere.
+    The strap therefore hangs beside the hand and its loop ends up over the fingertips instead of
+    sitting at the knuckles — exactly "手套没贴合 / 环没套进去".
 
-    When `strap_shift_m` is non-zero the distal end of the strap (the small loop that should encircle
-    the fingers) is also slid along the hand axis by that distance, with a smooth falloff so the
-    strap stretches instead of tearing.
+    Fixing it needs a *tangential* move as well, not just a normal lift: every hand-region vertex is
+    re-seated on its nearest skin point, keeping its original height above the skin clamped into
+    `[hug_min_m, hug_max_m]` so the strap still reads as a raised band and never sinks into the hand.
 
-    Returns `(verts, shifted_count, lifted_count)`.
+    Returns `(verts, reseated_count)`.
     """
     out = verts.copy()
     if len(out) == 0:
-        return out, 0, 0
+        return out, 0
     sel = np.flatnonzero((np.abs(out[:, 0]) > x_min) & (out[:, 2] > z_lo) & (out[:, 2] < z_hi))
     if len(sel) == 0:
-        return out, 0, 0
+        return out, 0
 
-    n_shift = 0
-    if abs(strap_shift_m) > 1e-6:
-        for side in (1.0, -1.0):
-            bd = body_verts[
-                (np.sign(body_verts[:, 0]) == side)
-                & (np.abs(body_verts[:, 0]) > x_min)
-                & (body_verts[:, 2] > z_lo)
-                & (body_verts[:, 2] < z_hi)
-            ]
-            side_sel = sel[np.sign(out[sel, 0]) == side]
-            if len(bd) < 64 or len(side_sel) == 0:
-                continue
-            ax = np.abs(bd[:, 0])
-            wrist_x = float(np.percentile(ax, 2))
-            tip_x = float(np.percentile(ax, 98))
-            span = tip_x - wrist_x
-            if span < 0.02:
-                continue
-            t = (np.abs(out[side_sel, 0]) - wrist_x) / span
-            # Only the distal strap end moves; fade in over the last quarter of the hand.
-            w = np.clip((t - 0.72) / 0.18, 0.0, 1.0)
-            if not np.any(w > 0.0):
-                continue
-            wrist_pt = bd[np.argmin(ax)]
-            tip_pt = bd[np.argmax(ax)]
-            axis = tip_pt - wrist_pt
-            axis = axis / max(float(np.linalg.norm(axis)), 1e-9)
-            out[side_sel] += axis[None, :] * (strap_shift_m * w)[:, None]
-            n_shift += int(np.count_nonzero(w > 0.0))
-
-    push = np.zeros_like(out)
-    n_lift = 0
     Vec = mathutils.Vector
+    n_move = 0
     for i in sel:
-        hit = body_bvh.find_nearest(Vec(out[i].tolist()), 0.03)
+        hit = body_bvh.find_nearest(Vec(out[i].tolist()), reach_m)
         if hit is None or hit[0] is None:
             continue
         loc, nrm = hit[0], hit[1]
         n = np.array([nrm.x, nrm.y, nrm.z], dtype=np.float64)
-        d = out[i] - np.array([loc.x, loc.y, loc.z], dtype=np.float64)
-        signed = float(np.dot(d, n))
-        if signed >= clearance_m:
-            continue
-        need = clearance_m - signed
-        if need > max_lift_m:
-            continue
-        push[i] = n * need
-        n_lift += 1
-    if n_lift == 0:
-        return out, n_shift, 0
-    push = _laplacian_smooth_welded(out, faces, push, iterations=2, alpha=0.30).astype(np.float64)
-    return out + push, n_shift, n_lift
+        p = np.array([loc.x, loc.y, loc.z], dtype=np.float64)
+        signed = float(np.dot(out[i] - p, n))
+        target_h = min(max(signed, hug_min_m), hug_max_m)
+        out[i] = p + n * target_h
+        n_move += 1
+    if n_move == 0:
+        return out, 0
+
+    # Light smoothing removes the per-vertex stair-stepping of the nearest-point projection while
+    # keeping the strap on the skin (the offset is re-applied afterwards).
+    smoothed = _laplacian_smooth_welded(out, faces, out - verts, iterations=2, alpha=0.35).astype(np.float64)
+    out = verts + smoothed
+    return out, n_move
 
 
 def _build_region_bvhs(
@@ -1928,13 +1896,11 @@ def main() -> None:
         if not is_boot:
             global_pack = region_bvhs.get(-1)
             if global_pack is not None:
-                fitted_v, n_shift, n_lift = _lift_glove_off_hand(
-                    fitted_v, faces, global_pack[1], global_pack[0], strap_shift_m,
+                fitted_v, n_reseat = _lift_glove_off_hand(
+                    fitted_v, faces, global_pack[1], global_pack[0],
                 )
-                if n_lift:
-                    group_hand_push += n_lift
-                if n_shift:
-                    group_hand_shift += n_shift
+                if n_reseat:
+                    group_hand_push += n_reseat
 
         if is_boot:
             if is_boot_v is not None:
