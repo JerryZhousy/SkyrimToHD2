@@ -14,9 +14,11 @@ from skyrim_to_hd2.hd2_anim import (
     BoneState,
     StingrayAnimation,
     animation_bone_count,
+    animation_mask_is_uniform,
     bones_bone_count,
     parse_bones,
     remap_animation,
+    validate_animation,
 )
 
 
@@ -77,6 +79,39 @@ class TestHd2Animation(unittest.TestCase):
         # target 1 is not claimed by any source bone -> donor rest state survives
         self.assertAlmostEqual(fixed.states[1].position[0], 0.1, places=5)
         self.assertEqual(fixed.to_bytes()[:4], anim.to_bytes()[:4])
+
+    def test_remap_never_mixes_compression_flags(self) -> None:
+        """Donor states are re-emitted raw: a mixed mask is a load-time failure class.
+
+        No shipped asset mixes compressed and raw states, and the previous in-game attempt at this
+        repair was the only file in existence that did (the reserved bone came from a vanilla donor
+        clip, whose states are all compressed). Keep the mask uniform.
+        """
+        anim = _build_animation(3)
+        donor = _build_animation(4, compressed=True)
+        fixed = remap_animation(anim, {0: 0, 1: 2, 2: 3}, 4, donor=donor)
+        data = fixed.to_bytes()
+        self.assertTrue(animation_mask_is_uniform(data))
+        self.assertFalse(any(s.compress_position or s.compress_rotation or s.compress_scale
+                             for s in fixed.states))
+        self.assertEqual(validate_animation(data, expect_bones=4), [])
+
+    def test_validate_animation_rejects_mixed_mask_and_bad_bone_count(self) -> None:
+        anim = _build_animation(3)
+        anim.states[1] = _state(pos=(0.5, 0.0, 0.0), compress=True)
+        data = anim.to_bytes()
+        self.assertFalse(animation_mask_is_uniform(data))
+        problems = validate_animation(data, expect_bones=3)
+        self.assertTrue(any("mixed compression mask" in p for p in problems))
+        problems = validate_animation(anim.to_bytes(), expect_bones=91)
+        self.assertTrue(any("bone_count" in p for p in problems))
+
+    def test_remap_preserves_entry_order(self) -> None:
+        """The Blender exporter writes time-sorted tracks; remapping must not re-order them."""
+        anim = _build_animation(3)
+        fixed = remap_animation(anim, {0: 0, 1: 1, 2: 2}, 3)
+        self.assertEqual([(e.bone, e.time_ms) for e in fixed.entries],
+                         [(e.bone, e.time_ms) for e in anim.entries])
 
     def test_parse_bones_reads_names_and_lod_levels(self) -> None:
         names = [b"StingrayEntityRoot", b"boss", b"hips"]

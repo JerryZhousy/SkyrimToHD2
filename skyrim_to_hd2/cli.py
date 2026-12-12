@@ -19,6 +19,7 @@ from .hd2_anim import (
     remap_animation,
     repack_patch,
     scan_animation_patches,
+    validate_animation,
 )
 from .hd2_base_mod import discover_hd2_base_mods
 from .ias_exporter import list_ias_armors
@@ -681,7 +682,11 @@ def main(argv: list[str] | None = None) -> int:
                 donor = extract_vanilla_animation(Path(args.hd2mod_exe), Path(args.game_data), entry.file_id, donor_dir)
             fixed = remap_animation(anim, mapping, target_bones, donor=donor)
             data = fixed.to_bytes()
-            StingrayAnimation.from_bytes(data)  # round-trip guard before it ever reaches the game
+            problems = validate_animation(data, expect_bones=target_bones)
+            if problems:
+                print(f"Error: repaired clip {entry.file_id:#018x} failed validation: "
+                      + "; ".join(problems), file=sys.stderr)
+                return 3
             replacements[entry.file_id] = data
             uncertain = sum(1 for i in range(anim.bone_count)
                             if confidence.get(str(i), "unknown") not in ("anchor", "offset-unique"))

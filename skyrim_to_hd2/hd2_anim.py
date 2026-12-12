@@ -319,6 +319,47 @@ def animation_bone_count(buf: bytes) -> int:
     return struct.unpack_from("<I", buf, 4)[0]
 
 
+def animation_mask_is_uniform(buf: bytes) -> bool:
+    """True when every state in the clip uses the same compression flags.
+
+    Shipping content is always uniform (vanilla clips are all-compressed, Blender-exported mod clips
+    are all-raw), so this is the cheapest "will the engine load it" smell test we have.
+    """
+    bone_count = animation_bone_count(buf)
+    hashes_count, hashes2_count = struct.unpack_from("<II", buf, 16)
+    off = 24 + 8 * (hashes_count + hashes2_count) + 2
+    size = math.ceil(3 * bone_count / 8)
+    if size % 2:
+        size += 1
+    mask = buf[off:off + size]
+    used_bits = 3 * bone_count
+    bits = [((mask[i] >> b) & 1) for i in range(len(mask)) for b in range(8) if i * 8 + b < used_bits]
+    return not (any(bits) and not all(bits))
+
+
+def validate_animation(data: bytes, expect_bones: int | None = None) -> list[str]:
+    """Structural checks a clip must pass before it is packed into a patch. Returns problem strings."""
+    problems: list[str] = []
+    bone_count = animation_bone_count(data)
+    if expect_bones is not None and bone_count != expect_bones:
+        problems.append(f"bone_count {bone_count} != skeleton {expect_bones}")
+    try:
+        anim = StingrayAnimation.from_bytes(data)
+    except Exception as exc:  # noqa: BLE001 - report, never raise from a validator
+        return problems + [f"decode failed: {type(exc).__name__}: {exc}"]
+    if len(anim.states) != bone_count:
+        problems.append(f"decoded {len(anim.states)} states for bone_count {bone_count}")
+    if not animation_mask_is_uniform(data):
+        problems.append("mixed compression mask (no shipped asset mixes compressed and raw states)")
+    for entry in anim.entries:
+        if entry.bone >= bone_count:
+            problems.append(f"entry bone {entry.bone} out of range ({bone_count})")
+            break
+    if anim.to_bytes() != data:
+        problems.append("encode/decode round-trip is not byte-exact")
+    return problems
+
+
 def bones_bone_count(buf: bytes) -> int:
     return struct.unpack_from("<I", buf, 0)[0]
 
@@ -333,8 +374,19 @@ def remap_animation(
 
     `mapping` translates the clip's bone indices into the target skeleton; bones without an entry
     keep the donor clip's state (the shipped rest pose) and lose their tracks, so they stay static
-    instead of driving a wrong bone. Tracks are re-sorted bone-major, matching how the exporters
-    emit them.
+    instead of driving a wrong bone.
+
+    Two invariants keep the result loadable by the engine, both learned from shipping content:
+
+    * **Every state must use the same compression flags as the clip it came from.** Donor states
+      are decompressed and re-emitted raw, because no shipped asset (vanilla or mod) ever mixes
+      compressed and raw states — the flag bitmask is only ever all-zero or all-ones. A single
+      compressed bone among raw ones produces a mixed mask whose bit order the engine has never
+      been observed to accept; the resource then fails to load and the emote plays nothing.
+    * **Entry order is preserved verbatim.** The engine accepts the game's own type-grouped layout
+      and the 30 fps time-sorted layout the Blender exporter writes, so there is nothing to gain
+      from re-sorting and everything to lose: re-ordering is a deviation from a file that is known
+      to load.
     """
     states: list[BoneState | None] = [None] * target_bone_count
     for old_index, state in enumerate(anim.states):
@@ -354,8 +406,10 @@ def remap_animation(
             continue
         if donor is not None and index < len(donor.states):
             src = donor.states[index]
+            # Always raw: mixing compressed and raw states inside one clip creates a mixed
+            # compression bitmask, which no shipped asset uses (see docstring).
             states[index] = BoneState(
-                src.compress_position, src.compress_rotation, src.compress_scale,
+                False, False, False,
                 list(src.position), list(src.rotation), list(src.scale),
             )
         else:
@@ -368,7 +422,6 @@ def remap_animation(
             continue
         entries.append(AnimationEntry(entry.type, entry.subtype, new_index, entry.time_ms,
                                       list(entry.values) if entry.values else None))
-    entries.sort(key=lambda e: (e.bone, e.time_ms))
 
     return StingrayAnimation(
         unk=anim.unk,
