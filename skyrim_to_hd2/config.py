@@ -196,6 +196,11 @@ class RigConfig:
     breast_attach_out_deg: float = 0.0  # Swing each side outward (away from the sternum) in degrees
     breast_attach_down_deg: float = 0.0  # Pitch each side downward in degrees
     breast_attach_protrusion_mm: float = 8.0  # How far the attachment face stands off the breast skin
+    # Slide the glove's distal strap end (the small loop at the finger base) along the hand axis so it
+    # actually encircles the base hand's fingers. Gloves are authored around the Skyrim hand; over a
+    # shorter/differently spread HD2 hand the loop stops above the finger roots and reads as "the ring
+    # never slipped onto the fingers". Positive = toward the fingertips.
+    hand_strap_shift_mm: float = 0.0
 
 
 @dataclass

@@ -2059,15 +2059,20 @@ def _filter_outfit_shapes(
     tex_decoder: TextureDecoder,
     morphed_sets_log: list[dict[str, Any]],
     hd2_logs: list[str],
-) -> tuple[list[tuple[str, list[NifShape], bool]], list[NifShape]]:
+) -> tuple[list[tuple[str, list[NifShape], bool]], list[NifShape], list[NifShape]]:
     """Filter outfit shapes, apply colour/texture variants, dedupe coplanar overlays.
 
-    Returns `(outfit_part_shapes, boot_foot_ref_shapes)` where the latter holds the embedded
-    arched high-heel feet (`feetShape`) captured as the exact 3D shoe-last reference.
+    Returns `(outfit_part_shapes, boot_foot_ref_shapes, hand_skin_shapes)` where the second holds
+    the embedded arched high-heel feet (`feetShape`) captured as the exact 3D shoe-last reference,
+    and the third holds the outfit's embedded bare hands. Those hands stay inside their outfit group
+    (so they are posed and fitted with the glove that was authored around them) purely so the
+    Blender worker can find and drop them: the base body supplies the hands, and the worker also
+    lifts the glove's hand region onto that base skin (see `blender_worker._lift_glove_off_hand`).
     """
     excl_shapes = [x.lower() for x in cfg.outfit.exclude_shapes]
     outfit_part_shapes: list[tuple[str, list[NifShape], bool]] = []
     boot_foot_ref_shapes: list[NifShape] = []
+    hand_skin_shapes: list[NifShape] = []
     for label, nf, is_boot_part in outfit_nifs_loaded:
         kept_s: list[NifShape] = []
         for s in nf.shapes:
@@ -2080,13 +2085,16 @@ def _filter_outfit_shapes(
                 hd2_logs.append(f"[{label}] skipped HDT-SMP collision proxy {s.name}")
                 continue
             if is_hand_skin_shape(s):
-                # Glove NIFs ship the Skyrim 3BA hands (`FemaleHands_1.dds`, slot 33). The extracted
-                # HD2 character body already carries its own hands, so exporting this copy leaves a
-                # second, differently shaped hand inside the same glove — through a translucent
-                # latex glove it reads as two hands overlapping on every finger.
+                # Glove NIFs ship the Skyrim 3BA hands (`FemaleHands_1.dds`, slot 33). Exporting this
+                # copy next to the HD2 base body's own hands leaves two differently shaped hands in
+                # the same glove ("two hands on one wrist"). Flag it so the worker strips it from the
+                # Unit it writes.
+                align_shape_to_skeleton(s, skel)
+                hand_skin_shapes.append(s)
+                kept_s.append(s)
                 hd2_logs.append(
-                    f"[{label}] dropped embedded hand skin shape {s.name} "
-                    f"({len(s.vertices)}v/{len(s.triangles)}t) — the HD2 base body supplies the hands"
+                    f"[{label}] embedded hand skin shape {s.name} "
+                    f"({len(s.vertices)}v/{len(s.triangles)}t) flagged as embedded hand skin — not exported"
                 )
                 continue
             if is_body_skin_shape(s):
@@ -2130,7 +2138,7 @@ def _filter_outfit_shapes(
 
     if not outfit_part_shapes:
         raise RuntimeError("No Skyrim outfit shapes remained after filtering.")
-    return outfit_part_shapes, boot_foot_ref_shapes
+    return outfit_part_shapes, boot_foot_ref_shapes, hand_skin_shapes
 
 
 @dataclass
@@ -2158,6 +2166,7 @@ def _build_outfit_group_payload(
     extra_parents: dict[str, str],
     fk_ctx: Any,
     boot_foot_ref_shapes: list[NifShape],
+    hand_skin_shapes: list[NifShape] | None = None,
 ) -> _OutfitPayloadStage:
     """Deform every bucketed outfit group into HD2 space and pack the npz arrays the worker consumes."""
     from .pipeline import _strip_weight_suffix
@@ -2173,9 +2182,11 @@ def _build_outfit_group_payload(
     boot_max_z = 0.0
     boot_shared_z_shift: float | None = None
 
+    hand_skin_ids = {id(s) for s in (hand_skin_shapes or [])}
+
     for gi, bucket in enumerate(bucketed_parts):
         gv_list, gf_list, guv_list, greg_list, gmi_list = [], [], [], [], []
-        ghw_list, gcw_list, gpt_list, gbv_list = [], [], [], []
+        ghw_list, gcw_list, gpt_list, gbv_list, ghl_list = [], [], [], [], []
         g_mat_ids: list[int] = []
         g_mat_map: dict[int, int] = {}
         vc = 0
@@ -2217,7 +2228,9 @@ def _build_outfit_group_payload(
                 m_key = shape_to_mat_name.get(id(s), "")
                 mid_u64 = mat_name_to_id.get(m_key)
                 if mid_u64 is None:
-                    mid_u64 = next(iter(mat_name_to_id.values()))
+                    # Hand-last shapes carry no compiled material (their faces are dropped later);
+                    # any existing id keeps the per-group material table non-empty.
+                    mid_u64 = next(iter(mat_name_to_id.values()), 0)
                 if mid_u64 not in g_mat_map:
                     g_mat_map[mid_u64] = len(g_mat_ids)
                     g_mat_ids.append(mid_u64)
@@ -2234,16 +2247,19 @@ def _build_outfit_group_payload(
                 gcw_list.append(s_cw)
                 gpt_list.append(s_pt)
                 gbv_list.append(np.full(len(pv), 1 if sb_flag else 0, dtype=np.uint8))
+                ghl_list.append(np.full(len(pv), 1 if id(s) in hand_skin_ids else 0, dtype=np.uint8))
                 vc += len(pv)
 
-                parts_report.append({
-                    "part": label,
-                    "shape": s.name,
-                    "material": m_key,
-                    "verts": int(len(pv)),
-                    "tris": int(len(s.triangles)),
-                    "is_boot": sb_flag,
-                })
+                if id(s) not in hand_skin_ids:
+                    # Embedded hand skin never reaches the exported Unit, so it is not a part.
+                    parts_report.append({
+                        "part": label,
+                        "shape": s.name,
+                        "material": m_key,
+                        "verts": int(len(pv)),
+                        "tris": int(len(s.triangles)),
+                        "is_boot": sb_flag,
+                    })
 
         gv = np.vstack(gv_list)
         gf = np.vstack(gf_list)
@@ -2254,6 +2270,7 @@ def _build_outfit_group_payload(
         gcw = np.concatenate(gcw_list)
         gpt = np.concatenate(gpt_list)
         gbv = np.concatenate(gbv_list)
+        ghl = np.concatenate(ghl_list) if ghl_list else np.zeros(len(gv), dtype=np.uint8)
 
         # Dominant region (used to pick clean donor weight-transfer object; mixed left+right uses -1 = full body)
         uniq_regs = set(int(x) for x in np.unique(greg))
@@ -2269,6 +2286,8 @@ def _build_outfit_group_payload(
         npz_payload[pref + "chest_w"] = gcw
         npz_payload[pref + "phys_tag"] = gpt
         npz_payload[pref + "is_boot_v"] = gbv
+        if np.any(ghl):
+            npz_payload[pref + "is_hand_skin_v"] = ghl
 
         grp_name_joined = "+".join(grp_names)
         low_gn = grp_name_joined.lower()
@@ -2282,6 +2301,7 @@ def _build_outfit_group_payload(
             "is_loose_garment": grp_is_loose,
             "dominant_region": dom_reg,
             "targets": active_slot_groups[gi],
+            "has_hand_skin": bool(np.any(ghl)),
         })
 
     # Pose embedded arched boot-foot reference (`feetShape`, if present) in exact lockstep with boots!
@@ -2332,6 +2352,7 @@ class _RouteBBuild:
     extra_parents: Any = None
     outfit_part_shapes: list[Any] = field(default_factory=list)
     boot_foot_ref_shapes: Any = None
+    hand_skin_shapes: list[Any] = field(default_factory=list)
     shared_tex_decoder: Any = None
 
     shape_to_mat_name: dict[str, str] = field(default_factory=dict)
@@ -2538,7 +2559,7 @@ def _load_route_b_skyrim_sources(build: _RouteBBuild) -> None:
 
     # Filter shapes & apply outfit color variant / texture overrides
     build.shared_tex_decoder = TextureDecoder(cfg.paths.texconv, build.work_dir / "_tex_cache")
-    build.outfit_part_shapes, build.boot_foot_ref_shapes = _filter_outfit_shapes(
+    build.outfit_part_shapes, build.boot_foot_ref_shapes, build.hand_skin_shapes = _filter_outfit_shapes(
         cfg, vfs, skel, outfit_nifs_loaded, build.shared_tex_decoder, build.morphed_sets_log, build.hd2_logs,
     )
 
@@ -2546,9 +2567,17 @@ def _load_route_b_skyrim_sources(build: _RouteBBuild) -> None:
 def _compile_route_b_materials(build: _RouteBBuild) -> None:
     """Compile Skyrim outfit materials into genuine HD2 Stingray Material + Texture entries."""
     cfg = build.cfg
+    # The embedded hand skin is geometry-only: its faces are dropped from the exported Unit and the
+    # visible hand keeps the base body's own skin material, so compiling a `FemaleHands` skin
+    # material would only add an unused material + texture to the package.
+    hand_ids = {id(s) for s in build.hand_skin_shapes}
+    mat_parts = [
+        (lbl, [s for s in shs if id(s) not in hand_ids])
+        for lbl, shs, _ in build.outfit_part_shapes
+    ]
     shape_to_mat_name, mat_name_to_id, outfit_asset_entries, emissive_patched = _compile_outfit_materials_to_hd2(
         cfg, build.vfs, build.skel, build.extra_world, build.extra_parents,
-        [(lbl, shs) for lbl, shs, _ in build.outfit_part_shapes],
+        [(lbl, shs) for lbl, shs in mat_parts if shs],
         build.work_dir, build.warnings,
         decoder=build.shared_tex_decoder,
     )
@@ -2623,6 +2652,7 @@ def _pose_and_bucket_route_b_payload(build: _RouteBBuild) -> None:
         extra_parents=build.extra_parents,
         fk_ctx=build.fk_ctx,
         boot_foot_ref_shapes=build.boot_foot_ref_shapes,
+        hand_skin_shapes=build.hand_skin_shapes,
     )
 
     # Choose canonical non-overlapping visual body units for extraction (`Stocky` + `Any`, or `Slim` if no `Stocky`)
@@ -2675,6 +2705,7 @@ def _run_blender_worker_stage(build: _RouteBBuild) -> None:
         "breast_attach_out_deg": cfg.rig.breast_attach_out_deg,
         "breast_attach_down_deg": cfg.rig.breast_attach_down_deg,
         "breast_attach_protrusion_mm": cfg.rig.breast_attach_protrusion_mm,
+        "hand_strap_shift_mm": cfg.rig.hand_strap_shift_mm,
         "outfit_groups": payload_stage.outfit_group_specs,
     }
     job_json_path = work_dir / "_blender_worker_job.json"

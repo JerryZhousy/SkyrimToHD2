@@ -167,6 +167,98 @@ def _laplacian_smooth_welded(verts: np.ndarray, faces: np.ndarray, field: np.nda
     return cur[inv].astype(np.float32)
 
 
+HAND_BONE_KEYS = ("hand", "finger")
+
+
+def _lift_glove_off_hand(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    body_verts: np.ndarray,
+    body_bvh: BVHTree,
+    strap_shift_m: float = 0.0,
+    clearance_m: float = 0.0005,
+    max_lift_m: float = 0.004,
+    x_min: float = 0.58,
+    z_lo: float = 1.00,
+    z_hi: float = 1.42,
+) -> tuple[np.ndarray, int, int]:
+    """Lift hand-region glove vertices that are sunk into the base body's hand onto the skin.
+
+    Gloves are authored around the Skyrim hand and the artist sank the back-of-hand strap ~3 mm into
+    that hand (21.6% of its vertices sit inside the hand mesh) so it reads as tight latex. Pass 2A's
+    normal/tangential guards skip most of it — fingers are thin and the strap normal often opposes
+    the local hand normal — so over the HD2 base hand the strap ends up *inside* the fingers and
+    reads as the glove cutting through them. This pass lifts only sunk vertices, and only by the
+    penetration depth (capped), so the band keeps hugging the surface it lies on: a large clearance
+    here visibly floats the wrist cuff ring off the forearm.
+
+    When `strap_shift_m` is non-zero the distal end of the strap (the small loop that should encircle
+    the fingers) is also slid along the hand axis by that distance, with a smooth falloff so the
+    strap stretches instead of tearing.
+
+    Returns `(verts, shifted_count, lifted_count)`.
+    """
+    out = verts.copy()
+    if len(out) == 0:
+        return out, 0, 0
+    sel = np.flatnonzero((np.abs(out[:, 0]) > x_min) & (out[:, 2] > z_lo) & (out[:, 2] < z_hi))
+    if len(sel) == 0:
+        return out, 0, 0
+
+    n_shift = 0
+    if abs(strap_shift_m) > 1e-6:
+        for side in (1.0, -1.0):
+            bd = body_verts[
+                (np.sign(body_verts[:, 0]) == side)
+                & (np.abs(body_verts[:, 0]) > x_min)
+                & (body_verts[:, 2] > z_lo)
+                & (body_verts[:, 2] < z_hi)
+            ]
+            side_sel = sel[np.sign(out[sel, 0]) == side]
+            if len(bd) < 64 or len(side_sel) == 0:
+                continue
+            ax = np.abs(bd[:, 0])
+            wrist_x = float(np.percentile(ax, 2))
+            tip_x = float(np.percentile(ax, 98))
+            span = tip_x - wrist_x
+            if span < 0.02:
+                continue
+            t = (np.abs(out[side_sel, 0]) - wrist_x) / span
+            # Only the distal strap end moves; fade in over the last quarter of the hand.
+            w = np.clip((t - 0.72) / 0.18, 0.0, 1.0)
+            if not np.any(w > 0.0):
+                continue
+            wrist_pt = bd[np.argmin(ax)]
+            tip_pt = bd[np.argmax(ax)]
+            axis = tip_pt - wrist_pt
+            axis = axis / max(float(np.linalg.norm(axis)), 1e-9)
+            out[side_sel] += axis[None, :] * (strap_shift_m * w)[:, None]
+            n_shift += int(np.count_nonzero(w > 0.0))
+
+    push = np.zeros_like(out)
+    n_lift = 0
+    Vec = mathutils.Vector
+    for i in sel:
+        hit = body_bvh.find_nearest(Vec(out[i].tolist()), 0.03)
+        if hit is None or hit[0] is None:
+            continue
+        loc, nrm = hit[0], hit[1]
+        n = np.array([nrm.x, nrm.y, nrm.z], dtype=np.float64)
+        d = out[i] - np.array([loc.x, loc.y, loc.z], dtype=np.float64)
+        signed = float(np.dot(d, n))
+        if signed >= clearance_m:
+            continue
+        need = clearance_m - signed
+        if need > max_lift_m:
+            continue
+        push[i] = n * need
+        n_lift += 1
+    if n_lift == 0:
+        return out, n_shift, 0
+    push = _laplacian_smooth_welded(out, faces, push, iterations=2, alpha=0.30).astype(np.float64)
+    return out + push, n_shift, n_lift
+
+
 def _build_region_bvhs(
     hd2_verts: np.ndarray,
     hd2_faces: np.ndarray,
@@ -1608,6 +1700,16 @@ def main() -> None:
     hd2_regs = np.concatenate(hd2_r_chunks)
     hd2_normals = _compute_smooth_vertex_normals(hd2_verts, hd2_faces)
 
+    # Output staging / bookkeeping is declared up here because the hand-conform pass below already
+    # rewrites (and must save) body Units before the outfit fit runs.
+    heel_follow_logs: list[str] = []
+    modified_units: dict[str, dict[str, str]] = {}
+    out_unit_dir = Path(job["work_dir"]) / "blender_units"
+    out_unit_dir.mkdir(parents=True, exist_ok=True)
+    trimmed_body_preview: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+    bundle = np.load(job["input_bundle_npz"], allow_pickle=False)
+
     # Measure actual HD2 Helmet face chin/nose/eye landmarks (read-only) so face-level masks align cleanly
     hd2_face_chin_z: float | None = None
     hd2_face_nose_y: float | None = None
@@ -1700,7 +1802,6 @@ def main() -> None:
     # 2. Build region BVHs & Sky_Ref_Body -> HD2_Body smooth cage delta
     region_bvhs = _build_region_bvhs(hd2_verts, hd2_faces, hd2_normals, hd2_regs)
 
-    bundle = np.load(job["input_bundle_npz"], allow_pickle=False)
     sky_verts = bundle["sky_verts"].astype(np.float32)
     sky_faces = bundle["sky_faces"].astype(np.int32)
     sky_regs = bundle["sky_regs"].astype(np.int32)
@@ -1733,14 +1834,7 @@ def main() -> None:
     fitted_leg_cover_f_list: list[np.ndarray] = []
     fitted_leg_cover_v_off = 0
     leg_cover_units: list[tuple[int, object, object, np.ndarray, np.ndarray, np.ndarray]] = []
-    heel_follow_logs: list[str] = []
-
-    modified_units: dict[str, dict[str, str]] = {}
-    out_unit_dir = Path(job["work_dir"]) / "blender_units"
-    out_unit_dir.mkdir(parents=True, exist_ok=True)
-
     trimmed_leg_faces_total = 0
-    trimmed_body_preview: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 
     # 4. Fit, weight-transfer, and serialize each Skyrim outfit group into spare HD2 Unit slots!
     fit_strength = float(job.get("surface_fit_strength", 1.0))
@@ -1748,12 +1842,17 @@ def main() -> None:
     breast_attach_out_deg = float(job.get("breast_attach_out_deg", 0.0))
     breast_attach_down_deg = float(job.get("breast_attach_down_deg", 0.0))
     breast_attach_protrusion_mm = float(job.get("breast_attach_protrusion_mm", 8.0))
+    strap_shift_m = float(job.get("hand_strap_shift_mm", 0.0)) * 0.001
 
     fitted_preview_parts: list[tuple[str, np.ndarray, np.ndarray]] = []
     group_reports: list[dict] = []
+    hand_push_total = 0
+    hand_shift_total = 0
 
     for grp_idx, grp in enumerate(job["outfit_groups"]):
         g_name = grp["name"]
+        group_hand_push = 0
+        group_hand_shift = 0
         prefix = f"g{grp_idx}_"
         verts = bundle[prefix + "verts"].astype(np.float32)
         faces = bundle[prefix + "faces"].astype(np.int32)
@@ -1763,6 +1862,7 @@ def main() -> None:
         head_w = bundle[prefix + "head_w"].astype(np.float32) if (prefix + "head_w") in bundle else np.zeros(len(verts), dtype=np.float32)
         phys_tag = bundle[prefix + "phys_tag"].astype(np.int32) if (prefix + "phys_tag") in bundle else np.zeros(len(verts), dtype=np.int32)
         is_boot_v = bundle[prefix + "is_boot_v"].astype(bool) if (prefix + "is_boot_v") in bundle else None
+        is_hand_skin_v = bundle[prefix + "is_hand_skin_v"].astype(bool) if (prefix + "is_hand_skin_v") in bundle else None
         mat_ids_u64 = [int(x) for x in grp["mat_ids_u64"]]
         is_boot = bool(grp.get("is_boot", False))
         is_loose_garment = bool(grp.get("is_loose_garment", False))
@@ -1802,6 +1902,40 @@ def main() -> None:
             breast_attach_down_deg=breast_attach_down_deg,
             breast_attach_protrusion_mm=breast_attach_protrusion_mm,
         )
+        # Pull the outfit's embedded bare hands out of the exported Unit: the base body already
+        # supplies the hands (see `body_cull.is_hand_skin_shape`), and exporting this copy put two
+        # hands on one wrist.
+        if is_hand_skin_v is not None:
+            hl_f = is_hand_skin_v[faces[:, 0]] & is_hand_skin_v[faces[:, 1]] & is_hand_skin_v[faces[:, 2]]
+            if np.any(hl_f):
+                keep_f = ~hl_f
+                faces = faces[keep_f]
+                mat_idx = mat_idx[keep_f]
+                used_keep = np.unique(faces)
+                remap_keep = np.full(len(fitted_v), -1, dtype=np.int64)
+                remap_keep[used_keep] = np.arange(len(used_keep), dtype=np.int64)
+                fitted_v = fitted_v[used_keep]
+                faces = remap_keep[faces].astype(np.int32)
+                uvs = uvs[used_keep]
+                regs = regs[used_keep]
+                head_w = head_w[used_keep]
+                phys_tag = phys_tag[used_keep]
+                if is_boot_v is not None:
+                    is_boot_v = is_boot_v[used_keep]
+
+        # Lift the hand-region garment (glove back-of-hand strap) onto the base hand: it is authored
+        # sunk into the Skyrim hand, and Pass 2A's normal/tangent guards skip it there.
+        if not is_boot:
+            global_pack = region_bvhs.get(-1)
+            if global_pack is not None:
+                fitted_v, n_shift, n_lift = _lift_glove_off_hand(
+                    fitted_v, faces, global_pack[1], global_pack[0], strap_shift_m,
+                )
+                if n_lift:
+                    group_hand_push += n_lift
+                if n_shift:
+                    group_hand_shift += n_shift
+
         if is_boot:
             if is_boot_v is not None:
                 bm_f = is_boot_v[faces[:, 0]] & is_boot_v[faces[:, 1]] & is_boot_v[faces[:, 2]]
@@ -2017,11 +2151,15 @@ def main() -> None:
             else:
                 bpy.data.objects.remove(out_obj, do_unlink=True)
 
+        hand_push_total += group_hand_push
+        hand_shift_total += group_hand_shift
         group_reports.append({
             "name": g_name,
             "vertices": int(len(fitted_v)),
             "triangles": int(len(faces)),
             "anti_clip_pushed_vertices": int(n_pushed),
+            "hand_anti_clip_pushed_vertices": int(group_hand_push),
+            "hand_strap_shifted_vertices": int(group_hand_shift),
             "targets": [t["unit_id"] for t in grp["targets"]],
         })
 
@@ -2181,6 +2319,8 @@ def main() -> None:
         "extracted_body_vertices": int(len(hd2_verts)),
         "extracted_body_triangles": int(len(hd2_faces)),
         "trimmed_leg_faces": int(trimmed_leg_faces_total),
+        "hand_anti_clip_vertices": int(hand_push_total),
+        "hand_strap_shifted_vertices": int(hand_shift_total),
         "heel_follow_logs": heel_follow_logs,
         "modified_units": modified_units,
         "outfit_groups": group_reports,
