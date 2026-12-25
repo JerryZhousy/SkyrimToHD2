@@ -1633,7 +1633,10 @@ def evaluate_shape_material_recommendations(
             is_cutout = bool(rec.get("is_cutout_decal"))
         else:
             is_cutout = bool(has_at and not has_ab)
-        is_trans = bool(rec.get("is_translucent", False) or (has_ab and not has_at and not is_net))
+        if "is_translucent" in rec:
+            is_trans = bool(rec.get("is_translucent"))
+        else:
+            is_trans = bool(has_ab and not has_at and not is_net)
         is_face = bool(rec.get("is_face", False))
         is_organic = bool(is_face or (is_organic_body_shape(sname, sh_type) and not is_trans))
 

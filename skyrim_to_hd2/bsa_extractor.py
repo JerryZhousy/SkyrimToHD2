@@ -243,7 +243,7 @@ def _strip_embedded_path(data, expected_path=None):
         raw = data[size:size + n]
         cand = raw.decode("cp1252", "replace")
         core = cand.rstrip("\x00")
-        if not core or not all(32 <= ord(c) < 127 or c in "éüñáíóú" for c in core):
+        if not core or "\ufffd" in core or not all(c.isprintable() for c in core):
             continue
         if "\\" not in core and "/" not in core:
             continue
@@ -525,7 +525,7 @@ def _match(path, pattern):
 def _safe_extract_path(outdir, rel_path):
     """Resolve an archive member under outdir, rejecting traversal/absolute/drive paths."""
     parts = [p for p in rel_path.replace("\\", "/").split("/") if p not in ("", ".")]
-    if not parts or any(p == ".." or ":" in p for p in parts):
+    if not parts or any(p.rstrip(" .") in ("", "..") or ":" in p for p in parts):
         raise ArchiveError("非法归档路径: %s" % rel_path)
     root = os.path.abspath(outdir)
     dest = os.path.abspath(os.path.join(root, *parts))

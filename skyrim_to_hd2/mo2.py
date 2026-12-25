@@ -159,7 +159,7 @@ def _parse_alt_textures_subrecord(raw: bytes) -> list[tuple[str, int, int]]:
         off += 4
         if off + nlen + 8 > len(raw):
             break
-        sname = raw[off : off + nlen].decode("utf-8", errors="replace").strip("\x00 ")
+        sname = _decode_cstr(raw[off : off + nlen])
         off += nlen
         tfid, tidx = struct.unpack_from("<II", raw, off)
         off += 8

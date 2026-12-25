@@ -155,6 +155,10 @@ def _safe_zip_target(dest_root: Path, filename: str) -> Path:
     if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
         raise ValueError(f"unsafe zip member path {filename!r}: absolute or drive-qualified path")
     parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if not parts:
+        raise ValueError(f"unsafe zip member path {filename!r}: empty path")
+    if any(":" in p for p in parts):
+        raise ValueError(f"unsafe zip member path {filename!r}: contains ':'")
     if any(p.rstrip(" .") in ("", "..") for p in parts):
         raise ValueError(f"unsafe zip member path {filename!r}: contains '..' segment")
     target = dest_root.joinpath(*parts).resolve()
