@@ -43,6 +43,29 @@
 
 ---
 
+## 进阶用法：交给本地 AI Agent 一条龙制作
+
+如果你平时使用支持终端执行与看图的本地 AI 编程 Agent（如 Claude Code、Codex、Antigravity 等），完全可以直接把本仓库（建议 `git clone` 完整仓库以带上 [AGENTS.md](AGENTS.md) 与 [docs/agent/interactive-outfit-workflow.md](docs/agent/interactive-outfit-workflow.md)）连同你已获授权的本地 Mod / 资产路径交给 AI，让它代跑全流程：检查环境 → 扫描部件与配色 → 构建（含 `--preview-diagnostics fit normals` 诊断图）→ **看图排查穿模、翻面与贴图异常** → 自动调参重跑 → 最后把预览图和成品 Mod ZIP 一起交给你。
+
+可直接复制发给本地 Agent 的参考提示词：
+
+```text
+请帮我使用当前目录下的 SkyrimToHD2 工具把本地资产转为 Helldivers 2 Mod：
+- 路线：<路线 2 hd2_mod 或 路线 1 vrc_ias_pack / vrc_fbx>
+- 基底角色/模型：<你的本地 HD2 基底 Mod 名称或 VRC FBX/压缩包路径>
+- 服装 Mod 路径：<你的天际 MO2 服装 Mod 或 VRC 服装路径>
+- 目标护甲：<如 UF-16 / DP-8 / O-3>
+
+我已确认相关资产拥有原作者授权，并同意工具免责声明（构建时可加 --accept-disclaimer）。
+请按以下流程执行：
+1. 先只读检查环境、`.env`、部件、配色与冲突并向我简要汇报确认方案；
+2. 启用多视角预览与诊断图（--preview-diagnostics fit normals）执行构建；
+3. 亲自查看生成的 *_preview_*.png、*_diag_fit.png（红=穿模）和 *_diag_normals.png（品红=翻面），发现穿模、悬空、脚部/肩部畸变或贴图异常时自动调整参数（如 clearance_mm、surface_fit_strength、exclude_nifs、material_presets）并重跑，直到视觉检查干净且 build_report.json 无异常 warning；
+4. 完成后给我展示最终多视角预览图，并列出生成的成品 ZIP 路径、导入校验结果与改动说明。
+```
+
+---
+
 ## 环境依赖与快速安装
 
 > **平台分包**：**Windows** 包发布在 Nexus Mods / AyakaMods 与 GitHub Releases（`SkyrimToHD2-v*-windows.zip`，仅含 Windows `lz4` `.pyd`）；**Linux** 用户请前往 [GitHub Releases](https://github.com/JerryZhousy/SkyrimToHD2/releases) 下载 `SkyrimToHD2-v*-linux.tar.gz`（含 Linux `.so` 与 `setup.sh` / `run_gui.sh`）。

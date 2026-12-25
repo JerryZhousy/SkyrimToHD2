@@ -50,6 +50,27 @@ By default (`--mode both`), a single build outputs both:
 
 The majority of this tool's source code, scripts, technical documentation, and automated tests were generated with the assistance of generative AI coding agents (LLMs), directed, reviewed, and tested in-game by the author. This release contains no AI-generated meshes, textures, voices, or copyrighted game assets. On platforms with AI disclosure policies (such as Nexus Mods and AyakaMods), this project is labeled as `AI-Generated Content`.
 
+## Tip: Hand Off to a Local AI Agent (End-to-End Workflow)
+
+If you use a local AI coding agent with terminal and vision capabilities (such as Claude Code, Codex, or Antigravity), you can hand this project (cloning the GitHub repo is recommended so it also gets `AGENTS.md` and `docs/agent/interactive-outfit-workflow.md`) along with your authorized local mod/asset paths to the AI and let it run the full workflow — including **visual clipping/normal checks** — and deliver the final previews and mod package.
+
+Example prompt you can copy and paste:
+
+```text
+Use SkyrimToHD2 in this folder to convert my local assets into a Helldivers 2 mod:
+- Route: <hd2_mod (Route 2) or vrc_ias_pack / vrc_fbx (Route 1)>
+- Base character / avatar: <local HD2 base mod name or VRC FBX/archive path>
+- Outfit mod path: <local Skyrim MO2 outfit mod or VRC outfit path>
+- Target armor: <e.g. UF-16 / DP-8 / O-3>
+
+I confirm I have permission from the original authors and accept the tool disclaimer (--accept-disclaimer).
+Please:
+1. Inspect .env, outfit parts, color variants, and conflicts first, and briefly confirm the plan with me.
+2. Build with previews and diagnostics enabled (--preview-diagnostics fit normals).
+3. Visually inspect *_preview_*.png, *_diag_fit.png (red = clipping), and *_diag_normals.png (magenta = inverted normals); iterate parameters (clearance_mm, surface_fit_strength, exclude_nifs, material_presets, etc.) and rebuild until clean with no unexpected warnings in build_report.json.
+4. Deliver the final preview images, mod ZIP path(s), strict import inspect status, and a concise summary of adjustments.
+```
+
 ## Quick Start
 
 ### Prerequisites
