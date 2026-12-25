@@ -137,7 +137,12 @@ def _iter_esp_records(esp_path: Path):
 
 
 def _decode_cstr(raw: bytes) -> str:
-    return raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+    payload = raw.split(b"\x00", 1)[0]
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        text = payload.decode("cp1252", errors="replace")
+    return text.strip()
 
 
 def _parse_alt_textures_subrecord(raw: bytes) -> list[tuple[str, int, int]]:
@@ -611,6 +616,11 @@ class Mo2Vfs:
                 rel = "textures/" + rel
             elif rel.endswith(".nif"):
                 rel = "meshes/" + rel
+        if any(
+            p.rstrip(" .") in ("", "..") or ":" in p
+            for p in rel.split("/")
+        ):
+            return None
 
         if cache_dir is not None:
             cached = cache_dir / Path(rel)

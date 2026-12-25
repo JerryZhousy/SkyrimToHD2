@@ -80,7 +80,12 @@ BLACK_TRANSLUCENT_LATEX_SAMPLE: dict[str, object] = {
 
 def _pow2_fit(w: int, h: int, max_size: int) -> tuple[int, int]:
     """Fit (w, h) to power-of-two dimensions <= max_size (required by VTF)."""
-    cap = max(64, max_size)
+    cap = max(64, int(max_size))
+    if cap & (cap - 1):
+        p = 1
+        while (p << 1) <= cap:
+            p <<= 1
+        cap = p
     # Downscale preserving aspect if larger than cap
     if w > cap or h > cap:
         ratio = min(cap / float(w), cap / float(h))

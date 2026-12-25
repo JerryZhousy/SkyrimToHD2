@@ -436,6 +436,7 @@ def parse_prefab_material_bindings(
 
     go_names: dict[str, str] = {}
     renderers: list[tuple[str, list[str]]] = []
+    renderer_go_fid: dict[str, str] = {}
     inst_overrides: dict[str, dict[int, str]] = {}
     inst_names: dict[str, str] = {}
     all_mats: list[str] = []
@@ -467,6 +468,8 @@ def parse_prefab_material_bindings(
                     resolved = _resolve_mat_ref(mguid)
                     _push_mat(resolved)
                     mats_list.append(resolved or mguid)
+            if go_fid:
+                renderer_go_fid[fid] = go_fid
             if go_fid and mats_list:
                 renderers.append((go_fid, mats_list))
         elif cls_id == "1001":
@@ -500,7 +503,13 @@ def parse_prefab_material_bindings(
         if gname:
             by_renderer[gname] = mats_list
     for tfid, slot_map in inst_overrides.items():
-        gname = inst_names.get(tfid) or go_names.get(tfid, "")
+        go_fid = renderer_go_fid.get(tfid, "")
+        gname = (
+            inst_names.get(tfid)
+            or inst_names.get(go_fid)
+            or go_names.get(go_fid)
+            or go_names.get(tfid, "")
+        )
         if gname and slot_map:
             max_idx = max(slot_map)
             arr = list(by_renderer.get(gname, []))

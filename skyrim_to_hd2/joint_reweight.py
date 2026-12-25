@@ -701,20 +701,17 @@ def _read_old_bone_infos(toc: bytes, bone_info_off: int, end_off: int) -> list[t
 
 
 def _decode_oct_normals(u32_vals: np.ndarray) -> np.ndarray:
-    x_raw = (u32_vals & 0xFFFF).astype(np.int32)
-    y_raw = ((u32_vals >> 16) & 0xFFFF).astype(np.int32)
-    x_raw = np.where(x_raw >= 32768, x_raw - 65536, x_raw)
-    y_raw = np.where(y_raw >= 32768, y_raw - 65536, y_raw)
-    nx = np.clip(x_raw / 32767.0, -1.0, 1.0)
-    ny = np.clip(y_raw / 32767.0, -1.0, 1.0)
-    nz = 1.0 - np.abs(nx) - np.abs(ny)
-    neg = nz < 0.0
+    packed = np.asarray(u32_vals, dtype=np.uint32)
+    x = (packed & np.uint32(0x3FF)).astype(np.float64) * (2.0 / 1023.0) - 1.0
+    y = ((packed >> np.uint32(10)) & np.uint32(0x3FF)).astype(np.float64) * (2.0 / 1023.0) - 1.0
+    z = 1.0 - np.abs(x) - np.abs(y)
+    neg = z < 0.0
     if np.any(neg):
-        ox = nx[neg].copy()
-        oy = ny[neg].copy()
-        nx[neg] = (1.0 - np.abs(oy)) * np.where(ox >= 0.0, 1.0, -1.0)
-        ny[neg] = (1.0 - np.abs(ox)) * np.where(oy >= 0.0, 1.0, -1.0)
-    nrm = np.stack([nx, ny, nz], axis=1)
+        ox = x[neg].copy()
+        oy = y[neg].copy()
+        x[neg] = (1.0 - np.abs(oy)) * np.where(ox >= 0.0, 1.0, -1.0)
+        y[neg] = (1.0 - np.abs(ox)) * np.where(oy >= 0.0, 1.0, -1.0)
+    nrm = np.stack([x, y, z], axis=1)
     ln = np.linalg.norm(nrm, axis=1, keepdims=True)
     return np.where(ln > 1e-9, nrm / np.maximum(ln, 1e-9), np.array([[0.0, 1.0, 0.0]]))
 
