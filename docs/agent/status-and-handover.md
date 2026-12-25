@@ -41,7 +41,7 @@
 
 模块分组（具体签名与细节以源码 docstring 与 `git log` 为准）：
 
-- **入口与配置**：`pipeline.py`、`cli.py`、`wizard.py`、`config.py`。
+- **入口与配置**：`pipeline.py`、`cli.py`、`gui.py`、`wizard.py`、`selector.py`、`config.py`、`disclaimer.py`。
 - **共用基础模块**：`nif_reader.py`、`mo2.py`、`bsa_extractor.py`、`bodyslide.py`、`selector.py`、`body_cull.py`、`skeleton.py`、`ias_rig.py`、`ias_exporter.py`、`ias_difference.py`、`materials.py`、`material_presets.py`、`material_advisor.py`、`native_shader_mat.py`、`liltoon_mat.py`、`source_writer.py`、`hd2_bridge.py`、`hd2unit.py`、`preview.py`、`pack.py`。
 - **路线 1（VRChat）**：`vrc_skeleton.py`、`vrc_worker.py`、`vrc_pipeline.py`、`vrc_ias_rig.py`、`vrc_ias_pack.py`。
 - **路线 2（HD2 Mod 素体）**：`hd2_base_mod.py`、`blender_worker.py`、`hd2_base_ias_rig.py`、`joint_reweight.py`。

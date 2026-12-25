@@ -441,17 +441,17 @@ class TestConfigAndCli(unittest.TestCase):
         args_full = parser.parse_args([
             "build",
             "--body", "vrc_fbx",
+            "--vrc-fbx", "avatar.zip",
             "--no-hands",
             "--no-feet",
             "--cull-hidden-body",
             "--weight", "50",
-            "--head-scale", "1.15",
-            "--skip-mouth",
             "--exclude-nifs", "Overlay_1", "Cloak_1",
             "--toggleable-parts", "jacket", "belt",
             "--texture-override", "Top_1=esp:AltTopAA",
             "--ias-scale", "1.05",
             "--no-twist-bones",
+            "--no-breast-physics",
             "--max-texture-size", "4096",
             "--flip-normal-green",
             "--no-lift-sole",
@@ -459,18 +459,18 @@ class TestConfigAndCli(unittest.TestCase):
         ])
         cfg_full = _load_or_make_config(args_full)
         self.assertEqual(cfg_full.body.preset, "vrc_fbx")
+        self.assertEqual(cfg_full.body.vrc_fbx, "avatar.zip")
         self.assertEqual(cfg_full.body.base_hd2_mod, "")
         self.assertFalse(cfg_full.body.include_hands)
         self.assertFalse(cfg_full.body.include_feet)
         self.assertTrue(cfg_full.body.cull_hidden_triangles)
         self.assertEqual(cfg_full.body.weight, "50")
-        self.assertAlmostEqual(cfg_full.head.head_scale, 1.15)
-        self.assertTrue(cfg_full.head.skip_mouth_interior)
         self.assertEqual(cfg_full.outfit.exclude_nifs, ["Overlay_1", "Cloak_1"])
         self.assertEqual(cfg_full.outfit.toggleable_parts, ["jacket", "belt"])
         self.assertEqual(cfg_full.outfit.texture_overrides, {"Top_1": "esp:AltTopAA"})
         self.assertAlmostEqual(cfg_full.rig.ias_scale, 1.05)
         self.assertFalse(cfg_full.rig.ias_preserve_twist_bones)
+        self.assertFalse(cfg_full.rig.ias_breast_physics)
         self.assertEqual(cfg_full.materials.max_texture_size, 4096)
         self.assertTrue(cfg_full.materials.flip_normal_green)
         self.assertFalse(cfg_full.hd2.lift_sole_to_ground)
@@ -479,20 +479,40 @@ class TestConfigAndCli(unittest.TestCase):
 
         # New query & wizard commands parse cleanly
         for cmd_argv in (
-            ["list-outfits", "--filter", "dark"],
+            ["validate", "-c", "a.json", "--json"],
+            ["list-presets", "--json"],
+            ["list-material-presets", "--json"],
+            ["list-material-profiles", "--json"],
+            ["list-ias-armors", "--json"],
+            ["list-hd2-mods", "--json"],
+            ["list-outfits", "--filter", "dark", "--json"],
             ["list-vrc-meshes", "dummy.zip"],
             ["select", "--full", "-o", "out.json"],
             ["wizard", "-o", "out.json"],
             ["interactive", "-o", "out.json"],
-            ["build", "--accept-disclaimer"],
+            ["build", "--accept-disclaimer", "--import-target", "ias2", "--no-import-replace", "--no-restart-manager"],
             ["refresh-prereq", "--accept-disclaimer"],
             ["repair-anim-patch", "--patch", "a.patch_0", "--output", "out", "--accept-disclaimer"],
         ):
             self.assertIsNotNone(parser.parse_args(cmd_argv))
 
-        # Removed list-jslots subcommand must no longer parse
-        with self.assertRaises(SystemExit):
-            parser.parse_args(["list-jslots"])
+        # Removed erin/jslot subcommand and legacy head flags must no longer parse
+        for retired_argv in (
+            ["list-jslots"],
+            ["build", "--head-jslot", "a.jslot"],
+            ["build", "--hair-override-jslot", "a.jslot"],
+            ["build", "--eye-texture", "eye.dds"],
+            ["build", "--head-nif", "head.nif"],
+            ["build", "--head-facetint", "face.dds"],
+            ["build", "--head-scale", "1.15"],
+            ["build", "--skip-mouth"],
+            ["build", "--keep-mouth"],
+            ["build", "--keep-eye-overlay"],
+            ["build", "--no-neck-align"],
+            ["build", "--extra-head-nif", "ears.nif"],
+        ):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(retired_argv)
 
     def test_cli_disclaimer_confirmation_gate(self) -> None:
         from skyrim_to_hd2.cli import _confirm_disclaimer

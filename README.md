@@ -103,11 +103,12 @@ python -m skyrim_to_hd2 gui
 python -m skyrim_to_hd2 gui -c configs\my_outfit.json
 ```
 
-基于标准库 `tkinter`，支持可视化选择路线 1 / 路线 2、扫描本地 Mod/预设/护甲、保存 `.env` 路径与实时日志；点击「开始构建」或「刷新半透前提包」时会弹出模态免责声明窗口，必须手动勾选同意后才能继续。
+基于标准库 `tkinter`，支持可视化选择路线 1 / 路线 2、快速切换 `configs/*.json`、异步扫描本地 Mod/预设/护甲、弹窗可视化选择部件与配色（自动规避 `exclude_nifs` 子串冲突）、预览材质推荐、配置校验、`doctor` 环境自检、诊断图开关、预览图一键打开与着色日志（带清空/复制）；点击「开始构建」或「刷新半透前提包」时会先校验配置，再弹出模态免责声明窗口，必须手动勾选同意后才能继续。
 
 ### 1. 查询可用资源
 
 ```powershell
+# 所有 list-* 查询命令均支持 --json 供脚本或本地 AI Agent 读取
 python -m skyrim_to_hd2 list-presets --filter curvy
 python -m skyrim_to_hd2 list-ias-armors --filter UF-16
 python -m skyrim_to_hd2 list-hd2-mods --filter <keyword>
@@ -132,12 +133,13 @@ python -m skyrim_to_hd2 select `
   --output configs\my_outfit.json `
   --build
 
-# 非交互式生成模板并做只读预检
+# 非交互式生成模板、校验配置并做只读预检
 python -m skyrim_to_hd2 init-config `
   -o configs\my_template.json `
   --name my_outfit `
   --outfit-mod "<PATH_TO_MO2>\mods\MyOutfitMod" `
   --body hd2_mod
+python -m skyrim_to_hd2 validate -c configs\my_template.json
 python -m skyrim_to_hd2 inspect -c configs\my_template.json
 ```
 
@@ -165,6 +167,7 @@ python -m skyrim_to_hd2 build -c configs\my_outfit.json --mode ias
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --mode native
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --ias-format both --author "YourName"
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --keep-unpacked --no-jiggle
+python -m skyrim_to_hd2 build -c configs\my_outfit.json --no-breast-physics --import-target ias2
 
 # 材质多样性：按需套用内置服装材质升级方案（完整列表见 list-material-profiles）
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --material-profile <profile_name>

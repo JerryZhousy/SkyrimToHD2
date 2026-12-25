@@ -357,6 +357,26 @@ class PreviewConfig:
     diagnostics: list[str] = field(default_factory=list)
 
 
+_VALID_ROUTES = ("hd2_mod", "vrc_ias_pack", "vrc_fbx")
+_VALID_OUTPUT_MODES = ("both", "ias", "native")
+_VALID_IAS_FORMATS = ("auto", "v2", "v1", "both")
+_VALID_IMPORT_TARGETS = ("auto", "ias", "ias2", "ias_patch", "native", "all", "none")
+_VALID_COMPRESSIONS = ("off", "zip9", "lzma2", "both")
+_VALID_EMISSIVE_MODES = ("none", "pulse", "wave", "pulse_wave", "scanline", "flicker", "rainbow")
+
+
+@dataclass
+class ValidationIssue:
+    """A single config validation diagnostic emitted by `ProjectConfig.validate()`."""
+
+    level: str  # "error" | "warning"
+    field: str
+    message: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"level": self.level, "field": self.field, "message": self.message}
+
+
 @dataclass
 class ProjectConfig:
     name: str = "skyrim_to_hd2_outfit"
@@ -372,6 +392,111 @@ class ProjectConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def validate(self, *, check_paths: bool = False) -> list[ValidationIssue]:
+        """Validate schema enums, numeric ranges, route prerequisites, and optionally filesystem paths."""
+        issues: list[ValidationIssue] = []
+
+        def _err(fld: str, msg: str) -> None:
+            issues.append(ValidationIssue("error", fld, msg))
+
+        def _warn(fld: str, msg: str) -> None:
+            issues.append(ValidationIssue("warning", fld, msg))
+
+        preset = (self.body.preset or "").strip().lower()
+        if preset not in _VALID_ROUTES:
+            _err("body.preset", f"不支持的路线 '{self.body.preset}'，可选: {', '.join(_VALID_ROUTES)}")
+
+        if self.hd2.output_mode not in _VALID_OUTPUT_MODES:
+            _err("hd2.output_mode", f"不支持的输出模式 '{self.hd2.output_mode}'，可选: {', '.join(_VALID_OUTPUT_MODES)}")
+        if self.hd2.ias_format not in _VALID_IAS_FORMATS:
+            _err("hd2.ias_format", f"不支持的 IAS 格式 '{self.hd2.ias_format}'，可选: {', '.join(_VALID_IAS_FORMATS)}")
+        if self.hd2.import_target not in _VALID_IMPORT_TARGETS:
+            _err("hd2.import_target", f"不支持的入库目标 '{self.hd2.import_target}'，可选: {', '.join(_VALID_IMPORT_TARGETS)}")
+        if self.hd2.package_compression not in _VALID_COMPRESSIONS:
+            _err("hd2.package_compression", f"不支持的压缩方式 '{self.hd2.package_compression}'，可选: {', '.join(_VALID_COMPRESSIONS)}")
+        if self.materials.emissive_anim_mode not in _VALID_EMISSIVE_MODES:
+            _err(
+                "materials.emissive_anim_mode",
+                f"不支持的自发光动画模式 '{self.materials.emissive_anim_mode}'，可选: {', '.join(_VALID_EMISSIVE_MODES)}",
+            )
+
+        if not (0.0 <= float(self.body.surface_fit_strength) <= 1.5):
+            _warn("body.surface_fit_strength", f"建议范围 0.0..1.5（当前: {self.body.surface_fit_strength}）")
+        if not (0.0 <= float(self.body.clearance_mm) <= 50.0):
+            _err("body.clearance_mm", f"间隙需在 0.0..50.0 mm 之间（当前: {self.body.clearance_mm}）")
+        if not (0.0 <= float(self.rig.ias_posture_strength) <= 1.5):
+            _warn("rig.ias_posture_strength", f"建议范围 0.0..1.5（当前: {self.rig.ias_posture_strength}）")
+        if not (0.5 <= float(self.rig.ias_scale) <= 2.0):
+            _warn("rig.ias_scale", f"建议范围 0.5..2.0（当前: {self.rig.ias_scale}）")
+        if int(self.materials.max_texture_size) < 64:
+            _err("materials.max_texture_size", f"贴图最大尺寸过小（当前: {self.materials.max_texture_size}）")
+        if not (0.0 <= float(self.materials.alpha_test_threshold) <= 1.0):
+            _err("materials.alpha_test_threshold", f"阈值需在 0.0..1.0（当前: {self.materials.alpha_test_threshold}）")
+        if not (0.0 <= float(self.materials.latex_base_alpha_scale) <= 1.0):
+            _err("materials.latex_base_alpha_scale", f"需在 0.0..1.0（当前: {self.materials.latex_base_alpha_scale}）")
+        if not (0.0 <= float(self.materials.latex_edge_alpha) <= 1.0):
+            _err("materials.latex_edge_alpha", f"需在 0.0..1.0（当前: {self.materials.latex_edge_alpha}）")
+        if not (1 <= int(self.hd2.package_compression_level) <= 9):
+            _err("hd2.package_compression_level", f"zlib 等级需在 1..9（当前: {self.hd2.package_compression_level}）")
+        if not (1 <= int(self.hd2.package_compression_7z_level) <= 9):
+            _err("hd2.package_compression_7z_level", f"7z 等级需在 1..9（当前: {self.hd2.package_compression_7z_level}）")
+        if self.preview.enabled and (int(self.preview.width) < 64 or int(self.preview.height) < 64):
+            _err("preview.width", f"预览图分辨率过小（当前: {self.preview.width}x{self.preview.height}）")
+
+        bad_diag = [d for d in (self.preview.diagnostics or []) if d not in ("fit", "normals")]
+        if bad_diag:
+            _err("preview.diagnostics", f"未知诊断图选项: {', '.join(bad_diag)}（可选: fit, normals）")
+
+        if self.materials.material_profile.strip():
+            from .material_presets import list_outfit_material_profiles, resolve_profile_name
+
+            if resolve_profile_name(self.materials.material_profile) is None:
+                avail = ", ".join(p.name for p in list_outfit_material_profiles())
+                _err("materials.material_profile", f"未知材质方案 '{self.materials.material_profile}'，可选: {avail}")
+
+        if preset == "hd2_mod":
+            if not self.body.base_hd2_mod.strip():
+                _err("body.base_hd2_mod", "路线 hd2_mod 必须指定基底角色 Mod（body.base_hd2_mod）")
+            if not self.outfit.mod_dir.strip():
+                _warn("outfit.mod_dir", "未指定天际服装 Mod 目录（outfit.mod_dir）")
+        elif preset in ("vrc_ias_pack", "vrc_fbx"):
+            if not self.body.vrc_fbx.strip():
+                _err("body.vrc_fbx", f"路线 {preset} 必须指定 VRChat 源模型路径（body.vrc_fbx）")
+            if preset == "vrc_ias_pack" and not self.body.vrc_base_only and not self.outfit.mod_dir.strip():
+                _warn("outfit.mod_dir", "非仅素体模式下未指定天际服装 Mod 目录（outfit.mod_dir）")
+            if preset == "vrc_fbx" and not self.body.vrc_outfit_fbx.strip() and not self.outfit.mod_dir.strip():
+                _warn("outfit.mod_dir", "未指定 VRC 服装包或天际服装 Mod 目录")
+
+        if self.hd2.auto_import and self.hd2.confirm_import and not self.hd2.package_as_zip:
+            _warn("hd2.package_as_zip", "自动入库需要 .zip 归档，建议开启 package_as_zip")
+
+        if check_paths:
+            if self.outfit.mod_dir.strip() and not Path(self.outfit.mod_dir).is_dir():
+                _err("outfit.mod_dir", f"服装目录不存在: {self.outfit.mod_dir}")
+            if preset in ("vrc_ias_pack", "vrc_fbx") and self.body.vrc_fbx.strip():
+                vp = Path(self.body.vrc_fbx)
+                if not vp.exists():
+                    _err("body.vrc_fbx", f"VRC 源路径不存在: {self.body.vrc_fbx}")
+            if preset == "vrc_fbx" and self.body.vrc_outfit_fbx.strip():
+                op = Path(self.body.vrc_outfit_fbx)
+                if not op.exists():
+                    _err("body.vrc_outfit_fbx", f"VRC 服装路径不存在: {self.body.vrc_outfit_fbx}")
+            if preset == "hd2_mod":
+                if self.paths.hd2_mods_library and not Path(self.paths.hd2_mods_library).is_dir():
+                    _err("paths.hd2_mods_library", f"HD2 角色模组库目录不存在: {self.paths.hd2_mods_library}")
+                elif not self.paths.hd2_mods_library:
+                    _err("paths.hd2_mods_library", "未配置 paths.hd2_mods_library")
+            if self.paths.blender_exe and not Path(self.paths.blender_exe).is_file():
+                _err("paths.blender_exe", f"Blender 可执行文件不存在: {self.paths.blender_exe}")
+            elif not self.paths.blender_exe:
+                _err("paths.blender_exe", "未配置 paths.blender_exe")
+            if self.outfit.mod_dir.strip() and self.paths.mo2_root and not Path(self.paths.mo2_root).is_dir():
+                _warn("paths.mo2_root", f"MO2 根目录不存在: {self.paths.mo2_root}")
+            if self.paths.hd2_game_data and not Path(self.paths.hd2_game_data).is_dir():
+                _warn("paths.hd2_game_data", f"HD2 游戏数据目录不存在: {self.paths.hd2_game_data}")
+
+        return issues
 
     def save(self, path: str | Path) -> Path:
         p = Path(path)

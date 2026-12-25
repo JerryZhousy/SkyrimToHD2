@@ -6,9 +6,11 @@ import argparse
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 from .bodyslide import discover_all_presets
-from .config import ProjectConfig
+from .config import ProjectConfig, ValidationIssue
+from .disclaimer import format_cli_disclaimer, is_disclaimer_accepted_answer
 from .hd2_anim import (
     TYPE_ANIMATION,
     TYPE_BONES,
@@ -79,20 +81,13 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
         help="Character weight: 100 (or 1, big), 0 (small), or 0..100 continuous interpolation",
     )
 
-    # Step 3: Head, Hair & Eyes
-    p.add_argument("--head-jslot", default="", help="RaceMenu .jslot preset path (e.g. my_preset.jslot)")
-    p.add_argument("--hair-override-jslot", default="", help="Optional .jslot path to transplant hair & hairColor")
-    p.add_argument("--eye-texture", default="", help="Optional DDS path to override eye iris texture")
-    p.add_argument("--head-nif", default="", help="RaceMenu CharGen exported .nif path")
-    p.add_argument("--head-facetint", default="", help="Optional CharGen facetint .dds path")
-    p.add_argument("--head-scale", type=float, default=None, help="Head scale factor around NPC Head [Head]")
-    p.add_argument("--skip-mouth", dest="skip_mouth_interior", action="store_const", const=True, default=None, help="Skip mouth/teeth interior meshes")
-    p.add_argument("--keep-mouth", dest="skip_mouth_interior", action="store_const", const=False, default=None, help="Keep mouth/teeth interior meshes")
-    p.add_argument("--keep-eye-overlay", dest="skip_eye_overlay", action="store_const", const=False, default=None, help="Keep eye cornea/wet overlay shells")
-    p.add_argument("--no-neck-align", dest="align_neck_seam", action="store_const", const=False, default=None, help="Disable 360-degree neck seam welding")
-    p.add_argument("--extra-head-nif", action="append", default=None, help="Extra head accessory NIF (ears/tail/hair; repeatable)")
+    # Route 1 (VRChat)
+    p.add_argument("--vrc-fbx", default="", help="VRChat avatar source (.fbx / .zip / .7z / directory) for Route 1")
+    p.add_argument("--vrc-outfit-fbx", default="", help="Optional VRChat outfit source for Route 1B (vrc_fbx)")
+    p.add_argument("--vrc-base-only", dest="vrc_base_only", action="store_const", const=True, default=None, help="Route 1A: stage reusable VRC base mod only")
+    p.add_argument("--no-vrc-base-only", dest="vrc_base_only", action="store_const", const=False, default=None, help="Route 1A: run full outfit build after staging base")
 
-    # Step 4: Outfit Mod, Parts & Colors
+    # Step 3: Outfit Mod, Parts & Colors
     p.add_argument("--outfit-mod", default="", help="MO2 outfit mod directory path")
     p.add_argument("--color-variant", default="", help="Outfit global color/ESP variant (e.g. BrownBlackRed, BlackLatex)")
     p.add_argument("--include-nifs", nargs="+", default=None, help="Include only matching outfit NIF substrings/paths")
@@ -116,6 +111,8 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
     p.add_argument("--no-twist-bones", dest="ias_preserve_twist_bones", action="store_const", const=False, default=None, help="Disable Twist bone mapping in IAS")
     p.add_argument("--no-jiggle", dest="export_jigglebones", action="store_const", const=False, default=None, help="Disable physics/jiggle bones")
     p.add_argument("--no-breast-butt-physics", dest="ias_breast_butt_physics", action="store_const", const=False, default=None, help="Disable breast/butt spring physics in IAS")
+    p.add_argument("--no-breast-physics", dest="ias_breast_physics", action="store_const", const=False, default=None, help="Disable breast spring chains only (keep butt physics)")
+    p.add_argument("--breast-physics", dest="ias_breast_physics", action="store_const", const=True, default=None, help="Enable breast spring chains in IAS")
     p.add_argument("--no-body-colliders", dest="ias_body_colliders", action="store_const", const=False, default=None, help="Disable spherical body colliders in IAS")
     p.add_argument("--no-dqs", dest="use_dqs", action="store_const", const=False, default=None, help="Disable Dual Quaternion Skinning repose")
     p.add_argument("--jiggle-max-bones", type=int, default=None, help="Max extra jiggle bones (default: 48)")
@@ -249,19 +246,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--config", "-c", help="Optional config JSON/YAML to check configured paths")
     p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
+    # validate
+    p_val = sub.add_parser(
+        "validate",
+        help="Validate a config JSON/YAML (enums, numeric ranges, route fields, and optional paths)",
+    )
+    p_val.add_argument("--config", "-c", required=True, help="Path to JSON/YAML config")
+    p_val.add_argument("--no-path-check", action="store_true", help="Skip checking whether configured files/directories exist")
+    p_val.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
     # list-presets
     p_lp = sub.add_parser("list-presets", help="List all BodySlide SliderPresets discovered in MO2")
     p_lp.add_argument("--config", "-c", help="Optional config for custom MO2 paths")
     p_lp.add_argument("--filter", default="", help="Case-insensitive substring filter")
+    p_lp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     # list-material-presets
     p_lmp = sub.add_parser("list-material-presets", help="List all curated HD2 material presets (translucent workshop, PBR, animated emissive)")
     p_lmp.add_argument("--category", choices=["translucent", "pbr", "emissive"], default="", help="Filter by material category")
     p_lmp.add_argument("--filter", default="", help="Case-insensitive substring filter")
+    p_lmp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     # list-material-profiles
     p_lmpr = sub.add_parser("list-material-profiles", help="List built-in curated outfit-level material upgrade profiles")
     p_lmpr.add_argument("--filter", default="", help="Case-insensitive substring filter")
+    p_lmpr.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     # recommend-materials
     p_rm = sub.add_parser(
@@ -287,11 +296,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_la = sub.add_parser("list-ias-armors", help="List supported Helldivers 2 vanilla armors for IAS dual-package output")
     p_la.add_argument("--config", "-c", help="Optional config for custom IAS paths")
     p_la.add_argument("--filter", default="", help="Case-insensitive substring filter (e.g. DP-8, AC-1, B-08)")
+    p_la.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     # list-hd2-mods
     p_lm = sub.add_parser("list-hd2-mods", help="List existing HD2 character mods in HD2ModManager\\mods usable as base bodies")
     p_lm.add_argument("--config", "-c", help="Optional config for custom hd2_mods_library path")
     p_lm.add_argument("--filter", default="", help="Case-insensitive substring filter (e.g. avatar name or armor code like dp-8)")
+    p_lm.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     # list-vrc-meshes
     p_lv = sub.add_parser("list-vrc-meshes", help="Inspect a VRChat FBX / zip (Route 1): meshes, bones, shape keys, materials")
@@ -305,6 +316,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_lo = sub.add_parser("list-outfits", help="List candidate Skyrim outfit mods discovered in MO2/mods")
     p_lo.add_argument("--config", "-c", help="Optional config for custom MO2 paths")
     p_lo.add_argument("--filter", default="", help="Case-insensitive substring filter")
+    p_lo.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     # select (outfit parts & color variants selector, or --full interactive wizard)
     p_sel = sub.add_parser("select", help="Interactively select outfit parts, conflicts, and color/ESP variants (or --full for interactive wizard)")
@@ -347,6 +359,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--no-vpk2patch", action="store_true", help="Only build .vpk + source preview; skip hd2mod vpk2patch & IAS export")
     p_build.add_argument("--import-plan", action="store_true", help="Run hd2mod import inspect/plan/validate after vpk2patch")
     p_build.add_argument("--import-apply", action="store_true", help="Apply validated import plan to HD2ModManager library (requires Manager closed)")
+    p_build.add_argument("--import-target", choices=["auto", "ias", "ias2", "ias_patch", "native", "all", "none"], default="", help="Override which built package is imported into HD2ModManager")
+    p_build.add_argument("--no-import-replace", dest="import_replace", action="store_const", const=False, default=None, help="Do not delete existing same-name mod before importing")
+    p_build.add_argument("--no-restart-manager", dest="import_restart_manager", action="store_const", const=False, default=None, help="Skip import when HD2ModManager is running instead of restarting it")
     p_build.add_argument("--add-to-profile", default="", help="Profile name (e.g. active) when importing")
     p_build.add_argument(
         "--compress",
@@ -476,29 +491,15 @@ def _load_or_make_config(args: argparse.Namespace) -> ProjectConfig:
         cfg.body.weight = args.weight
         cfg.outfit.weight = args.weight
 
-    # Step 3: Head
-    if getattr(args, "head_jslot", ""):
-        cfg.head.jslot = args.head_jslot
-    if getattr(args, "hair_override_jslot", ""):
-        cfg.head.hair_override_jslot = args.hair_override_jslot
-    if getattr(args, "eye_texture", ""):
-        cfg.head.eye_diffuse_override = args.eye_texture
-    if getattr(args, "head_nif", ""):
-        cfg.head.chargen_nif = args.head_nif
-    if getattr(args, "head_facetint", ""):
-        cfg.head.chargen_facetint_dds = args.head_facetint
-    if getattr(args, "head_scale", None) is not None:
-        cfg.head.head_scale = float(args.head_scale)
-    if getattr(args, "skip_mouth_interior", None) is not None:
-        cfg.head.skip_mouth_interior = args.skip_mouth_interior
-    if getattr(args, "skip_eye_overlay", None) is not None:
-        cfg.head.skip_eye_overlay = args.skip_eye_overlay
-    if getattr(args, "align_neck_seam", None) is not None:
-        cfg.head.align_neck_seam = args.align_neck_seam
-    if getattr(args, "extra_head_nif", None):
-        cfg.head.extra_head_nifs = list(args.extra_head_nif)
+    # Route 1 (VRChat)
+    if getattr(args, "vrc_fbx", ""):
+        cfg.body.vrc_fbx = args.vrc_fbx
+    if getattr(args, "vrc_outfit_fbx", ""):
+        cfg.body.vrc_outfit_fbx = args.vrc_outfit_fbx
+    if getattr(args, "vrc_base_only", None) is not None:
+        cfg.body.vrc_base_only = bool(args.vrc_base_only)
 
-    # Step 4: Outfit
+    # Step 3: Outfit
     if getattr(args, "outfit_mod", ""):
         cfg.outfit.mod_dir = args.outfit_mod
     if getattr(args, "color_variant", ""):
@@ -533,6 +534,8 @@ def _load_or_make_config(args: argparse.Namespace) -> ProjectConfig:
         cfg.rig.export_jigglebones = args.export_jigglebones
     if getattr(args, "ias_breast_butt_physics", None) is not None:
         cfg.rig.ias_breast_butt_physics = args.ias_breast_butt_physics
+    if getattr(args, "ias_breast_physics", None) is not None:
+        cfg.rig.ias_breast_physics = args.ias_breast_physics
     if getattr(args, "ias_body_colliders", None) is not None:
         cfg.rig.ias_body_colliders = args.ias_body_colliders
     if getattr(args, "use_dqs", None) is not None:
@@ -686,23 +689,7 @@ def _print_build_report(report) -> None:
 
 def _confirm_disclaimer(args: argparse.Namespace, action: str = "build") -> bool:
     """Display the permission & liability disclaimer and require explicit confirmation before emitting mods."""
-    print(
-        "\n============================================================\n"
-        f"[免责声明 / Disclaimer] 即将产出 Mod 文件 ({action})\n"
-        "说明：本工具强依赖其他作者的 Mod 与资产（天际服装/HD2 角色/VRChat 模型等），\n"
-        "      为避免版权与授权纠纷，产出前需手动确认以下声明。\n"
-        "Note: Because this tool heavily relies on third-party mods and assets,\n"
-        "      confirmation is required before building to help prevent disputes.\n"
-        "1. 使用他人制作的 Skyrim / HD2 / VRChat Mod 或模型素材制作\n"
-        "   （尤其是分享或公开发布）前，必须事先征得原作者明确同意并遵守原协议。\n"
-        "   Obtain explicit permission from original authors before converting\n"
-        "   or redistributing third-party mods/assets.\n"
-        "2. 公开发布由本工具生成的成品时，必须署名 SkyrimToHD2 并附带仓库链接：\n"
-        "   https://github.com/JerryZhousy/SkyrimToHD2\n"
-        "3. 未授权使用、版权纠纷、平台下架及反作弊处罚风险均由使用者自行承担。\n"
-        "   All legal, platform, and anti-cheat risks rest solely with the user.\n"
-        "============================================================"
-    )
+    print(format_cli_disclaimer(action))
     if getattr(args, "accept_disclaimer", False):
         print("[Disclaimer] Confirmed via --accept-disclaimer.\n")
         return True
@@ -718,10 +705,42 @@ def _confirm_disclaimer(args: argparse.Namespace, action: str = "build") -> bool
     except (EOFError, KeyboardInterrupt):
         print("\n[Cancelled] 未确认免责声明，已中止操作。", file=sys.stderr)
         return False
-    if answer.lower() == "yes" or answer == "同意":
+    if is_disclaimer_accepted_answer(answer):
         return True
     print("[Cancelled] 未输入 YES 或 同意，已中止操作。", file=sys.stderr)
     return False
+
+
+def _print_validation_issues(issues: list[ValidationIssue]) -> bool:
+    """Print config validation issues. Returns True when at least one error exists."""
+    has_err = False
+    for iss in issues:
+        tag = "[ERROR]" if iss.level == "error" else "[WARN] "
+        stream = sys.stderr if iss.level == "error" else sys.stdout
+        print(f"{tag} {iss.field}: {iss.message}", file=stream)
+        if iss.level == "error":
+            has_err = True
+    return has_err
+
+
+def _prompt_quick_menu() -> list[str] | None:
+    """Show a concise interactive launcher when invoked without arguments in a TTY."""
+    print("\nSkyrimToHD2 交互入口（也可以直接传子命令，如 --help）:")
+    print("  [1] 启动桌面 GUI (gui)")
+    print("  [2] 运行 6 步终端配置向导 (wizard)")
+    print("  [3] 环境只读自检 (doctor)")
+    print("  [4] 查看完整 CLI 帮助 (--help)")
+    print("  [回车] 退出")
+    try:
+        choice = input("请选择: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return []
+    return {
+        "1": ["gui"],
+        "2": ["wizard"],
+        "3": ["doctor"],
+        "4": ["--help"],
+    }.get(choice, [])
 
 
 def _collect_doctor_report(cfg: ProjectConfig) -> dict[str, Any]:
@@ -774,6 +793,15 @@ def _collect_doctor_report(cfg: ProjectConfig) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None and len(sys.argv) == 1:
+        if sys.stdin.isatty():
+            picked = _prompt_quick_menu()
+            if not picked:
+                return 0
+            argv = picked
+        else:
+            argv = ["--help"]
+
     parser = _build_parser()
     args = parser.parse_args(argv)
 
@@ -794,6 +822,33 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"    {k:18s} [{info['status']:7s}] {info['value'] or '-'}")
         return 0 if rep["core_ok"] else 1
 
+    if args.cmd == "validate":
+        cfg = ProjectConfig.load(args.config)
+        issues = cfg.validate(check_paths=not args.no_path_check)
+        has_err = any(i.level == "error" for i in issues)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "config": str(args.config),
+                        "ok": not has_err,
+                        "error_count": sum(1 for i in issues if i.level == "error"),
+                        "warning_count": sum(1 for i in issues if i.level == "warning"),
+                        "issues": [i.to_dict() for i in issues],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            if not issues:
+                print(f"[OK] Config validation passed: {args.config}")
+            else:
+                print(f"Validation results for {args.config}:")
+                _print_validation_issues(issues)
+                print(f"Summary: {'FAILED' if has_err else 'PASSED'} ({sum(1 for i in issues if i.level == 'error')} error(s), {sum(1 for i in issues if i.level == 'warning')} warning(s))")
+        return 1 if has_err else 0
+
     if args.cmd == "list-presets":
         cfg = ProjectConfig.load(args.config) if args.config else ProjectConfig()
         vfs = Mo2Vfs(cfg)
@@ -801,6 +856,23 @@ def main(argv: list[str] | None = None) -> int:
         flt = args.filter.lower()
         items = [p for p in presets.values() if not flt or flt in p.name.lower()]
         items.sort(key=lambda p: p.name.lower())
+        if args.json:
+            print(
+                json.dumps(
+                    [
+                        {
+                            "name": pr.name,
+                            "big_sliders": len(pr.big),
+                            "small_sliders": len(pr.small),
+                            "source_xml": str(pr.source_xml),
+                        }
+                        for pr in items
+                    ],
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
         print(f"Found {len(items)} BodySlide presets in MO2:")
         for pr in items:
             print(f"  - {pr.name:36s} (big={len(pr.big):3d}, small={len(pr.small):3d})  {pr.source_xml}")
@@ -818,6 +890,25 @@ def main(argv: list[str] | None = None) -> int:
                 or flt in pr.description_zh.lower()
                 or any(flt in al.lower() for al in pr.aliases)
             ]
+        if args.json:
+            print(
+                json.dumps(
+                    [
+                        {
+                            "name": pr.name,
+                            "category": pr.category,
+                            "requires_prereq": bool(pr.requires_prereq),
+                            "label_zh": pr.label_zh,
+                            "description_zh": pr.description_zh,
+                            "aliases": list(pr.aliases),
+                        }
+                        for pr in presets
+                    ],
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
         print(f"Found {len(presets)} HD2 material presets:")
         for pr in presets:
             prereq_tag = "prereq" if pr.requires_prereq else "0-prereq"
@@ -838,6 +929,28 @@ def main(argv: list[str] | None = None) -> int:
                 or any(flt in h.lower() for h in pr.outfit_hints)
                 or any(flt in al.lower() for al in pr.aliases)
             ]
+        if args.json:
+            print(
+                json.dumps(
+                    [
+                        {
+                            "name": pr.name,
+                            "zero_prereq": bool(pr.zero_prereq),
+                            "emissive_anim_mode": pr.emissive_anim_mode,
+                            "label_zh": pr.label_zh,
+                            "description_zh": pr.description_zh,
+                            "aliases": list(pr.aliases),
+                            "outfit_hints": list(pr.outfit_hints),
+                            "presets_used": sorted(set(pr.preset_map.values())),
+                            "rule_count": len(pr.preset_map),
+                        }
+                        for pr in profiles
+                    ],
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
         print(f"Found {len(profiles)} curated outfit material profiles:")
         for pr in profiles:
             prereq_tag = "0-prereq" if pr.zero_prereq else "prereq"
@@ -889,6 +1002,9 @@ def main(argv: list[str] | None = None) -> int:
         armors = list_ias_armors(cfg)
         flt = args.filter.lower()
         items = [a for a in armors if not flt or flt in a["code"].lower() or flt in a["body_label"].lower()]
+        if args.json:
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+            return 0
         print(f"Found {len(items)} IAS-compatible vanilla armors:")
         for a in items:
             print(f"  - {a['code']:8s} | {a['body_label']:22s} | body={a['body_archive']} ({a['body_units']:2d}u) | helmet={a['helmet_archive']} ({a['helmet_units']}u)")
@@ -932,6 +1048,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "list-hd2-mods":
         cfg = ProjectConfig.load(args.config) if args.config else ProjectConfig()
         mods = discover_hd2_base_mods(Path(cfg.paths.hd2_mods_library), args.filter)
+        if args.json:
+            print(json.dumps(mods, ensure_ascii=False, indent=2))
+            return 0
         print(f"Found {len(mods)} candidate base HD2 character mods in {cfg.paths.hd2_mods_library}:")
         for m in mods:
             mats = ", ".join(Path(x).name for x in m["material_dirs"]) if m["material_dirs"] else "none"
@@ -944,6 +1063,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "list-outfits":
         cfg = ProjectConfig.load(args.config) if args.config else ProjectConfig()
         mods = discover_outfit_mods(cfg, args.filter)
+        if args.json:
+            print(json.dumps(mods, ensure_ascii=False, indent=2))
+            return 0
         print(f"Found {len(mods)} Skyrim outfit mods in {cfg.paths.mo2_root}\\mods:")
         for m in mods:
             flags = []
@@ -974,9 +1096,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             saved = run_interactive_selector(cfg, out_cfg)
         if args.build:
+            cfg2 = ProjectConfig.load(saved)
+            if _print_validation_issues(cfg2.validate(check_paths=True)):
+                return 2
             if not _confirm_disclaimer(args, "select --build"):
                 return 2
-            cfg2 = ProjectConfig.load(saved)
             report = run_pipeline(cfg2)
             _print_build_report(report)
         return 0
@@ -986,9 +1110,11 @@ def main(argv: list[str] | None = None) -> int:
         out_cfg = args.output or args.config or ""
         saved = run_interactive_wizard(cfg, out_cfg)
         if args.build:
+            cfg2 = ProjectConfig.load(saved)
+            if _print_validation_issues(cfg2.validate(check_paths=True)):
+                return 2
             if not _confirm_disclaimer(args, "wizard --build"):
                 return 2
-            cfg2 = ProjectConfig.load(saved)
             report = run_pipeline(cfg2)
             _print_build_report(report)
         else:
@@ -998,11 +1124,15 @@ def main(argv: list[str] | None = None) -> int:
                 next_act = ""
             if next_act == "i":
                 cfg2 = ProjectConfig.load(saved)
-                print(json.dumps(inspect_project(cfg2), ensure_ascii=False, indent=2))
+                info = inspect_project(cfg2)
+                info["validation"] = [i.to_dict() for i in cfg2.validate(check_paths=True)]
+                print(json.dumps(info, ensure_ascii=False, indent=2))
             elif next_act == "b":
+                cfg2 = ProjectConfig.load(saved)
+                if _print_validation_issues(cfg2.validate(check_paths=True)):
+                    return 2
                 if not _confirm_disclaimer(args, "wizard build"):
                     return 2
-                cfg2 = ProjectConfig.load(saved)
                 report = run_pipeline(cfg2)
                 _print_build_report(report)
         return 0
@@ -1016,6 +1146,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "inspect":
         cfg = _load_or_make_config(args)
         info = inspect_project(cfg)
+        info["validation"] = [i.to_dict() for i in cfg.validate(check_paths=True)]
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0
 
@@ -1134,6 +1265,7 @@ def main(argv: list[str] | None = None) -> int:
             game_data_dir=game_data,
             hd2mod_exe=Path(cfg.paths.hd2mod_exe) if cfg.paths.hd2mod_exe else None,
             cache_dir=out_dir / "_work" / "_tex_cache" / "_carrier_cache",
+            force_refresh_render_config=True,
         )
         print(f"[OK] Rebuilt prerequisite ZIP: {built} ({built.stat().st_size:,} bytes)")
         print(
@@ -1155,18 +1287,28 @@ def main(argv: list[str] | None = None) -> int:
             cfg.hd2.auto_import = True
         if args.import_apply:
             cfg.hd2.confirm_import = True
+        if args.import_target:
+            cfg.hd2.import_target = args.import_target
+        if args.import_replace is not None:
+            cfg.hd2.import_replace = args.import_replace
+        if args.import_restart_manager is not None:
+            cfg.hd2.import_restart_manager = args.import_restart_manager
         if args.add_to_profile:
             cfg.hd2.add_to_profile = args.add_to_profile
         if args.compress:
             cfg.hd2.package_compression = args.compress
-        if args.compress_level:
+        if args.compress_level is not None:
             cfg.hd2.package_compression_level = args.compress_level
-        if args.compress_7z_level:
+        if args.compress_7z_level is not None:
             cfg.hd2.package_compression_7z_level = args.compress_7z_level
         if args.compress_7z_dict:
             cfg.hd2.package_compression_7z_dict = args.compress_7z_dict
         if args.compress_remove_zip:
             cfg.hd2.package_compression_keep_zip = False
+
+        issues = cfg.validate(check_paths=True)
+        if _print_validation_issues(issues):
+            return 2
 
         if not _confirm_disclaimer(args, "build"):
             return 2

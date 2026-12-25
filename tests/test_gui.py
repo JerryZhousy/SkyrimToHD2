@@ -7,14 +7,18 @@ import tempfile
 import unittest
 
 from skyrim_to_hd2.cli import _build_parser
+from skyrim_to_hd2.config import ProjectConfig
 from skyrim_to_hd2.gui import (
     DISCLAIMER_BODY,
     DISCLAIMER_TITLE,
     _safe_float,
     _safe_int,
     _split_csv,
+    discover_config_files,
+    find_preview_images,
     update_dotenv_file,
 )
+from skyrim_to_hd2.selector import apply_part_selection
 
 
 class TestGuiHelpers(unittest.TestCase):
@@ -78,6 +82,69 @@ class TestGuiHelpers(unittest.TestCase):
         self.assertTrue(rep["core_ok"])
         self.assertIn("paths", rep)
         self.assertTrue(rep["bundled_hd2sdk_ce"])
+
+    def test_config_validation_and_cli_validate(self) -> None:
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from skyrim_to_hd2.cli import main
+
+        cfg = ProjectConfig()
+        cfg.body.preset = "hd2_mod"
+        cfg.body.base_hd2_mod = ""
+        cfg.materials.emissive_anim_mode = "invalid_mode"
+        issues = cfg.validate(check_paths=False)
+        fields = {i.field for i in issues if i.level == "error"}
+        self.assertIn("body.base_hd2_mod", fields)
+        self.assertIn("materials.emissive_anim_mode", fields)
+
+        cfg_ok = ProjectConfig()
+        cfg_ok.body.preset = "hd2_mod"
+        cfg_ok.body.base_hd2_mod = "dummy_mod"
+        cfg_ok.outfit.mod_dir = "dummy_outfit"
+        self.assertFalse(any(i.level == "error" for i in cfg_ok.validate(check_paths=False)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = cfg_ok.save(Path(tmp) / "ok.json")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(["validate", "-c", str(p), "--no-path-check", "--json"])
+            self.assertEqual(rc, 0)
+            rep = json.loads(buf.getvalue())
+            self.assertTrue(rep["ok"])
+
+    def test_selector_avoids_substring_collision(self) -> None:
+        parts = [
+            {"index": 1, "label": "Ear B", "path": "E:/mods/Ear B.nif"},
+            {"index": 2, "label": "Ear BH", "path": "E:/mods/Ear BH.nif"},
+            {"index": 3, "label": "Skirt", "path": "E:/mods/Skirt.nif"},
+        ]
+        # Colliding exclusion ("Ear B" is substring of "Ear BH") -> exact include_nifs
+        cfg1 = ProjectConfig()
+        kept1 = apply_part_selection(cfg1, parts, {1})
+        self.assertEqual([p["label"] for p in kept1], ["Ear BH", "Skirt"])
+        self.assertEqual(cfg1.outfit.exclude_nifs, [])
+        self.assertEqual(cfg1.outfit.include_nifs, ["E:/mods/Ear BH.nif", "E:/mods/Skirt.nif"])
+
+        # Non-colliding exclusion -> compact exclude_nifs
+        cfg2 = ProjectConfig()
+        kept2 = apply_part_selection(cfg2, parts, {3})
+        self.assertEqual([p["label"] for p in kept2], ["Ear B", "Ear BH"])
+        self.assertEqual(cfg2.outfit.exclude_nifs, ["Skirt"])
+        self.assertEqual(cfg2.outfit.include_nifs, [])
+
+    def test_gui_discovery_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "b.example.json").write_text("{}", encoding="utf-8")
+            (root / "a.json").write_text("{}", encoding="utf-8")
+            (root / "out_preview_hd2.png").write_bytes(b"png")
+            (root / "out_diag_fit.png").write_bytes(b"png")
+            (root / "other.png").write_bytes(b"png")
+            cfgs = discover_config_files(root)
+            self.assertEqual([p.name for p in cfgs], ["a.json", "b.example.json"])
+            imgs = find_preview_images(root)
+            self.assertEqual([p.name for p in imgs], ["out_preview_hd2.png", "out_diag_fit.png"])
 
 
 if __name__ == "__main__":

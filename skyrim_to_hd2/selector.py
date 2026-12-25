@@ -419,6 +419,39 @@ def scan_outfit_catalog(cfg: ProjectConfig) -> dict[str, Any]:
     }
 
 
+def apply_part_selection(
+    cfg: ProjectConfig,
+    all_parts: list[dict[str, Any]],
+    excluded_indices: set[int],
+) -> list[dict[str, Any]]:
+    """Apply excluded part indices to `cfg.outfit`, avoiding substring collisions automatically.
+
+    When every excluded label is collision-free against the kept parts, stores compact `exclude_nifs`
+    labels; if any excluded label is a substring of a kept part's label or path (e.g. `Ear B` vs
+    `Ear BH`), writes exact absolute paths into `include_nifs` instead so kept parts are never lost.
+    """
+    kept_parts = [p for p in all_parts if p["index"] not in excluded_indices]
+    excl_parts = [p for p in all_parts if p["index"] in excluded_indices]
+
+    has_collision = False
+    for ep in excl_parts:
+        tok = ep["label"].lower()
+        for kp in kept_parts:
+            if tok in kp["label"].lower() or tok in kp["path"].lower():
+                has_collision = True
+                break
+        if has_collision:
+            break
+
+    if has_collision and kept_parts:
+        cfg.outfit.include_nifs = [p["path"] for p in kept_parts]
+        cfg.outfit.exclude_nifs = []
+    else:
+        cfg.outfit.exclude_nifs = [p["label"] for p in excl_parts]
+        cfg.outfit.include_nifs = []
+    return kept_parts
+
+
 def select_outfit_parts_and_colors(cfg: ProjectConfig, ask_toggleable: bool = False) -> list[dict[str, Any]]:
     """Interactively select outfit parts, resolve conflicts, pick global/per-part color or ESP TXST variants."""
     cat = scan_outfit_catalog(cfg)
@@ -436,12 +469,20 @@ def select_outfit_parts_and_colors(cfg: ProjectConfig, ask_toggleable: bool = Fa
             f"| 默认贴图={p['default_diffuse'] or '无':28s} | 变种={vcount}{esp_hint}{conflict_str}"
         )
 
-    # Recommend auto-excluding duplicate-geometry overlays (or keep existing exclude_nifs if already configured)
+    # Recommend auto-excluding duplicate-geometry overlays (or keep existing exclude_nifs / include_nifs)
     cur_exc_low = [x.lower() for x in cfg.outfit.exclude_nifs]
-    existing_excl = [
-        p["index"] for p in parts
-        if any(ex in p["label"].lower() or ex in p["path"].lower() for ex in cur_exc_low)
-    ] if cur_exc_low else []
+    cur_inc_low = [x.lower() for x in cfg.outfit.include_nifs]
+    existing_excl: list[int] = []
+    if cur_exc_low:
+        existing_excl = [
+            p["index"] for p in parts
+            if any(ex in p["label"].lower() or ex in p["path"].lower() for ex in cur_exc_low)
+        ]
+    elif cur_inc_low:
+        existing_excl = [
+            p["index"] for p in parts
+            if not any(inc in p["label"].lower() or inc in p["path"].lower() for inc in cur_inc_low)
+        ]
     default_excl: list[int] = list(existing_excl)
     if not default_excl:
         seen_geom: set[tuple[tuple[str, ...], int]] = set()
@@ -452,21 +493,38 @@ def select_outfit_parts_and_colors(cfg: ProjectConfig, ask_toggleable: bool = Fa
             else:
                 seen_geom.add(sig)
 
+    valid_idxs = {p["index"] for p in parts}
     hint_excl = ",".join(str(x) for x in default_excl)
     excl_mode_label = "当前/推荐排除" if existing_excl else "推荐排除"
-    raw_excl = input(
-        f"\n输入要【排除】的部件编号（逗号分隔，回车使用{excl_mode_label} [{hint_excl or '无'}]；输入 none 全部保留）: "
-    ).strip()
-    if raw_excl.lower() == "none":
-        excluded_idxs: set[int] = set()
-    elif raw_excl == "":
-        excluded_idxs = set(default_excl)
-    else:
-        excluded_idxs = {int(x.strip()) for x in raw_excl.split(",") if x.strip().isdigit()}
+    while True:
+        raw_excl = input(
+            f"\n输入要【排除】的部件编号（逗号分隔，回车使用{excl_mode_label} [{hint_excl or '无'}]；输入 none 全部保留）: "
+        ).strip()
+        if raw_excl.lower() == "none":
+            excluded_idxs: set[int] = set()
+            break
+        if raw_excl == "":
+            excluded_idxs = set(default_excl)
+            break
+        parsed_idxs: set[int] = set()
+        bad_tokens: list[str] = []
+        for tok in raw_excl.split(","):
+            t = tok.strip()
+            if not t:
+                continue
+            if t.isdigit() and int(t) in valid_idxs:
+                parsed_idxs.add(int(t))
+            else:
+                bad_tokens.append(t)
+        if bad_tokens:
+            print(f"  [!] 无法识别或越界的编号: {', '.join(bad_tokens)}（有效范围 1..{len(parts)}），请重新输入。")
+            continue
+        excluded_idxs = parsed_idxs
+        break
 
-    kept_parts = [p for p in parts if p["index"] not in excluded_idxs]
-    cfg.outfit.exclude_nifs = [p["label"] for p in parts if p["index"] in excluded_idxs]
-    cfg.outfit.include_nifs = []
+    kept_parts = apply_part_selection(cfg, parts, excluded_idxs)
+    if cfg.outfit.include_nifs:
+        print("  [提示] 检测到排除部件名与其他保留部件存在子串重叠，已自动切换为精确 include_nifs 路径列表。")
 
     if variants:
         print("\n可用颜色/材质变种：")
