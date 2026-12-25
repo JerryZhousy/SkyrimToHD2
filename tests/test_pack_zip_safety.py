@@ -35,8 +35,9 @@ def test_rejects_path_traversal_members(tmp_path: Path, member: str) -> None:
     with pytest.raises(ValueError) as excinfo:
         _extract_zip(zpath, dest)
 
-    # zipfile normalizes Windows separators to '/' when storing member names.
-    assert member.replace("\\", "/") in str(excinfo.value)
+    # On Windows zipfile normalizes '\\' to '/'; on POSIX it preserves '\\' verbatim.
+    msg = str(excinfo.value)
+    assert member.replace("\\", "/") in msg or repr(member) in msg or member in msg
     assert not (tmp_path / "evil.txt").exists()
     assert not (dest / "evil.txt").exists()
     if dest.exists():
