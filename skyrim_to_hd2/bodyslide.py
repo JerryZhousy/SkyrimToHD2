@@ -1,6 +1,6 @@
 """Pure-Python BodySlide preset & Outfit Studio morph engine (.xml SliderPresets + .osp SliderSets + .osd/.bsd diffs).
 
-Applies BodySlide presets (such as "Vanta Luxe") directly to ShapeData base NIFs for both
+Applies BodySlide presets (such as "Default Curvy 3BA") directly to ShapeData base NIFs for both
 body (3BA / Erin / Hands / Feet) and BodySlide-enabled outfit mods, ensuring 100% matching
 proportions, proper zap triangle removal, UV morphs (e.g., AreolaSize), and recomputed smooth normals.
 """
@@ -93,12 +93,16 @@ def parse_preset_xml(xml_path: Path) -> list[BodySlidePreset]:
     return presets
 
 
+def _repo_configs_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / "configs"
+
+
 def discover_all_presets(vfs: Mo2Vfs) -> dict[str, BodySlidePreset]:
     """Scan repo configs/*.xml and all MO2 VFS search roots for CalienteTools/BodySlide/SliderPresets/*.xml.
     Repo built-in presets and higher-priority MO2 roots win on duplicate preset names.
     """
     found: dict[str, BodySlidePreset] = {}
-    repo_cfg_dir = Path(__file__).resolve().parent.parent / "configs"
+    repo_cfg_dir = _repo_configs_dir()
     if repo_cfg_dir.is_dir():
         for xml_file in sorted(repo_cfg_dir.glob("*.xml")):
             for preset in parse_preset_xml(xml_file):
@@ -118,7 +122,7 @@ def discover_all_presets(vfs: Mo2Vfs) -> dict[str, BodySlidePreset]:
 
 
 def resolve_preset(preset_spec: str, vfs: Mo2Vfs) -> BodySlidePreset | None:
-    """Resolve a BodySlide preset by name (e.g. 'Vanta Luxe') or direct .xml file path."""
+    """Resolve a BodySlide preset by name (e.g. 'Default Curvy 3BA') or direct .xml file path."""
     spec = (preset_spec or "").strip()
     if not spec or spec.lower() in ("none", "off", "false"):
         return None

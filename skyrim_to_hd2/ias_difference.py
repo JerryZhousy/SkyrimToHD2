@@ -17,7 +17,7 @@ rig and skips rendering it. No extra `.rigbin` profile is required.
 
 Reference samples (read-only ground truth) live in
 `HD2ArmorSystem/HD2IntegratedArmorSystem/Runtime/<id>/armor/rig/hd2free_*.difference.ini` and in
-`HD2ModManager/mods/milltina kaihua替换tg-8 物理加差分/*.hd2irpack.zip`.
+existing IAS `*.hd2irpack.zip` difference packs.
 """
 
 from __future__ import annotations

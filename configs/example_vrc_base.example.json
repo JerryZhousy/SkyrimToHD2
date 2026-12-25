@@ -1,0 +1,29 @@
+{
+  "name": "vrc_base_avatar",
+  "output_dir": "out/vrc_bases/my_avatar",
+  "paths": {
+    "hd2_manager_root": "<PATH_TO_HD2_MANAGER>",
+    "hd2_game_data": "<PATH_TO_HD2_DATA>",
+    "blender_exe": "<PATH_TO_BLENDER_EXE>"
+  },
+  "body": {
+    "preset": "vrc_ias_pack",
+    "vrc_fbx": "<PATH_TO_VRC_SOURCE>/MyAvatar.zip",
+    "vrc_mesh_map": {
+      "body": ["<BODY_MESH_NAME>"],
+      "head": ["<HEAD_MESH_NAME>"],
+      "hair": ["<HAIR_MESH_1>", "<HAIR_MESH_2>"]
+    },
+    "vrc_shape_keys": {},
+    "vrc_ias_rig_gender": "female",
+    "vrc_base_only": true,
+    "vrc_base_out_dir": "source/vrc_bases/my_avatar"
+  },
+  "hd2": {
+    "ias_armor": "UF-16",
+    "import_target": "none"
+  },
+  "preview": {
+    "enabled": false
+  }
+}

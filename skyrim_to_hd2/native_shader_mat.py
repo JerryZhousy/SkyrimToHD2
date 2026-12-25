@@ -150,6 +150,8 @@ def _get_d3dcompiler() -> ctypes.WinDLL:
     global _D3DC_DLL
     if _D3DC_DLL is not None:
         return _D3DC_DLL
+    if not hasattr(ctypes, "WinDLL"):
+        raise RuntimeError("d3dcompiler_47.dll is unavailable on non-Windows hosts")
     candidates = [
         "d3dcompiler_47.dll",
         r"C:\Windows\System32\d3dcompiler_47.dll",
@@ -237,6 +239,8 @@ def _get_warp_device() -> ctypes.c_void_p:
     global _WARP_DEVICE
     if _WARP_DEVICE is not None and _WARP_DEVICE.value:
         return _WARP_DEVICE
+    if not hasattr(ctypes, "WinDLL"):
+        raise RuntimeError("d3d11.dll is unavailable on non-Windows hosts")
     d3d11 = ctypes.WinDLL("d3d11.dll")
     dev = ctypes.c_void_p()
     fl = ctypes.c_uint(0)
@@ -688,8 +692,8 @@ def _make_anim_inputs_instr(
     return out
 
 
-# ── Realtime Emissive Animation (breathing pulse + flowing wave) ─────────────
-_EMISSIVE_ANIM_MODES = ("none", "pulse", "wave", "pulse_wave")
+# ── Realtime Emissive Animation (breathing pulse + flowing wave + scanline/flicker/rainbow) ──
+_EMISSIVE_ANIM_MODES = ("none", "pulse", "wave", "pulse_wave", "scanline", "flicker", "rainbow")
 
 
 @dataclass(frozen=True)
@@ -748,6 +752,9 @@ def _build_anim_mod_hlsl_expr(
     `pulse`      : pure radial breathing (`breath * 1.15`)
     `wave`       : flowing UV ripple (`lerp(pulse_min, 1.35, band)`)
     `pulse_wave` : breathing carrier modulated by the flowing ripple
+    `scanline`   : sharp scrolling holographic energy scanline bands
+    `flicker`    : multi-harmonic cyberpunk neon flicker
+    `rainbow`    : scalar envelope (use `_build_anim_rgb_hlsl_expr` for full RGB chromatic cycling)
     """
     mode = anim.normalized_mode()
     if mode == "none":
@@ -767,16 +774,57 @@ def _build_anim_mod_hlsl_expr(
         f"(dot({uv_expr}, float2({dir_x:.6f}, {dir_y:.6f})) * {wave_freq:.6f}"
         f" - {t_expr} * {wave_speed:.6f} * 6.2831853)"
     )
+    if mode == "scanline":
+        sharp = f"pow(0.5 + 0.5 * sin({phase} * 3.0), 6.0)"
+        return f"lerp({pmin:.6f}, 1.45, {sharp})"
+    if mode == "flicker":
+        jitter = (
+            f"saturate(0.58 + 0.24 * sin({t_expr} * {pulse_speed * 2.7:.6f})"
+            f" + 0.22 * sin({t_expr} * {pulse_speed * 8.3:.6f} + {phase} * 0.5)"
+            f" * cos({t_expr} * {pulse_speed * 5.1:.6f}))"
+        )
+        return f"lerp({pmin:.6f}, 1.38, {jitter})"
     band = f"pow(0.5 + 0.5 * cos({phase}), 3.0)"
-    if mode == "wave":
+    if mode in ("wave", "rainbow"):
         return f"lerp({pmin:.6f}, 1.35, {band})"
     return f"({breath} * lerp(0.70, 1.45, {band} * {strength:.6f}))"
 
 
-# ── Parameterized Latex HLSL Exit Shader ─────────────────────────────────────
+def _build_anim_rgb_hlsl_expr(
+    anim: EmissiveAnimParams,
+    t_expr: str = "t",
+    uv_expr: str = "uv",
+) -> tuple[str, bool]:
+    """Return `(hlsl_expr, is_vec3)` for emissive animation modulation.
+
+    Scalar modes return `(scalar_expr, False)` so existing modes keep identical HLSL;
+    `rainbow` returns a `float3` RGB phase-cycling expression `(vec3_expr, True)`.
+    """
+    mode = anim.normalized_mode()
+    if mode != "rainbow":
+        return _build_anim_mod_hlsl_expr(anim, t_expr=t_expr, uv_expr=uv_expr), False
+    pmin = max(0.0, min(1.0, float(anim.pulse_min)))
+    wave_speed = max(1e-4, float(anim.wave_speed))
+    wave_freq = max(0.0, float(anim.wave_freq))
+    dir_x = float(anim.wave_dir[0]) if len(anim.wave_dir) > 0 else 0.25
+    dir_y = float(anim.wave_dir[1]) if len(anim.wave_dir) > 1 else 1.0
+    phase = (
+        f"(dot({uv_expr}, float2({dir_x:.6f}, {dir_y:.6f})) * {wave_freq:.6f}"
+        f" - {t_expr} * {wave_speed:.6f} * 6.2831853)"
+    )
+    rgb = f"(0.5 + 0.5 * cos({phase} + float3(0.0, 2.094395, 4.188790)))"
+    return f"lerp(float3({pmin:.6f}, {pmin:.6f}, {pmin:.6f}), float3(1.35, 1.35, 1.35), {rgb})", True
+
+
+# ── Parameterized Translucent / Special HLSL Exit Shader ─────────────────────
 @dataclass(frozen=True)
 class LatexShaderParams:
-    """Parameters baked into compiled native semi-transparent latex HLSL."""
+    """Parameters baked into compiled native semi-transparent / special HLSL shaders.
+
+    Supports glossy latex/PVC, sheer microfiber stockings/silk/lace, thin-film iridescent
+    laser PVC, crystal/glass, and holographic scanline surfaces on carrier `0x26f45179d9fce2b7`.
+    All newly added optical parameters default to inert values so legacy calls stay byte-identical.
+    """
 
     base_alpha_scale: float = 1.0
     edge_alpha: float = 0.94
@@ -794,12 +842,64 @@ class LatexShaderParams:
     # > 0 turns the material into a depth-writing cutout decal (back lettering / tech decals):
     # alpha below the threshold is discarded and every surviving pixel becomes fully opaque.
     cutout_alpha_threshold: float = 0.0
+    # Thin-film interference (iridescent laser PVC / aurora sheer / prismatic crystal)
+    iridescence_strength: float = 0.0
+    iridescence_thickness: float = 1.6
+    iridescence_shift: float = 0.0
+    # Tinted grazing rim & microfiber velvet/nylon scatter (stockings, silk, velvet, crystal)
+    sheen_color: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    velvet_scatter: float = 0.0
+    # Colored optical transmission tint multiplier on lit radiance (stained crystal / jelly PVC)
+    transmission_tint: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    # Holographic scrolling scanlines along UV0.y (uses `cb0[43].w` time when density > 0)
+    scanline_density: float = 0.0
+    scanline_speed: float = 0.0
+    scanline_contrast: float = 0.55
+    # Optional effective alpha clamp range
+    alpha_min: float = 0.0
+    alpha_max: float = 1.0
+    # Opaque/Cutout Z-write mode (disables alpha blending and enables depth writes on 0x26f45179)
+    opaque_mode: bool = False
+    # Anime lilToon shading extensions (adapted from hd2-material-workshop / lilToon, AGPL-3.0)
+    toon_strength: float = 0.0
+    toon_shadow_border: float = 0.5
+    toon_shadow_blur: float = 0.1
+    toon_shadow_color: tuple[float, float, float] = (0.82, 0.76, 0.85)
+    toon_shadow2_strength: float = 0.0
+    toon_shadow2_border: float = 0.35
+    toon_shadow2_blur: float = 0.15
+    toon_shadow2_color: tuple[float, float, float] = (0.68, 0.62, 0.74)
+    toon_as_unlit: float = 0.0
+    toon_rim_shade_strength: float = 0.0
+    toon_rim_shade_border: float = 0.5
+    toon_rim_shade_blur: float = 0.3
+    toon_rim_shade_color: tuple[float, float, float] = (0.75, 0.70, 0.80)
+    toon_backlight_strength: float = 0.0
+    toon_backlight_border: float = 0.35
+    toon_backlight_color: tuple[float, float, float] = (1.0, 0.96, 0.92)
+    toon_rim_strength: float = 0.0
+    toon_rim_color: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    toon_rim_border: float = 0.85
+    toon_rim_blur: float = 0.25
+    toon_rim_fresnel_power: float = 3.0
+    toon_rim_dir_strength: float = 0.5
+    toon_matcap_strength: float = 0.0
+    toon_matcap_color: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    toon_matcap_blend_mode: int = 1  # 0=replace, 1=add, 2=screen, 3=multiply
+    toon_matcap_power: float = 10.0
 
     def wants_anim_inputs(self) -> bool:
         """True when the compiled helper needs the `em_rgb` + `uv_time` extra inputs."""
         if float(self.cutout_alpha_threshold) > 0.0:
             return True
-        return self.emissive_anim is not None and self.emissive_anim.animated()
+        if float(self.scanline_density) > 0.0:
+            return True
+        if self.emissive_anim is not None:
+            if self.emissive_anim.animated():
+                return True
+            if float(self.emissive_anim.emissive_intensity) > 0.0 and self.emissive_anim.has_emissive_tex:
+                return True
+        return False
 
     def cache_key(self) -> tuple[Any, ...]:
         return (
@@ -816,7 +916,54 @@ class LatexShaderParams:
             bool(self.use_prereq_queues),
             self.emissive_anim.cache_key() if self.emissive_anim is not None else None,
             round(float(self.cutout_alpha_threshold), 4),
+            round(float(self.iridescence_strength), 4),
+            round(float(self.iridescence_thickness), 4),
+            round(float(self.iridescence_shift), 4),
+            tuple(round(float(c), 4) for c in self.sheen_color),
+            round(float(self.velvet_scatter), 4),
+            tuple(round(float(c), 4) for c in self.transmission_tint),
+            round(float(self.scanline_density), 4),
+            round(float(self.scanline_speed), 4),
+            round(float(self.scanline_contrast), 4),
+            round(float(self.alpha_min), 4),
+            round(float(self.alpha_max), 4),
+            bool(self.opaque_mode),
+            round(float(self.toon_strength), 4),
+            round(float(self.toon_shadow_border), 4),
+            round(float(self.toon_shadow_blur), 4),
+            tuple(round(float(c), 4) for c in self.toon_shadow_color),
+            round(float(self.toon_shadow2_strength), 4),
+            round(float(self.toon_shadow2_border), 4),
+            round(float(self.toon_shadow2_blur), 4),
+            tuple(round(float(c), 4) for c in self.toon_shadow2_color),
+            round(float(self.toon_as_unlit), 4),
+            round(float(self.toon_rim_shade_strength), 4),
+            round(float(self.toon_rim_shade_border), 4),
+            round(float(self.toon_rim_shade_blur), 4),
+            tuple(round(float(c), 4) for c in self.toon_rim_shade_color),
+            round(float(self.toon_backlight_strength), 4),
+            round(float(self.toon_backlight_border), 4),
+            tuple(round(float(c), 4) for c in self.toon_backlight_color),
+            round(float(self.toon_rim_strength), 4),
+            tuple(round(float(c), 4) for c in self.toon_rim_color),
+            round(float(self.toon_rim_border), 4),
+            round(float(self.toon_rim_blur), 4),
+            round(float(self.toon_rim_fresnel_power), 4),
+            round(float(self.toon_rim_dir_strength), 4),
+            round(float(self.toon_matcap_strength), 4),
+            tuple(round(float(c), 4) for c in self.toon_matcap_color),
+            int(self.toon_matcap_blend_mode),
+            round(float(self.toon_matcap_power), 4),
         )
+
+
+def _is_unit_rgb(rgb: tuple[float, float, float]) -> bool:
+    return (
+        len(rgb) >= 3
+        and abs(float(rgb[0]) - 1.0) < 1e-4
+        and abs(float(rgb[1]) - 1.0) < 1e-4
+        and abs(float(rgb[2]) - 1.0) < 1e-4
+    )
 
 
 def _build_latex_exit_hlsl(params: LatexShaderParams, has_ndv_direct: bool = False) -> str:
@@ -831,7 +978,7 @@ def _build_latex_exit_hlsl(params: LatexShaderParams, has_ndv_direct: bool = Fal
       v3.xyz = key light direction L
       v4.xyz = key light radiance L_col
     Outputs:
-      o0.xyz = premultiplied radiance (`lit * alpha_or_spec + clearcoat + rim`)
+      o0.xyz = premultiplied radiance (`lit * alpha_or_spec + clearcoat + rim [+ velvet + irid + em]`)
       o0.w   = effective edge-fresnel alpha
 
     When `params.wants_anim_inputs()` is true two extra inputs are appended (filled by the
@@ -861,7 +1008,18 @@ def _build_latex_exit_hlsl(params: LatexShaderParams, has_ndv_direct: bool = Fal
 
     want_anim = params.wants_anim_inputs()
     cutout = max(0.0, min(1.0, float(params.cutout_alpha_threshold)))
+    opaque_mode = bool(params.opaque_mode)
+    toon_str = max(0.0, min(1.0, float(params.toon_strength)))
     anim = params.emissive_anim
+    irid_str = max(0.0, float(params.iridescence_strength))
+    irid_thick = max(0.05, float(params.iridescence_thickness))
+    irid_shift = float(params.iridescence_shift)
+    velvet_sc = max(0.0, float(params.velvet_scatter))
+    sl_dens = max(0.0, float(params.scanline_density))
+    sl_speed = float(params.scanline_speed)
+    sl_contrast = max(0.0, min(0.95, float(params.scanline_contrast)))
+    a_min = max(0.0, min(1.0, float(params.alpha_min)))
+    a_max = max(a_min, min(1.0, float(params.alpha_max)))
 
     extra_params = (
         ",\n    float3 em_rgb : TEXCOORD5,\n    float3 uv_t   : TEXCOORD6"
@@ -872,29 +1030,197 @@ def _build_latex_exit_hlsl(params: LatexShaderParams, has_ndv_direct: bool = Fal
     # (opcode 0x0D is not a declaration opcode and its TEMP operand is rewritten like any other).
     cutout_clip = f"    clip(alpha_tex - {cutout:.6f});\n" if cutout > 0.0 else ""
 
+    tint_stmt = ""
+    if not _is_unit_rgb(params.transmission_tint):
+        tr, tg, tb = (float(params.transmission_tint[0]), float(params.transmission_tint[1]), float(params.transmission_tint[2]))
+        tint_stmt = f"    lit_color *= float3({tr:.6f}, {tg:.6f}, {tb:.6f});\n"
+
+    alpha_clamp_stmt = ""
+    if not opaque_mode and cutout <= 0.0 and (a_min > 1e-5 or a_max < 1.0 - 1e-5):
+        alpha_clamp_stmt = f"    alpha_eff = clamp(alpha_eff, {a_min:.6f}, {a_max:.6f}) * hole_mask;\n"
+
     em_block = ""
     em_add = ""
     em_alpha_lift = ""
-    if anim is not None and anim.animated():
-        mod_expr = _build_anim_mod_hlsl_expr(anim, t_expr="atime", uv_expr="auv")
-        em_src = "em_rgb" if anim.has_emissive_tex else "float3(1.0, 1.0, 1.0)"
+    em_active = anim is not None and (anim.animated() or float(anim.emissive_intensity) > 0.0)
+    if em_active:
+        assert anim is not None
+        mod_expr, is_vec3 = _build_anim_rgb_hlsl_expr(anim, t_expr="atime", uv_expr="auv")
+        em_src = "em_rgb" if (anim.has_emissive_tex and want_anim) else "float3(1.0, 1.0, 1.0)"
         er, eg, eb = (float(anim.emissive_rgb[0]), float(anim.emissive_rgb[1]), float(anim.emissive_rgb[2]))
         ei = max(0.0, float(anim.emissive_intensity))
+        mod_decl = f"    float3 anim_mod = {mod_expr};\n" if is_vec3 else f"    float anim_mod = {mod_expr};\n"
+        uv_t_decl = (
+            f"\n    float2 auv = uv_t.xy;\n    float atime = uv_t.z;\n"
+            if want_anim
+            else "\n    float2 auv = float2(0.0, 0.0);\n    float atime = 0.0;\n"
+        )
         em_block = (
-            f"\n    float2 auv = uv_t.xy;\n"
-            f"    float atime = uv_t.z;\n"
-            f"    float anim_mod = {mod_expr};\n"
+            f"{uv_t_decl}"
+            f"{mod_decl}"
             f"    float3 em_glow = {em_src} * float3({er:.6f}, {eg:.6f}, {eb:.6f})"
             f" * {ei:.6f} * anim_mod * hole_mask;\n"
         )
         # Premultiplied additive glow; never attenuated by the translucent `base_alpha`.
         em_add = "                   + em_glow\n"
-        if cutout <= 0.0:
+        if cutout <= 0.0 and not opaque_mode:
             em_alpha_lift = (
                 "    alpha_eff = max(alpha_eff, saturate(max(em_glow.x, max(em_glow.y, em_glow.z)) * 0.85));\n"
             )
 
-    cutout_alpha = "    alpha_eff = 1.0;\n" if cutout > 0.0 else ""
+    cutout_alpha = "    alpha_eff = 1.0;\n" if (cutout > 0.0 or opaque_mode) else ""
+    hole_expr = "1.0" if opaque_mode else "saturate(alpha_tex * 16.0)"
+
+    sr, sg, sb = (float(params.sheen_color[0]), float(params.sheen_color[1]), float(params.sheen_color[2]))
+    rim_term = (
+        f"float3({sr:.6f}, {sg:.6f}, {sb:.6f}) * rim_s"
+        if not _is_unit_rgb(params.sheen_color)
+        else "float3(rim_s, rim_s, rim_s)"
+    )
+
+    velvet_block = ""
+    velvet_add = ""
+    if velvet_sc > 1e-5:
+        velvet_block = (
+            f"    float3 velvet_col = float3({sr:.6f}, {sg:.6f}, {sb:.6f})"
+            f" * (pow(one_m_ndv, 1.800000) * {velvet_sc:.6f}"
+            f" * (0.20 + 0.80 * saturate(ndh)) * (0.18 + 0.82 * v4.xyz) * hole_mask);\n"
+        )
+        velvet_add = "                   + velvet_col\n"
+
+    irid_block = ""
+    irid_add = ""
+    if irid_str > 1e-5:
+        irid_block = (
+            f"    float irid_phase = 6.2831853 * ({irid_thick:.6f} * one_m_ndv + {irid_shift:.6f});\n"
+            f"    float3 irid_rgb = 0.5 + 0.5 * cos(irid_phase + float3(0.0, 2.094395, 4.188790));\n"
+            f"    float irid_w = (0.18 + 0.82 * f_edge) * (0.35 + 0.65 * coat_ndl) * {irid_str:.6f} * hole_mask;\n"
+            f"    float3 irid_col = irid_rgb * (0.22 + 0.78 * v4.xyz) * irid_w;\n"
+        )
+        irid_add = "                   + irid_col\n"
+
+    toon_block = ""
+    toon_add = ""
+    toon_post = ""
+    if toon_str > 1e-5:
+        sh1_r, sh1_g, sh1_b = (float(c) for c in params.toon_shadow_color)
+        sh1_min = max(0.0, min(1.0, float(params.toon_shadow_border) - float(params.toon_shadow_blur) * 0.5))
+        sh1_max = max(sh1_min + 1e-4, min(1.0, float(params.toon_shadow_border) + float(params.toon_shadow_blur) * 0.5))
+        sh2_str = max(0.0, min(1.0, float(params.toon_shadow2_strength)))
+        sh2_r, sh2_g, sh2_b = (float(c) for c in params.toon_shadow2_color)
+        sh2_min = max(0.0, min(1.0, float(params.toon_shadow2_border) - float(params.toon_shadow2_blur) * 0.5))
+        sh2_max = max(sh2_min + 1e-4, min(1.0, float(params.toon_shadow2_border) + float(params.toon_shadow2_blur) * 0.5))
+        as_unlit = max(0.0, min(1.0, float(params.toon_as_unlit)))
+
+        if has_ndv_direct:
+            t_ndl_code = "    float t_ndl = saturate(v1.x * 0.5 + 0.5);\n    float t_bl_cos = one_m_ndv;\n"
+        else:
+            flip_code = (
+                "    float3 Nn_toon = (dot(Nn, Vn) < 0.0) ? -Nn : Nn;\n"
+                if params.double_sided
+                else "    float3 Nn_toon = Nn;\n"
+            )
+            t_ndl_code = (
+                f"{flip_code}"
+                f"    float t_ndl = saturate(dot(Nn_toon, Ln) * 0.5 + 0.5);\n"
+                f"    float t_bl_cos = saturate(dot(Ln, -Vn) * 0.5 + 0.5);\n"
+            )
+
+        sh2_code = ""
+        if sh2_str > 1e-5:
+            sh2_code = (
+                f"    float t_w2 = smoothstep({sh2_min:.6f}, {sh2_max:.6f}, t_ndl);\n"
+                f"    lit_toon = lerp(lit_toon, lerp(lit_toon * float3({sh2_r:.6f}, {sh2_g:.6f}, {sh2_b:.6f}), lit_toon, t_w2), {sh2_str:.6f});\n"
+            )
+
+        rs_str = max(0.0, min(1.0, float(params.toon_rim_shade_strength)))
+        rs_code = ""
+        if rs_str > 1e-5:
+            rs_r, rs_g, rs_b = (float(c) for c in params.toon_rim_shade_color)
+            rs_min = max(0.0, min(1.0, float(params.toon_rim_shade_border) - float(params.toon_rim_shade_blur) * 0.5))
+            rs_max = max(rs_min + 1e-4, min(1.0, float(params.toon_rim_shade_border) + float(params.toon_rim_shade_blur) * 0.5))
+            rs_code = (
+                f"    float t_rsw = smoothstep({rs_min:.6f}, {rs_max:.6f}, ndv);\n"
+                f"    lit_toon *= lerp(float3({rs_r:.6f}, {rs_g:.6f}, {rs_b:.6f}), float3(1.0, 1.0, 1.0), lerp(1.0, t_rsw, {rs_str:.6f}));\n"
+            )
+
+        unlit_code = ""
+        if as_unlit > 1e-5:
+            unlit_code = (
+                f"    lit_toon = max(lit_toon, lit_color * {0.35 + 0.65 * as_unlit:.6f} + float3(0.035, 0.035, 0.04) * {as_unlit:.6f});\n"
+            )
+
+        bl_str = max(0.0, min(2.0, float(params.toon_backlight_strength)))
+        bl_code = ""
+        bl_add_var = False
+        if bl_str > 1e-5:
+            bl_r, bl_g, bl_b = (float(c) for c in params.toon_backlight_color)
+            bl_b_min = max(0.0, min(1.0, float(params.toon_backlight_border) - 0.18))
+            bl_b_max = max(bl_b_min + 1e-4, min(1.0, float(params.toon_backlight_border) + 0.18))
+            bl_code = (
+                f"    float t_blw = smoothstep({bl_b_min:.6f}, {bl_b_max:.6f}, t_bl_cos) * one_m_ndv;\n"
+                f"    float3 toon_bl = float3({bl_r:.6f}, {bl_g:.6f}, {bl_b:.6f}) * (v4.xyz * (t_blw * {bl_str:.6f} * 0.65 * hole_mask));\n"
+            )
+            bl_add_var = True
+
+        rm_str = max(0.0, min(2.0, float(params.toon_rim_strength)))
+        rm_code = ""
+        rm_add_var = False
+        if rm_str > 1e-5:
+            rm_r, rm_g, rm_b = (float(c) for c in params.toon_rim_color)
+            rm_min = max(0.0, min(1.0, float(params.toon_rim_border) - float(params.toon_rim_blur) * 0.5))
+            rm_max = max(rm_min + 1e-4, min(1.0, float(params.toon_rim_border) + float(params.toon_rim_blur) * 0.5))
+            rm_pow = max(0.25, float(params.toon_rim_fresnel_power))
+            rm_dstr = max(0.0, min(1.0, float(params.toon_rim_dir_strength)))
+            rm_code = (
+                f"    float t_rf = pow(one_m_ndv, {rm_pow:.6f}) * ({1.0 - rm_dstr:.6f} + {rm_dstr:.6f} * t_ndl);\n"
+                f"    float t_rw = smoothstep({rm_min:.6f}, {rm_max:.6f}, t_rf);\n"
+                f"    float3 toon_rm = float3({rm_r:.6f}, {rm_g:.6f}, {rm_b:.6f}) * (t_rw * {rm_str:.6f} * 0.45 * (0.25 + 0.75 * saturate(lum)) * hole_mask);\n"
+            )
+            rm_add_var = True
+
+        mc_str = max(0.0, min(2.0, float(params.toon_matcap_strength)))
+        mc_code = ""
+        if mc_str > 1e-5:
+            mc_r, mc_g, mc_b = (float(c) for c in params.toon_matcap_color)
+            mc_pow = max(1.0, float(params.toon_matcap_power))
+            mc_mode = int(params.toon_matcap_blend_mode)
+            mc_base = (
+                f"    float t_mcv = pow(saturate(ndh), {mc_pow:.6f}) * (0.35 + 0.65 * ndv) * hole_mask;\n"
+                f"    float3 toon_mc = float3({mc_r:.6f}, {mc_g:.6f}, {mc_b:.6f}) * (t_mcv * {mc_str:.6f} * (0.30 + 0.70 * saturate(lum)));\n"
+            )
+            if mc_mode == 0:
+                toon_post = f"{mc_base}    out_rgb = lerp(out_rgb, toon_mc, saturate({mc_str:.6f} * t_mcv));\n"
+            elif mc_mode == 2:
+                toon_post = f"{mc_base}    out_rgb = 1.0 - (1.0 - saturate(out_rgb)) * (1.0 - saturate(toon_mc));\n"
+            elif mc_mode == 3:
+                toon_post = f"{mc_base}    out_rgb *= lerp(float3(1.0, 1.0, 1.0), float3({mc_r:.6f}, {mc_g:.6f}, {mc_b:.6f}), saturate({mc_str:.6f} * t_mcv));\n"
+            else:
+                mc_code = mc_base
+                toon_add += "                   + toon_mc\n"
+
+        if bl_add_var:
+            toon_add = "                   + toon_bl\n" + toon_add
+        if rm_add_var:
+            toon_add = "                   + toon_rm\n" + toon_add
+
+        toon_block = (
+            f"{t_ndl_code}"
+            f"    float t_w1 = smoothstep({sh1_min:.6f}, {sh1_max:.6f}, t_ndl);\n"
+            f"    float3 lit_toon = lerp(lit_color * float3({sh1_r:.6f}, {sh1_g:.6f}, {sh1_b:.6f}), lit_color, t_w1);\n"
+            f"{sh2_code}{rs_code}{unlit_code}"
+            f"    lit_color = lerp(lit_color, lit_toon, {toon_str:.6f});\n"
+            f"{bl_code}{rm_code}{mc_code}"
+        )
+
+    scanline_block = ""
+    if sl_dens > 1e-5:
+        scanline_block = (
+            f"    float sl_wave = 0.5 + 0.5 * sin(6.2831853 * (uv_t.y * {sl_dens:.6f} - uv_t.z * {sl_speed:.6f}));\n"
+            f"    float sl_mod = lerp({1.0 - sl_contrast:.6f}, 1.0, sl_wave);\n"
+            f"    out_rgb *= sl_mod;\n"
+            f"    alpha_eff *= lerp(0.65, 1.0, sl_mod);\n"
+        )
 
     return f"""
 struct PSIn {{
@@ -913,8 +1239,8 @@ float4 main(
     float3 v4 : TEXCOORD4{extra_params}
 ) : SV_TARGET {{
     float3 lit_color = max(lit_alpha.xyz, float3(0.0, 0.0, 0.0));
-    float alpha_tex = saturate(lit_alpha.w);
-    float hole_mask = saturate(alpha_tex * 16.0);
+{tint_stmt}    float alpha_tex = saturate(lit_alpha.w);
+    float hole_mask = {hole_expr};
 {cutout_clip}
     float3 Nn = (dot(v1, v1) > 1e-6) ? normalize(v1) : float3(0.0, 0.0, 1.0);
     float3 Vn = (dot(v2, v2) > 1e-6) ? normalize(v2) : float3(0.0, 0.0, 1.0);
@@ -926,7 +1252,7 @@ float4 main(
     float edge_a = saturate({max(0.0, min(1.0, params.edge_alpha)):.6f});
     float alpha_eff = lerp(alpha_base, max(alpha_base, edge_a), saturate(f_edge * {max(0.0, params.fresnel_strength):.6f}));
     alpha_eff *= hole_mask;
-{cutout_alpha}{em_block}{em_alpha_lift}
+{alpha_clamp_stmt}{cutout_alpha}{em_block}{em_alpha_lift}
     float lum = dot(lit_color, float3(0.2126, 0.7152, 0.0722));
     {coat_expr}
     float r2 = max(0.012, {max(0.04, min(0.95, params.clearcoat_roughness)):.6f} * {max(0.04, min(0.95, params.clearcoat_roughness)):.6f});
@@ -938,12 +1264,12 @@ float4 main(
 
     float rim_s = pow(one_m_ndv, {max(0.25, params.rim_power):.6f}) * {max(0.0, params.rim_boost):.6f} * (0.015 + 0.985 * clamp(lum, 0.0, 1.50)) * hole_mask;
     float spec_preserve = saturate((lum - 0.38) * 1.35) * {max(0.0, min(1.0, params.specular_preserve)):.6f};
-
+{toon_block}{velvet_block}{irid_block}
     float3 out_rgb = lit_color * lerp(alpha_eff, 1.0, spec_preserve)
                    + coat_spec
-                   + float3(rim_s, rim_s, rim_s)
-{em_add}                   ;
-    out_rgb *= hole_mask;
+                   + {rim_term}
+{toon_add}{velvet_add}{irid_add}{em_add}                   ;
+{toon_post}{scanline_block}    out_rgb *= hole_mask;
     out_rgb = clamp(out_rgb, float3(0.0, 0.0, 0.0), float3(65504.0, 65504.0, 65504.0));
     return float4(out_rgb, alpha_eff);
 }}
@@ -2011,78 +2337,6 @@ def _isolate_carrier_gpu_identity(out: bytearray, prog_off: int, material_id: in
                 struct.pack_into("<I", out, p, tech_remap[old_tid])
 
 
-def patch_carrier_toc_and_gpu(
-    carrier_toc: bytes,
-    carrier_gpu: bytes,
-    tex_ids: dict[int, int],
-    params: LatexShaderParams,
-    material_id: int | None = None,
-) -> tuple[bytes, bytes]:
-    """Patch `0x26f45179d9fce2b7` TOC texture slots + GPU pass queues, blend/depth states, and PS shaders.
-
-    Rebuilds all GPU program blocks using Stingray's exact `align4`/`align8` cursor layout
-    so modified DXBC payloads never misalign stage markers or subsequent block headers.
-
-    `tex_ids` maps slot index (`0..5`) -> 64-bit HD2 texture `FileID`:
-      - 0: Albedo (`0xe67ac0c7`)
-      - 1: RMO (`0xfe1b13e1`)
-      - 2: Normal/NAR (`0x6daf643a`)
-      - 3: Emissive (`0xd9a8ed0b`)
-      - 4: Aux/Detail (`0x89bbcec2`, optional)
-      - 5: Alpha (`0x2738ffea`)
-    """
-    prog_off, table_off, blocks, _tail = _parse_and_verify_gpu_blocks(carrier_gpu)
-    if len(blocks) < 36:
-        raise ValueError(f"Expected >=36 shader block groups in carrier GPU, got {len(blocks)}")
-
-    # 1. Re-route pass queue hashes in `gpu_prefix` (`m64hi`)
-    w_q = QUEUE_WORLD_PREREQ if params.use_prereq_queues else QUEUE_WORLD_FALLBACK
-    u_q = QUEUE_UI_PREREQ if params.use_prereq_queues else QUEUE_UI_FALLBACK
-    t_q = QUEUE_THUMB_PREREQ if params.use_prereq_queues else QUEUE_THUMB_FALLBACK
-
-    route_map = [
-        (pass_hash32("hdr_transparent"), pass_hash32(w_q)),
-        (pass_hash32("ui_3d_pre"), pass_hash32(u_q)),
-        (pass_hash32("thumbnail_ui_3d_pre"), pass_hash32(t_q)),
-    ]
-
-    out = bytearray(carrier_gpu[: table_off + len(blocks) * 16])
-    for old_h, new_h in route_map:
-        old_b = struct.pack("<I", old_h)
-        new_b = struct.pack("<I", new_h)
-        idx = 48
-        while idx <= prog_off - 4:
-            hit = out.find(old_b, idx, prog_off)
-            if hit < 0:
-                break
-            if (hit & 3) == 0:
-                out[hit : hit + 4] = new_b
-            idx = hit + 4
-
-    # 2. Patch states + PS DXBCs per target program and re-emit with exact alignment
-
-    desired_states = {
-        1: 1 if params.double_sided else 3,  # D3D11 CullMode: 1=NONE, 3=BACK (state 10 is DepthEnable!)
-        10: 1,   # DepthEnable = TRUE
-        11: 1 if float(params.cutout_alpha_threshold) > 0.0 else 0,  # Cutout decals write depth to occlude inner PVC layers
-        13: 0,   # StencilEnable = FALSE (disable WBOIT GBuffer 0x78 EQUAL stencil for single-RT)
-        14: 255, # StencilReadMask = 0xFF
-        15: 255, # StencilWriteMask = 0xFF
-        18: 1,   # FrontFace.StencilFunc = NEVER (matches vanilla single-RT UI3D/Thumb)
-        24: 1,   # Single-RT pass flag (matches UI3D/Thumb, clears WBOIT 0)
-        29: 0,   # IndependentBlendEnable = FALSE (single-RT)
-        30: 1,   # RT0.BlendEnable = TRUE
-        31: 0,   # RT1.BlendEnable = FALSE (disable WBOIT RT1)
-        32: 0,   # RT2.BlendEnable = FALSE (disable WBOIT RT2)
-        38: 2,   # RT0.SrcBlend = ONE (premultiplied!)
-        46: 6,   # RT0.DestBlend = INV_SRC_ALPHA
-        54: 1,   # RT0.BlendOp = ADD
-        70: 2,   # RT0.SrcBlendAlpha = ONE
-        78: 6,   # RT0.DestBlendAlpha = INV_SRC_ALPHA
-        86: 1,   # RT0.BlendOpAlpha = ADD
-        94: 15,  # WriteMask = RGBA
-    }
-
 def _patch_carrier_toc_slots(
     new_toc: bytearray,
     tex_ids: dict[int, int],
@@ -2231,14 +2485,14 @@ def patch_carrier_toc_and_gpu(
     desired_states = {
         1: 1 if params.double_sided else 3,  # D3D11 CullMode: 1=NONE, 3=BACK (state 10 is DepthEnable!)
         10: 1,   # DepthEnable = TRUE
-        11: 1 if float(params.cutout_alpha_threshold) > 0.0 else 0,  # Cutout decals write depth to occlude inner PVC layers
+        11: 1 if (float(params.cutout_alpha_threshold) > 0.0 or params.opaque_mode) else 0,  # DepthWrite TRUE for cutout/opaque
         13: 0,   # StencilEnable = FALSE (disable WBOIT GBuffer 0x78 EQUAL stencil for single-RT)
         14: 255, # StencilReadMask = 0xFF
         15: 255, # StencilWriteMask = 0xFF
         18: 1,   # FrontFace.StencilFunc = NEVER (matches vanilla single-RT UI3D/Thumb)
         24: 1,   # Single-RT pass flag (matches UI3D/Thumb, clears WBOIT 0)
         29: 0,   # IndependentBlendEnable = FALSE (single-RT)
-        30: 1,   # RT0.BlendEnable = TRUE
+        30: 0 if params.opaque_mode else 1,   # RT0.BlendEnable = FALSE for opaque/cutout, TRUE for translucent
         31: 0,   # RT1.BlendEnable = FALSE (disable WBOIT RT1)
         32: 0,   # RT2.BlendEnable = FALSE (disable WBOIT RT2)
         38: 2,   # RT0.SrcBlend = ONE (premultiplied!)
@@ -2283,16 +2537,17 @@ _SPLICED_OPAQUE_PS_CACHE: dict[tuple[bytes, str, tuple[Any, ...]], bytes] = {}
 
 def _build_opaque_anim_emissive_hlsl(params: EmissiveAnimParams) -> str:
     """Compile animated glowing emissive helper for `0x8798da02f15ceb89` (World + UI/Thumb)."""
-    mod_expr = _build_anim_mod_hlsl_expr(params, t_expr="uv_t.z", uv_expr="uv_t.xy")
+    mod_expr, is_vec3 = _build_anim_rgb_hlsl_expr(params, t_expr="uv_t.z", uv_expr="uv_t.xy")
     em_src = "em_rgb" if params.has_emissive_tex else "float3(1.0, 1.0, 1.0)"
     er, eg, eb = (float(params.emissive_rgb[0]), float(params.emissive_rgb[1]), float(params.emissive_rgb[2]))
     ei = max(0.0, float(params.emissive_intensity))
+    mod_decl = f"    float3 anim_mod = {mod_expr};" if is_vec3 else f"    float anim_mod = {mod_expr};"
     return f"""
 float4 main(
     float3 uv_t   : TEXCOORD0,
     float3 em_rgb : TEXCOORD1
 ) : SV_TARGET {{
-    float anim_mod = {mod_expr};
+{mod_decl}
     float3 glow = {em_src} * float3({er:.6f}, {eg:.6f}, {eb:.6f}) * {ei:.6f} * anim_mod;
     glow = clamp(glow, float3(0.0, 0.0, 0.0), float3(65504.0, 65504.0, 65504.0));
     return float4(glow, 1.0);

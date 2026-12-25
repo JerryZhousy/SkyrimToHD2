@@ -131,7 +131,7 @@ def _esp_variants_for_part(part_label: str, part_path_or_rel: str, all_esp: list
     matched: list[EspOutfitVariant] = []
     for ev in all_esp:
         ev_key = ev.model_stem_key
-        ev_stem = _strip_nif_weight(Path(ev.model_rel).name)
+        ev_stem = _strip_nif_weight(Path(ev.model_rel.replace("\\", "/")).name)
         if part_key and ev_key and (part_key.endswith(ev_key) or ev_key.endswith(part_key)):
             matched.append(ev)
         elif part_stem and ev_stem and part_stem == ev_stem:
@@ -148,7 +148,7 @@ def _esp_variant_token(ev: EspOutfitVariant, all_for_part: list[EspOutfitVariant
             if tok:
                 return tok
     if ev.preview_diffuse:
-        p = Path(ev.preview_diffuse)
+        p = Path(ev.preview_diffuse.replace("\\", "/"))
         stem = _DIFFUSE_SUFFIX_RE.sub("", p.stem)
         parent_name = p.parent.name
         if parent_name and parent_name.isdigit():

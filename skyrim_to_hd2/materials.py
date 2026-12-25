@@ -29,6 +29,13 @@ except ImportError:
     _imagecodecs = None
 
 from .config import MaterialConfig, ProjectConfig
+from .material_presets import (
+    MaterialPreset,
+    get_outfit_material_profile,
+    liltoon_profile_to_shader_params,
+    resolve_effective_material_preset,
+    resolve_effective_param_overrides,
+)
 from .mo2 import Mo2Vfs
 from .native_shader_mat import (
     EmissiveAnimParams,
@@ -1218,6 +1225,84 @@ class MaterialCompiler:
         )
         norm_path_resolved = self.vfs.resolve(norm_rel) if norm_rel else None
         glow_path_resolved = self.vfs.resolve(sh.glow_or_sk_path) if sh.glow_or_sk_path else None
+        env_mask_rel = sh.env_mask_or_specular_path or ""
+        low_env_mask = env_mask_rel.lower()
+        if any(k in low_env_mask for k in ("cubemap", "_e.dds", "cube_")):
+            env_mask_rel = ""
+        env_mask_path_resolved = self.vfs.resolve(env_mask_rel) if env_mask_rel else None
+
+        provisional_mat_name = f"{role_prefix}_{shape.name}"
+        profile_name_cfg = str(getattr(mcfg, "material_profile", "") or "").strip()
+        active_profile = get_outfit_material_profile(profile_name_cfg) if profile_name_cfg else None
+        eff_zero_prereq = bool(
+            getattr(mcfg, "zero_prereq_presets", False)
+            or (active_profile is not None and active_profile.zero_prereq)
+        )
+        eff_emissive_anim_mode = str(mcfg.emissive_anim_mode or "pulse_wave")
+        if (
+            active_profile is not None
+            and active_profile.emissive_anim_mode
+            and eff_emissive_anim_mode == "pulse_wave"
+        ):
+            eff_emissive_anim_mode = active_profile.emissive_anim_mode
+        mcfg_eff = (
+            replace(mcfg, emissive_anim_mode=eff_emissive_anim_mode)
+            if eff_emissive_anim_mode != mcfg.emissive_anim_mode
+            else mcfg
+        )
+
+        auto_preset_enabled = bool(getattr(mcfg, "auto_material_presets", False))
+        is_translucent_net_early = shape.name.endswith("__net") or any(
+            isinstance(ov, dict) and ov.get("kind") == "translucent_net" for ov in (sh.emissive_overlays or [])
+        )
+        # Alpha-cutout detection for material-preset gating must follow the *texture*, not the raw
+        # `SLSF1_Alpha_Test` flag: most SSE outfits leave that flag set on fully opaque cloth, and
+        # treating it as a cutout decal silently no-ops curated `material_profile` upgrades
+        # (Dark Rebel: 17/17 shapes blocked). `wants_alpha` already encodes "the diffuse really has
+        # transparent pixels", which is the same condition that drives the alphaclip material path.
+        is_cutout_decal_early = bool(wants_alpha)
+        is_cont_translucent_early = bool(
+            sh.has_alpha_blend
+            and not sh.has_alpha_test
+            and not wants_alpha
+            and not is_special_alpha
+            and not is_translucent_net_early
+            and samp_min_a < 245
+            and samp_p50_a <= 225.0
+        )
+        resolved_preset_dedup, resolved_preset_source_dedup = resolve_effective_material_preset(
+            shape_name=shape.name,
+            material_name=provisional_mat_name,
+            diffuse_path=sh.diffuse_path,
+            source_nif=shape.source_nif,
+            explicit_presets=getattr(mcfg, "material_presets", None),
+            profile_name=active_profile.name if active_profile is not None else "",
+            auto_presets=auto_preset_enabled,
+            zero_prereq=eff_zero_prereq,
+            is_translucent=is_cont_translucent_early,
+            is_translucent_net=is_translucent_net_early,
+            is_cutout_decal=is_cutout_decal_early,
+            is_face=is_face,
+            shader_type=int(sh.shader_type),
+            flags1=int(sh.flags1),
+            flags2=int(sh.flags2),
+            glossiness=float(sh.glossiness),
+            specular_strength=float(sh.specular_strength),
+            has_env_mask=env_mask_path_resolved is not None,
+            has_emissive=bool(sh.emissive_mult > 0.0 or glow_path_resolved is not None or sh.emissive_overlays),
+        )
+        preset_param_overrides = resolve_effective_param_overrides(
+            profile_name=active_profile.name if active_profile is not None else "",
+            user_param_overrides=getattr(mcfg, "material_preset_params", None),
+            shape_name=shape.name,
+            material_name=provisional_mat_name,
+            diffuse_path=sh.diffuse_path,
+            source_nif=shape.source_nif,
+            preset_name=resolved_preset_dedup.name if resolved_preset_dedup is not None else "",
+        )
+        preset_params_key = tuple(
+            (str(k), repr(v)) for k, v in sorted(preset_param_overrides.items())
+        )
         overlays_key = tuple(
             (
                 str(ov.get("diffuse_path") or "").lower(),
@@ -1229,11 +1314,21 @@ class MaterialCompiler:
             )
             for ov in sh.emissive_overlays
         )
+        liltoon_key = (
+            tuple((str(k), repr(v)) for k, v in sorted(sh.liltoon_props.items()))
+            if isinstance(getattr(sh, "liltoon_props", None), dict)
+            else None
+        )
         dedup_key = (
             str(diff_path.resolve()).lower() if diff_path else None,
             str(norm_path_resolved.resolve()).lower() if norm_path_resolved else None,
             str(glow_path_resolved.resolve()).lower() if glow_path_resolved else None,
+            str(env_mask_path_resolved.resolve()).lower() if env_mask_path_resolved else None,
             sh.shader_type,
+            int(sh.flags1),
+            int(sh.flags2),
+            round(float(sh.glossiness), 1),
+            round(float(sh.specular_strength), 2),
             bool(sh.has_alpha_test),
             bool(sh.has_alpha_blend),
             int(sh.alpha_threshold),
@@ -1258,7 +1353,15 @@ class MaterialCompiler:
             round(float(samp_rgb_std), 2),
             round(float(sh.emissive_mult), 3),
             tuple(round(float(c), 3) for c in sh.emissive_color),
+            active_profile.name if active_profile is not None else "",
+            eff_zero_prereq,
+            eff_emissive_anim_mode,
+            resolved_preset_dedup.name if resolved_preset_dedup is not None else None,
+            resolved_preset_source_dedup,
+            auto_preset_enabled,
+            preset_params_key,
             overlays_key,
+            liltoon_key,
             dedup_extra,
         )
         # Never dedup MSN-to-TSN face meshes because per-shape vertex normals bake into TSN
@@ -1357,9 +1460,10 @@ class MaterialCompiler:
         glow_rgba_for_native: np.ndarray | None = None
         glow_is_precolored: bool = False
         low_glow = (sh.glow_or_sk_path or "").lower()
+        has_liltoon_props = isinstance(getattr(sh, "liltoon_props", None), dict)
+        allow_glow_for_mat = not is_eye_shape and (not wants_alpha or has_liltoon_props)
         if (
-            not is_eye_shape
-            and not wants_alpha
+            allow_glow_for_mat
             and sh.emissive_mult > 0.25
             and sh.glow_or_sk_path
             and not any(k in low_glow for k in ("_sk.", "envmask", "environmentmask", "cubemap"))
@@ -1388,8 +1492,7 @@ class MaterialCompiler:
                 except Exception:
                     pass
         elif (
-            not is_eye_shape
-            and not wants_alpha
+            allow_glow_for_mat
             and sh.emissive_mult > 0.25
             and max(sh.emissive_color) > 0.15
             and not sh.glow_or_sk_path
@@ -1443,7 +1546,12 @@ class MaterialCompiler:
             mcfg.latex_shapes
             and any(pat.strip().lower() in shape_low or pat.strip().lower() in mat_low for pat in mcfg.latex_shapes if pat.strip())
         )
-        can_native_latex = bool(mcfg.native_translucent_latex and not is_face and sh.shader_type != 5)
+        can_native_latex = bool(
+            mcfg.native_translucent_latex
+            and not eff_zero_prereq
+            and not is_face
+            and sh.shader_type != 5
+        )
         is_continuous_translucent = bool(
             sh.has_alpha_blend
             and not sh.has_alpha_test
@@ -1454,7 +1562,337 @@ class MaterialCompiler:
             and samp_p50_a <= 225.0
         )
 
-        if can_native_latex and is_sheer_weave_cup:
+        # Resolve curated material preset (explicit `material_presets` > `material_profile` > `auto_material_presets`)
+        active_preset, active_preset_source = resolve_effective_material_preset(
+            shape_name=shape.name,
+            material_name=mat_name,
+            diffuse_path=sh.diffuse_path,
+            source_nif=shape.source_nif,
+            explicit_presets=getattr(mcfg, "material_presets", None),
+            profile_name=active_profile.name if active_profile is not None else "",
+            auto_presets=auto_preset_enabled,
+            zero_prereq=eff_zero_prereq,
+            is_translucent=is_continuous_translucent,
+            is_translucent_net=is_translucent_net,
+            is_cutout_decal=bool(wants_alpha),
+            is_face=is_face,
+            shader_type=int(sh.shader_type),
+            flags1=int(sh.flags1),
+            flags2=int(sh.flags2),
+            glossiness=float(sh.glossiness),
+            specular_strength=float(sh.specular_strength),
+            has_env_mask=env_mask_path_resolved is not None,
+            has_emissive=emissive_intensity_out > 0.0,
+        )
+        preset_param_overrides = resolve_effective_param_overrides(
+            profile_name=active_profile.name if active_profile is not None else "",
+            user_param_overrides=getattr(mcfg, "material_preset_params", None),
+            shape_name=shape.name,
+            material_name=mat_name,
+            diffuse_path=sh.diffuse_path,
+            source_nif=shape.source_nif,
+            preset_name=active_preset.name if active_preset is not None else "",
+        )
+
+        def _load_spec_mask_u8(target_w: int, target_h: int) -> np.ndarray | None:
+            """Extract per-pixel Skyrim specular/env mask from `_m`/`_s` or `_n.dds` alpha."""
+            if env_mask_path_resolved is not None:
+                try:
+                    m_rgba = self.decoder.decode(env_mask_path_resolved, linear=True)
+                    m_gray = (
+                        0.299 * m_rgba[:, :, 0].astype(np.float32)
+                        + 0.587 * m_rgba[:, :, 1].astype(np.float32)
+                        + 0.114 * m_rgba[:, :, 2].astype(np.float32)
+                    )
+                    m_u8 = np.clip(np.round(m_gray), 0, 255).astype(np.uint8)
+                    if (m_u8.shape[1], m_u8.shape[0]) != (target_w, target_h):
+                        m_u8 = np.array(
+                            Image.fromarray(m_u8, mode="L").resize((target_w, target_h), Image.Resampling.LANCZOS),
+                            dtype=np.uint8,
+                        )
+                    return m_u8
+                except Exception:
+                    pass
+            if norm_path_resolved is not None and not is_msn:
+                try:
+                    n_raw = self.decoder.decode(norm_path_resolved, linear=True)
+                    na = n_raw[:, :, 3]
+                    if float(na.std()) > 4.0:
+                        if (na.shape[1], na.shape[0]) != (target_w, target_h):
+                            na = np.array(
+                                Image.fromarray(na, mode="L").resize((target_w, target_h), Image.Resampling.LANCZOS),
+                                dtype=np.uint8,
+                            )
+                        return na
+                except Exception:
+                    pass
+            return None
+
+        preset_params: dict[str, object] = (
+            {**active_preset.shader_defaults, **preset_param_overrides}
+            if active_preset is not None
+            else {}
+        )
+        preset_wants_native_latex = bool(
+            active_preset is not None
+            and active_preset.kind == "native_latex"
+            and not eff_zero_prereq
+            and (active_preset_source == "explicit" or can_native_latex or active_preset.name.startswith("liltoon_"))
+        )
+        liltoon_spec_raw = getattr(sh, "liltoon_props", None)
+
+        if isinstance(liltoon_spec_raw, dict) and active_preset_source != "explicit":
+            lt_plan = liltoon_profile_to_shader_params(
+                liltoon_spec_raw,
+                zero_prereq=bool(eff_zero_prereq or not mcfg.native_translucent_latex),
+            )
+            lt_kind = str(lt_plan.get("kind") or "native_latex")
+            if lt_kind == "native_latex":
+                sd: dict[str, object] = dict(lt_plan.get("shader_defaults") or {})
+                if preset_param_overrides:
+                    sd.update(preset_param_overrides)
+                is_opaque_lt = bool(sd.get("opaque_mode", True))
+                cutout_thr_lt = float(sd.get("cutout_alpha_threshold", 0.0))
+
+                t_cap = min(mcfg.max_texture_size, 2048)
+                th, tw = diff_rgba.shape[:2]
+                tw2, th2 = _pow2_fit(tw, th, t_cap)
+                alb_res = (
+                    np.array(
+                        Image.fromarray(diff_rgba, mode="RGBA").resize((tw2, th2), Image.Resampling.LANCZOS),
+                        dtype=np.uint8,
+                    )
+                    if (tw2, th2) != (tw, th)
+                    else diff_rgba.copy()
+                )
+                ah, aw = orig_alpha_u8.shape[:2]
+                if (aw, ah) != (tw2, th2):
+                    a_res = np.array(
+                        Image.fromarray(orig_alpha_u8, mode="L").resize((tw2, th2), Image.Resampling.LANCZOS),
+                        dtype=np.uint8,
+                    )
+                else:
+                    a_res = orig_alpha_u8.copy()
+
+                if cutout_thr_lt > 0.0:
+                    thr_u8 = int(np.clip(round(cutout_thr_lt * 255.0), 8, 250))
+                    vis_m = a_res >= thr_u8
+                    alb_res[:, :, :3] = _dilate_visible_rgb(alb_res[:, :, :3], vis_m, passes=3)
+                alb_res[:, :, 3] = 255
+
+                if is_opaque_lt and cutout_thr_lt <= 0.0:
+                    alpha_rgba = np.full((64, 64, 4), [255, 255, 255, 255], dtype=np.uint8)
+                else:
+                    if not is_opaque_lt and samp_min_a >= 245:
+                        def_a = int(np.clip(int(sd.get("alpha_default_u8", 200)), 16, 255))
+                        a_out = np.full((th2, tw2), def_a, dtype=np.uint8)
+                    else:
+                        a_out = a_res
+                    alpha_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
+                    alpha_rgba[:, :, 0] = a_out
+                    alpha_rgba[:, :, 1] = a_out
+                    alpha_rgba[:, :, 2] = a_out
+                    alpha_rgba[:, :, 3] = a_out
+
+                if norm_clean_for_translucent is not None:
+                    nh, nw = norm_clean_for_translucent.shape[:2]
+                    ntw, nth = _pow2_fit(nw, nh, min(mcfg.max_texture_size, 1024))
+                    n_res = (
+                        np.array(
+                            Image.fromarray(norm_clean_for_translucent, mode="RGBA").resize((ntw, nth), Image.Resampling.LANCZOS),
+                            dtype=np.uint8,
+                        )
+                        if (ntw, nth) != (nw, nh)
+                        else norm_clean_for_translucent.copy()
+                    )
+                    n_res[:, :, 3] = 255
+                else:
+                    n_res = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
+
+                rmo_r = int(np.clip(int(sd.get("rmo_roughness_u8", 180)), 8, 248))
+                rmo_m = int(np.clip(int(sd.get("rmo_metallic_u8", 0)), 0, 255))
+                rmo_rgba = np.full((64, 64, 4), [rmo_r, rmo_m, 255, 0], dtype=np.uint8)
+
+                em_int_lt = float(sd.get("emissive_intensity", 0.0))
+                em_rgb_lt = _rgb3(sd.get("emissive_rgb"), (1.0, 1.0, 1.0))
+                latex_em_lt: EmissiveAnimParams | None = None
+                if glow_rgba_for_native is not None:
+                    gh, gw = glow_rgba_for_native.shape[:2]
+                    gtw, gth = _pow2_fit(gw, gh, 1024)
+                    em_rgba = (
+                        np.array(
+                            Image.fromarray(glow_rgba_for_native, mode="RGBA").resize((gtw, gth), Image.Resampling.LANCZOS),
+                            dtype=np.uint8,
+                        )
+                        if (gtw, gth) != (gw, gh)
+                        else glow_rgba_for_native.copy()
+                    )
+                    em_rgba[:, :, 3] = 255
+                    latex_em_lt = EmissiveAnimParams(
+                        mode="none",
+                        emissive_rgb=(1.0, 1.0, 1.0) if glow_is_precolored else em_rgb_lt,
+                        emissive_intensity=max(0.4, float(emissive_intensity_out or em_int_lt or 1.2)) * emissive_gain,
+                        has_emissive_tex=True,
+                        cutout_threshold=cutout_thr_lt,
+                        toc_intensity=float(getattr(mcfg, "emissive_toc_intensity", 0.0)),
+                    )
+                elif em_int_lt > 0.05:
+                    em_rgba = np.full((64, 64, 4), [255, 255, 255, 255], dtype=np.uint8)
+                    latex_em_lt = EmissiveAnimParams(
+                        mode="none",
+                        emissive_rgb=em_rgb_lt,
+                        emissive_intensity=em_int_lt * emissive_gain,
+                        has_emissive_tex=True,
+                        cutout_threshold=cutout_thr_lt,
+                        toc_intensity=float(getattr(mcfg, "emissive_toc_intensity", 0.0)),
+                    )
+                else:
+                    em_rgba = np.full((64, 64, 4), [0, 0, 0, 255], dtype=np.uint8)
+                    if cutout_thr_lt > 0.0:
+                        latex_em_lt = EmissiveAnimParams(
+                            mode="none",
+                            emissive_rgb=(0.0, 0.0, 0.0),
+                            emissive_intensity=0.0,
+                            has_emissive_tex=False,
+                            cutout_threshold=cutout_thr_lt,
+                        )
+
+                lt_params = _make_latex_params_from_preset(
+                    mcfg,
+                    sd,
+                    base_alpha_override=float(sd.get("base_alpha_scale", 1.0)),
+                    emissive_anim=latex_em_lt,
+                    cutout_alpha_threshold=cutout_thr_lt,
+                )
+                surf_lbl = str(lt_plan.get("surface_mode") or "OPAQUE").lower()
+                translucent_spec = {
+                    "kind": "native_latex",
+                    "preset": f"liltoon_{surf_lbl}",
+                    "albedo_rgba": alb_res,
+                    "rmo_rgba": rmo_rgba,
+                    "normal_rgba": n_res,
+                    "emissive_rgba": em_rgba,
+                    "alpha_rgba": alpha_rgba,
+                    "params": lt_params,
+                }
+                emissive_color_out = None
+                emissive_intensity_out = 0.0
+                glow_stem = None
+                use_uniform_selfillum = False
+                diag.append(
+                    f"HD2 native lilToon shader queued (mode={surf_lbl}, opaque={is_opaque_lt}, "
+                    f"toon={lt_params.toon_strength:.2f}, unlit={lt_params.toon_as_unlit:.2f}, "
+                    f"rim={lt_params.toon_rim_strength:.2f}, matcap={lt_params.toon_matcap_strength:.2f})"
+                )
+            elif lt_kind == "alphaclip":
+                t_max = min(mcfg.max_texture_size, 2048)
+                th, tw = orig_alpha_u8.shape[:2]
+                tw2, th2 = _pow2_fit(tw, th, t_max)
+                thr = float(lt_plan.get("opacity_threshold", 0.5))
+                thr_u8 = int(np.clip(round(thr * 255.0), 8, 250))
+                vis_m = orig_alpha_u8 >= thr_u8
+                rgb_work = _dilate_visible_rgb(diff_rgba[:, :, :3], vis_m, passes=3)
+                a_bin = np.where(vis_m, 255, 0).astype(np.uint8)
+                if (tw2, th2) != (tw, th):
+                    rgb_res = np.array(Image.fromarray(rgb_work, mode="RGB").resize((tw2, th2), Image.Resampling.LANCZOS), dtype=np.uint8)
+                    a_res = np.array(Image.fromarray(a_bin, mode="L").resize((tw2, th2), Image.Resampling.BILINEAR), dtype=np.uint8)
+                    a_res = np.where(a_res >= 96, 255, 0).astype(np.uint8)
+                else:
+                    rgb_res = rgb_work
+                    a_res = a_bin
+                base_col_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
+                base_col_rgba[:, :, :3] = rgb_res
+                base_col_rgba[:, :, 3] = 255
+                opac_rgba = np.stack([a_res, a_res, a_res, a_res], axis=-1)
+                rough_u8 = int(np.clip(round(float(lt_plan.get("roughness", 0.55)) * 255.0), 16, 245))
+                if norm_clean_for_translucent is not None:
+                    nh, nw = norm_clean_for_translucent.shape[:2]
+                    ntw, nth = _pow2_fit(nw, nh, min(mcfg.max_texture_size, 1024))
+                    n_arr = (
+                        np.array(Image.fromarray(norm_clean_for_translucent, mode="RGBA").resize((ntw, nth), Image.Resampling.LANCZOS), dtype=np.uint8)
+                        if (ntw, nth) != (nw, nh)
+                        else norm_clean_for_translucent.copy()
+                    )
+                    n_arr[:, :, 3] = rough_u8
+                else:
+                    n_arr = np.full((64, 64, 4), [128, 128, 255, rough_u8], dtype=np.uint8)
+                translucent_spec = {
+                    "kind": "alphaclip",
+                    "base_color_rgba": base_col_rgba,
+                    "opacity_mask_rgba": opac_rgba,
+                    "normal_rough_rgba": n_arr,
+                    "opacity_threshold": thr,
+                }
+                emissive_color_out = None
+                emissive_intensity_out = 0.0
+                glow_stem = None
+                use_uniform_selfillum = False
+                diag.append(f"HD2 zero-prereq lilToon cutout alphaclip queued (thr={thr:.2f})")
+            else:
+                t_cap = min(mcfg.max_texture_size, 2048)
+                th, tw = diff_rgba.shape[:2]
+                tw2, th2 = _pow2_fit(tw, th, t_cap)
+                alb_res = (
+                    np.array(Image.fromarray(diff_rgba, mode="RGBA").resize((tw2, th2), Image.Resampling.LANCZOS), dtype=np.uint8)
+                    if (tw2, th2) != (tw, th)
+                    else diff_rgba.copy()
+                )
+                em_int_z = float(lt_plan.get("emissive_intensity", 0.0))
+                if glow_rgba_for_native is not None:
+                    em_m = (
+                        np.array(
+                            Image.fromarray(glow_rgba_for_native[:, :, :3].max(axis=2), mode="L").resize((tw2, th2), Image.Resampling.LANCZOS),
+                            dtype=np.uint8,
+                        )
+                        if (glow_rgba_for_native.shape[1], glow_rgba_for_native.shape[0]) != (tw2, th2)
+                        else glow_rgba_for_native[:, :, :3].max(axis=2)
+                    )
+                    alb_res[:, :, 3] = em_m
+                elif em_int_z > 0.0:
+                    alb_res[:, :, 3] = 255
+                else:
+                    alb_res[:, :, 3] = 0
+                rough_u8 = int(np.clip(round(float(lt_plan.get("roughness", 0.5)) * 255.0), 12, 248))
+                ntw, nth = _pow2_fit(tw2, th2, min(mcfg.max_texture_size, 1024))
+                if norm_clean_for_translucent is not None:
+                    nar_res = (
+                        np.array(Image.fromarray(norm_clean_for_translucent, mode="RGBA").resize((ntw, nth), Image.Resampling.LANCZOS), dtype=np.uint8)
+                        if (norm_clean_for_translucent.shape[1], norm_clean_for_translucent.shape[0]) != (ntw, nth)
+                        else norm_clean_for_translucent.copy()
+                    )
+                else:
+                    nar_res = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
+                nar_res[:, :, 2] = 255
+                nar_res[:, :, 3] = rough_u8
+                m_u8 = int(np.clip(round(float(lt_plan.get("metallic", 0.0)) * 255.0), 0, 255))
+                met_res = np.full((64, 64, 4), [m_u8, m_u8, m_u8, 255], dtype=np.uint8)
+                pbr_vars = {
+                    "clearcoat_intensity": float(lt_plan.get("clearcoat_intensity", 0.0)),
+                    "clearcoat_roughness": float(lt_plan.get("clearcoat_roughness", 0.3)),
+                    "clearcoat_normal_mix": 0.0,
+                    "subsurface_intensity": float(lt_plan.get("subsurface_intensity", 0.35)),
+                    "subsurface_wrap": float(lt_plan.get("subsurface_wrap", 0.45)),
+                    "subsurface_diffusion": float(lt_plan.get("subsurface_diffusion", 0.72)),
+                    "subsurface_thickness": float(lt_plan.get("subsurface_thickness", 0.30)),
+                    "micro_ao_intensity": float(lt_plan.get("micro_ao_intensity", 0.12)),
+                    "emissive_color": _rgb3(emissive_color_out or lt_plan.get("emissive_color"), (1.0, 1.0, 1.0)),
+                    "emissive_intensity": float(emissive_intensity_out or em_int_z) * emissive_gain if (emissive_intensity_out > 0.0 or em_int_z > 0.0) else 0.0,
+                }
+                translucent_spec = {
+                    "kind": "advanced_pbr",
+                    "preset": "liltoon_zero_prereq",
+                    "nar_rgba": nar_res,
+                    "met_rgba": met_res,
+                    "alb_rgba": alb_res,
+                    "vars": pbr_vars,
+                }
+                emissive_color_out = None
+                emissive_intensity_out = 0.0
+                glow_stem = None
+                use_uniform_selfillum = False
+                diag.append(f"HD2 zero-prereq lilToon advanced_pbr queued (sss={pbr_vars['subsurface_intensity']:.2f})")
+
+        elif can_native_latex and is_sheer_weave_cup and active_preset is None:
             # Split smooth dark sheer panels (`__sheer`, e.g. EFR_MainSuit.t__sheer):
             # Apply the verified `BLACK_TRANSLUCENT_LATEX_SAMPLE` preset over skin.
             bsamp = BLACK_TRANSLUCENT_LATEX_SAMPLE
@@ -1483,6 +1921,7 @@ class MaterialCompiler:
             )
             translucent_spec = {
                 "kind": "native_latex",
+                "preset": "black_latex",
                 "albedo_rgba": albedo_64,
                 "rmo_rgba": rmo_64,
                 "normal_rgba": norm_64,
@@ -1498,109 +1937,404 @@ class MaterialCompiler:
                 f"HD2 native_latex premultiplied shader queued (sheer_cup, alpha_u8={sh_a_u8}, "
                 f"edge={sheer_params.edge_alpha:.2f}, coat_r={sheer_params.clearcoat_roughness:.2f})"
             )
-        elif can_native_latex and not is_translucent_net and (matches_latex_cfg or is_continuous_translucent):
-            raw_alb = diff_rgba
-            if diff_path is not None and not is_sheer_weave_cup:
-                try:
-                    raw_alb = self.decoder.decode(diff_path, linear=False)
-                except Exception:
-                    raw_alb = diff_rgba
+        elif (
+            preset_wants_native_latex
+            or (can_native_latex and not is_translucent_net and (matches_latex_cfg or is_continuous_translucent))
+        ):
+            if bool(preset_params.get("use_black_latex_sample")):
+                bsamp = BLACK_TRANSLUCENT_LATEX_SAMPLE
+                sh_a_u8 = int(
+                    np.clip(
+                        round(samp_p50_a * float(bsamp["alpha_scale"])) if samp_p50_a < 245 else int(preset_params.get("alpha_default_u8", bsamp["alpha_default_u8"])),  # type: ignore[arg-type]
+                        int(bsamp["alpha_min_u8"]),  # type: ignore[arg-type]
+                        int(bsamp["alpha_max_u8"]),  # type: ignore[arg-type]
+                    )
+                )
+                albedo_64 = np.full((64, 64, 4), list(bsamp["albedo_rgba"]), dtype=np.uint8)  # type: ignore[arg-type]
+                rmo_64 = np.full((64, 64, 4), list(bsamp["rmo_rgba"]), dtype=np.uint8)  # type: ignore[arg-type]
+                norm_64 = np.full((64, 64, 4), list(bsamp["normal_rgba"]), dtype=np.uint8)  # type: ignore[arg-type]
+                em_64 = np.full((64, 64, 4), list(bsamp["emissive_rgba"]), dtype=np.uint8)  # type: ignore[arg-type]
+                alpha_64 = np.full((64, 64, 4), [sh_a_u8, sh_a_u8, sh_a_u8, sh_a_u8], dtype=np.uint8)
+                l_params = _make_latex_params_from_preset(mcfg, preset_params)
+                translucent_spec = {
+                    "kind": "native_latex",
+                    "preset": active_preset.name if active_preset else "black_latex",
+                    "albedo_rgba": albedo_64,
+                    "rmo_rgba": rmo_64,
+                    "normal_rgba": norm_64,
+                    "emissive_rgba": em_64,
+                    "alpha_rgba": alpha_64,
+                    "params": l_params,
+                }
+                emissive_color_out = None
+                emissive_intensity_out = 0.0
+                glow_stem = None
+                use_uniform_selfillum = False
+                diag.append(
+                    f"HD2 native_latex preset '{active_preset.name if active_preset else 'black_latex'}' queued "
+                    f"(alpha_u8={sh_a_u8}, edge={l_params.edge_alpha:.2f}, coat_r={l_params.clearcoat_roughness:.2f})"
+                )
+            else:
+                raw_alb = diff_rgba
+                if diff_path is not None and not is_sheer_weave_cup:
+                    try:
+                        raw_alb = self.decoder.decode(diff_path, linear=False)
+                    except Exception:
+                        raw_alb = diff_rgba
+                t_cap = min(mcfg.max_texture_size, 2048)
+                th, tw = raw_alb.shape[:2]
+                tw2, th2 = _pow2_fit(tw, th, t_cap)
+                if (tw2, th2) != (tw, th):
+                    alb_res = np.array(
+                        Image.fromarray(raw_alb, mode="RGBA").resize((tw2, th2), Image.Resampling.LANCZOS),
+                        dtype=np.uint8,
+                    )
+                else:
+                    alb_res = raw_alb.copy()
+                alb_res[:, :, 3] = 255
+
+                is_opaque_preset = bool(preset_params.get("opaque_mode", False))
+                cutout_thr_preset = float(preset_params.get("cutout_alpha_threshold", 0.0))
+                if is_opaque_preset and cutout_thr_preset <= 0.0:
+                    alpha_rgba = np.full((64, 64, 4), [255, 255, 255, 255], dtype=np.uint8)
+                else:
+                    if samp_min_a < 245:
+                        a_src = orig_alpha_u8
+                    elif preset_wants_native_latex:
+                        default_a = int(np.clip(int(preset_params.get("alpha_default_u8", 145)), 16, 255))
+                        a_src = np.full((th2, tw2), default_a, dtype=np.uint8)
+                    elif matches_latex_cfg:
+                        # Explicit latex_shapes override on an opaque texture -> smooth semi-transparent coat
+                        default_a = 90 if mcfg.latex_base_alpha_scale >= 0.99 else int(np.clip(round(255.0 * mcfg.latex_base_alpha_scale), 16, 255))
+                        a_src = np.full((th2, tw2), default_a, dtype=np.uint8)
+                    else:
+                        a_src = orig_alpha_u8
+
+                    ah, aw = a_src.shape[:2]
+                    if (aw, ah) != (tw2, th2):
+                        a_res = np.array(
+                            Image.fromarray(a_src, mode="L").resize((tw2, th2), Image.Resampling.LANCZOS),
+                            dtype=np.uint8,
+                        )
+                    else:
+                        a_res = a_src
+
+                    alpha_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
+                    alpha_rgba[:, :, 0] = a_res
+                    alpha_rgba[:, :, 1] = a_res
+                    alpha_rgba[:, :, 2] = a_res
+                    alpha_rgba[:, :, 3] = a_res
+
+                if norm_clean_for_translucent is not None:
+                    nh, nw = norm_clean_for_translucent.shape[:2]
+                    ntw, nth = _pow2_fit(nw, nh, min(mcfg.max_texture_size, 1024))
+                    n_res = (
+                        np.array(
+                            Image.fromarray(norm_clean_for_translucent, mode="RGBA").resize((ntw, nth), Image.Resampling.LANCZOS),
+                            dtype=np.uint8,
+                        )
+                        if (ntw, nth) != (nw, nh)
+                        else norm_clean_for_translucent.copy()
+                    )
+                    n_res[:, :, 3] = 255
+                else:
+                    n_res = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
+
+                if preset_wants_native_latex:
+                    rmo_r = int(np.clip(int(preset_params.get("rmo_roughness_u8", 42)), 8, 248))
+                    rmo_m = int(np.clip(int(preset_params.get("rmo_metallic_u8", 0)), 0, 255))
+                    smask = _load_spec_mask_u8(min(tw2, 512), min(th2, 512))
+                    if smask is not None:
+                        sh_m, sw_m = smask.shape
+                        rmo_rgba = np.empty((sh_m, sw_m, 4), dtype=np.uint8)
+                        # Higher specular mask -> tighter roughness around preset target
+                        s01 = smask.astype(np.float32) / 255.0
+                        r_mod = np.clip(rmo_r * (1.28 - 0.52 * s01), 10.0, 248.0).astype(np.uint8)
+                        rmo_rgba[:, :, 0] = r_mod
+                        rmo_rgba[:, :, 1] = rmo_m
+                        rmo_rgba[:, :, 2] = 255
+                        rmo_rgba[:, :, 3] = 0
+                    else:
+                        rmo_rgba = np.full((64, 64, 4), [rmo_r, rmo_m, 255, 0], dtype=np.uint8)
+                else:
+                    rmo_rgba = np.full((64, 64, 4), [42, 0, 255, 255], dtype=np.uint8)
+
+                preset_em_def = preset_params.get("emissive_anim_defaults") if preset_wants_native_latex else None
+                if glow_rgba_for_native is not None:
+                    gh, gw = glow_rgba_for_native.shape[:2]
+                    gtw, gth = _pow2_fit(gw, gh, 1024)
+                    em_rgba = (
+                        np.array(
+                            Image.fromarray(glow_rgba_for_native, mode="RGBA").resize((gtw, gth), Image.Resampling.LANCZOS),
+                            dtype=np.uint8,
+                        )
+                        if (gtw, gth) != (gw, gh)
+                        else glow_rgba_for_native.copy()
+                    )
+                    em_rgba[:, :, 3] = 255
+                elif isinstance(preset_em_def, dict):
+                    em_rgba = np.full((64, 64, 4), [255, 255, 255, 255], dtype=np.uint8)
+                else:
+                    em_rgba = np.full((64, 64, 4), [0, 0, 0, 255], dtype=np.uint8)
+
+                eff_scale = (
+                    float(preset_params.get("base_alpha_scale", mcfg.latex_base_alpha_scale))
+                    if preset_wants_native_latex
+                    else (1.0 if (matches_latex_cfg and samp_min_a >= 245 and mcfg.latex_base_alpha_scale >= 0.99) else mcfg.latex_base_alpha_scale)
+                )
+                latex_em_anim: EmissiveAnimParams | None = None
+                if glow_rgba_for_native is not None:
+                    latex_em_anim = _make_emissive_anim_params(
+                        mcfg_eff,
+                        emissive_rgb=(1.0, 1.0, 1.0) if glow_is_precolored else (emissive_color_out or (0.2, 0.9, 1.0)),
+                        emissive_intensity=max(1.25, float(emissive_intensity_out or 0.65) * 1.8),
+                        has_emissive_tex=True,
+                    )
+                elif isinstance(preset_em_def, dict):
+                    fb_rgb = preset_em_def.get("fallback_emissive_rgb", (0.25, 0.9, 1.0))
+                    wdir = preset_em_def.get("wave_dir", (0.25, 1.0))
+                    latex_em_anim = EmissiveAnimParams(
+                        mode=str(preset_em_def.get("mode", "pulse_wave")),
+                        pulse_speed=float(preset_em_def.get("pulse_speed", 2.4)),
+                        pulse_min=float(preset_em_def.get("pulse_min", 0.35)),
+                        wave_speed=float(preset_em_def.get("wave_speed", 0.85)),
+                        wave_freq=float(preset_em_def.get("wave_freq", 4.5)),
+                        wave_dir=(float(wdir[0]), float(wdir[1])),
+                        wave_strength=float(preset_em_def.get("wave_strength", 0.65)),
+                        emissive_rgb=(float(fb_rgb[0]), float(fb_rgb[1]), float(fb_rgb[2])),
+                        emissive_intensity=float(preset_em_def.get("emissive_intensity", 1.25)) * emissive_gain,
+                        has_emissive_tex=False,
+                        toc_intensity=float(getattr(mcfg, "emissive_toc_intensity", 0.0)),
+                    )
+
+                final_l_params = (
+                    _make_latex_params_from_preset(
+                        mcfg,
+                        preset_params,
+                        base_alpha_override=eff_scale,
+                        emissive_anim=latex_em_anim,
+                    )
+                    if preset_wants_native_latex
+                    else _make_latex_params(mcfg, base_alpha_override=eff_scale, emissive_anim=latex_em_anim)
+                )
+                translucent_spec = {
+                    "kind": "native_latex",
+                    "preset": active_preset.name if preset_wants_native_latex and active_preset else "latex",
+                    "albedo_rgba": alb_res,
+                    "rmo_rgba": rmo_rgba,
+                    "normal_rgba": n_res,
+                    "emissive_rgba": em_rgba,
+                    "alpha_rgba": alpha_rgba,
+                    "params": final_l_params,
+                }
+                emissive_color_out = None
+                emissive_intensity_out = 0.0
+                glow_stem = None
+                use_uniform_selfillum = False
+                diag.append(
+                    f"HD2 native_latex premultiplied shader queued "
+                    f"(preset={translucent_spec['preset']}, {tw2}x{th2}, p50_a={samp_p50_a:.0f}, "
+                    f"min_a={samp_min_a}, edge={final_l_params.edge_alpha:.2f}, coat_r={final_l_params.clearcoat_roughness:.2f}"
+                    + (f", irid={final_l_params.iridescence_strength:.2f}" if final_l_params.iridescence_strength > 0 else "")
+                    + (f", velvet={final_l_params.velvet_scatter:.2f}" if final_l_params.velvet_scatter > 0 else "")
+                    + (f", scanlines={final_l_params.scanline_density:.0f}" if final_l_params.scanline_density > 0 else "")
+                    + (f", anim={latex_em_anim.normalized_mode()}" if latex_em_anim else "")
+                    + ")"
+                )
+        elif active_preset is not None and active_preset.kind == "advanced_pbr" and not wants_alpha:
+            # Zero-prereq HD2 `advanced.material` PBR upgrade (patent_leather, leather, velvet, satin,
+            # chrome_metal, brushed_metal, porcelain, cyber_glitch) with real Skyrim diffuse + tangent normal
+            # + per-pixel `_m`/`_s`/`_n.alpha` specular/metallic modulation!
             t_cap = min(mcfg.max_texture_size, 2048)
-            th, tw = raw_alb.shape[:2]
+            th, tw = diff_rgba.shape[:2]
             tw2, th2 = _pow2_fit(tw, th, t_cap)
-            if (tw2, th2) != (tw, th):
-                alb_res = np.array(
-                    Image.fromarray(raw_alb, mode="RGBA").resize((tw2, th2), Image.Resampling.LANCZOS),
-                    dtype=np.uint8,
+            alb_res = (
+                np.array(Image.fromarray(diff_rgba, mode="RGBA").resize((tw2, th2), Image.Resampling.LANCZOS), dtype=np.uint8)
+                if (tw2, th2) != (tw, th)
+                else diff_rgba.copy()
+            )
+            alb_gain = float(preset_params.get("albedo_gain", 1.0))
+            if abs(alb_gain - 1.0) > 1e-3:
+                alb_res[:, :, :3] = np.clip(alb_res[:, :, :3].astype(np.float32) * alb_gain, 0.0, 255.0).astype(np.uint8)
+
+            # Emissive mask goes into AlbedoEmissive alpha channel (`slot 5`)
+            has_pbr_em = bool(
+                emissive_intensity_out > 0.0
+                or float(preset_params.get("emissive_intensity", 0.0)) > 0.0
+            )
+            if glow_rgba_for_native is not None:
+                em_m = (
+                    np.array(
+                        Image.fromarray(glow_rgba_for_native[:, :, :3].max(axis=2), mode="L").resize((tw2, th2), Image.Resampling.LANCZOS),
+                        dtype=np.uint8,
+                    )
+                    if (glow_rgba_for_native.shape[1], glow_rgba_for_native.shape[0]) != (tw2, th2)
+                    else glow_rgba_for_native[:, :, :3].max(axis=2)
                 )
-            else:
-                alb_res = raw_alb.copy()
-            alb_res[:, :, 3] = 255
-
-            if samp_min_a < 245:
-                a_src = orig_alpha_u8
-            elif matches_latex_cfg:
-                # Explicit latex_shapes override on an opaque texture -> smooth semi-transparent coat
-                default_a = 90 if mcfg.latex_base_alpha_scale >= 0.99 else int(np.clip(round(255.0 * mcfg.latex_base_alpha_scale), 16, 255))
-                a_src = np.full((th2, tw2), default_a, dtype=np.uint8)
-            else:
-                a_src = orig_alpha_u8
-
-            ah, aw = a_src.shape[:2]
-            if (aw, ah) != (tw2, th2):
-                a_res = np.array(
-                    Image.fromarray(a_src, mode="L").resize((tw2, th2), Image.Resampling.LANCZOS),
-                    dtype=np.uint8,
+                alb_res[:, :, 3] = em_m
+            elif float(preset_params.get("glitch_amount", 0.0)) > 0.0:
+                # Subtle luminance-driven emissive mask so cyber_glitch lights up trim lines without blowing out whole garment
+                luma = (
+                    0.299 * alb_res[:, :, 0].astype(np.float32)
+                    + 0.587 * alb_res[:, :, 1].astype(np.float32)
+                    + 0.114 * alb_res[:, :, 2].astype(np.float32)
                 )
+                alb_res[:, :, 3] = np.clip((luma - 90.0) * 1.4, 24.0, 220.0).astype(np.uint8)
+            elif use_uniform_selfillum and emissive_intensity_out > 0.0:
+                alb_res[:, :, 3] = 255
             else:
-                a_res = a_src
+                alb_res[:, :, 3] = 0
 
-            alpha_rgba = np.empty((th2, tw2, 4), dtype=np.uint8)
-            alpha_rgba[:, :, 0] = a_res
-            alpha_rgba[:, :, 1] = a_res
-            alpha_rgba[:, :, 2] = a_res
-            alpha_rgba[:, :, 3] = a_res
+            # NAR (`slot 2`): [Nx, Ny, AO=255, Roughness_u8]
+            ntw, nth = _pow2_fit(tw2, th2, min(mcfg.max_texture_size, 1024))
+            smask = _load_spec_mask_u8(ntw, nth)
+            base_rough = float(np.clip(float(preset_params.get("roughness", 0.35)), 0.04, 0.96))
+            if smask is not None and bool(preset_params.get("roughness_from_mask", True)):
+                s01 = smask.astype(np.float32) / 255.0
+                # Bright specular mask -> lower roughness; dark mask -> slightly higher roughness
+                r_map = np.clip(base_rough * (1.30 - 0.58 * s01), 0.04, 0.96)
+                rough_u8_map = np.clip(np.round(r_map * 255.0), 10, 250).astype(np.uint8)
+            else:
+                rough_u8_map = np.full((nth, ntw), int(np.clip(round(base_rough * 255.0), 10, 250)), dtype=np.uint8)
 
             if norm_clean_for_translucent is not None:
-                nh, nw = norm_clean_for_translucent.shape[:2]
-                ntw, nth = _pow2_fit(nw, nh, min(mcfg.max_texture_size, 1024))
-                n_res = (
+                nar_res = (
                     np.array(
                         Image.fromarray(norm_clean_for_translucent, mode="RGBA").resize((ntw, nth), Image.Resampling.LANCZOS),
                         dtype=np.uint8,
                     )
-                    if (ntw, nth) != (nw, nh)
+                    if (norm_clean_for_translucent.shape[1], norm_clean_for_translucent.shape[0]) != (ntw, nth)
                     else norm_clean_for_translucent.copy()
                 )
-                n_res[:, :, 3] = 255
             else:
-                n_res = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
+                nar_res = np.full((nth, ntw, 4), [128, 128, 255, 255], dtype=np.uint8)
+            nar_res[:, :, 2] = 255  # Clean AO
+            nar_res[:, :, 3] = rough_u8_map
 
-            rmo_rgba = np.full((64, 64, 4), [42, 0, 255, 255], dtype=np.uint8)
-            if glow_rgba_for_native is not None:
-                gh, gw = glow_rgba_for_native.shape[:2]
-                gtw, gth = _pow2_fit(gw, gh, 1024)
-                em_rgba = (
-                    np.array(
-                        Image.fromarray(glow_rgba_for_native, mode="RGBA").resize((gtw, gth), Image.Resampling.LANCZOS),
-                        dtype=np.uint8,
+            # IlluminateData / Metallic (`slot 3`)
+            base_metal = float(np.clip(float(preset_params.get("metallic", 0.0)), 0.0, 1.0))
+            if smask is not None and bool(preset_params.get("metallic_from_mask", False)) and base_metal > 0.05:
+                s01 = smask.astype(np.float32) / 255.0
+                m_map = np.clip(base_metal * (0.45 + 0.55 * s01), 0.0, 1.0)
+                met_u8_map = np.clip(np.round(m_map * 255.0), 0, 255).astype(np.uint8)
+                met_res = np.empty((nth, ntw, 4), dtype=np.uint8)
+                met_res[:, :, 0] = met_u8_map
+                met_res[:, :, 1] = met_u8_map
+                met_res[:, :, 2] = met_u8_map
+                met_res[:, :, 3] = 255
+            else:
+                m_u8 = int(np.clip(round(base_metal * 255.0), 0, 255))
+                met_res = np.full((64, 64, 4), [m_u8, m_u8, m_u8, 255], dtype=np.uint8)
+
+            pbr_vars = {
+                "clearcoat_intensity": float(preset_params.get("clearcoat_intensity", 0.0)),
+                "clearcoat_roughness": float(preset_params.get("clearcoat_roughness", 0.15)),
+                "clearcoat_normal_mix": float(preset_params.get("clearcoat_normal_mix", 0.0)),
+                "subsurface_intensity": float(preset_params.get("subsurface_intensity", 0.0)),
+                "subsurface_wrap": float(preset_params.get("subsurface_wrap", 0.0)),
+                "subsurface_diffusion": float(preset_params.get("subsurface_diffusion", 0.7)),
+                "subsurface_thickness": float(preset_params.get("subsurface_thickness", 0.0)),
+                "detail_leather_intensity": float(preset_params.get("detail_leather_intensity", 0.0)),
+                "detail_leather_tiler": float(preset_params.get("detail_leather_tiler", 0.0)),
+                "detail_leather_curv": float(preset_params.get("detail_leather_curv", 0.0)),
+                "detail_porcelain_intensity": float(preset_params.get("detail_porcelain_intensity", 0.0)),
+                "detail_porcelain_tiler": float(preset_params.get("detail_porcelain_tiler", 0.0)),
+                "detail_porcelain_curv": float(preset_params.get("detail_porcelain_curv", 0.0)),
+                "micro_ao_intensity": float(preset_params.get("micro_ao_intensity", 0.25)),
+                "glitch_amount": float(preset_params.get("glitch_amount", 0.0)),
+                "glitch_speed": float(preset_params.get("glitch_speed", 0.0)),
+                "glitch_gridsize": float(preset_params.get("glitch_gridsize", 0.0)),
+                "glitch_color": tuple(float(c) for c in preset_params.get("glitch_color", (0.0, 0.0, 0.0))),  # type: ignore[arg-type]
+                "emissive_animation": float(preset_params.get("emissive_animation", 0.0)),
+                "emissive_wave_speed": float(preset_params.get("emissive_wave_speed", 1.0)),
+                "emissive_wave_size": float(preset_params.get("emissive_wave_size", 1.0)),
+                "emissive_wave_gradient": float(preset_params.get("emissive_wave_gradient", 0.5)),
+                "emissive_color": tuple(
+                    float(c)
+                    for c in (
+                        emissive_color_out
+                        if emissive_color_out is not None
+                        else preset_params.get("emissive_color", (1.0, 1.0, 1.0))  # type: ignore[arg-type]
                     )
-                    if (gtw, gth) != (gw, gh)
-                    else glow_rgba_for_native.copy()
-                )
-                em_rgba[:, :, 3] = 255
-            else:
-                em_rgba = np.full((64, 64, 4), [0, 0, 0, 255], dtype=np.uint8)
-
-            eff_scale = 1.0 if (matches_latex_cfg and samp_min_a >= 245 and mcfg.latex_base_alpha_scale >= 0.99) else mcfg.latex_base_alpha_scale
-            latex_em_anim = (
-                _make_emissive_anim_params(
-                    mcfg,
-                    emissive_rgb=(1.0, 1.0, 1.0) if glow_is_precolored else (emissive_color_out or (0.2, 0.9, 1.0)),
-                    emissive_intensity=max(1.25, float(emissive_intensity_out or 0.65) * 1.8),
-                    has_emissive_tex=True,
-                )
-                if glow_rgba_for_native is not None
-                else None
-            )
+                ),
+                "emissive_intensity": (
+                    float(emissive_intensity_out)
+                    if emissive_intensity_out > 0.0
+                    else (float(preset_params.get("emissive_intensity", 0.0)) * emissive_gain if has_pbr_em else 0.0)
+                ),
+                "tint_color": tuple(float(c) for c in preset_params.get("tint_color", (1.0, 1.0, 1.0))),  # type: ignore[arg-type]
+            }
             translucent_spec = {
-                "kind": "native_latex",
-                "albedo_rgba": alb_res,
-                "rmo_rgba": rmo_rgba,
-                "normal_rgba": n_res,
-                "emissive_rgba": em_rgba,
-                "alpha_rgba": alpha_rgba,
-                "params": _make_latex_params(mcfg, base_alpha_override=eff_scale, emissive_anim=latex_em_anim),
+                "kind": "advanced_pbr",
+                "preset": active_preset.name,
+                "nar_rgba": nar_res,
+                "met_rgba": met_res,
+                "alb_rgba": alb_res,
+                "vars": pbr_vars,
             }
             emissive_color_out = None
             emissive_intensity_out = 0.0
             glow_stem = None
             use_uniform_selfillum = False
             diag.append(
-                f"HD2 native_latex premultiplied shader queued ({tw2}x{th2}, p50_a={samp_p50_a:.0f}, "
-                f"min_a={samp_min_a}, edge={mcfg.latex_edge_alpha:.2f}, coat_r={mcfg.latex_clearcoat_roughness:.2f}"
-                + (f", anim={latex_em_anim.normalized_mode()}" if latex_em_anim else "")
+                f"HD2 advanced_pbr preset '{active_preset.name}' queued "
+                f"({tw2}x{th2}, rough={base_rough:.2f}, metal={base_metal:.2f}, "
+                f"cc={pbr_vars['clearcoat_intensity']:.2f}, sss={pbr_vars['subsurface_intensity']:.2f}"
+                + (", spec_mask=yes" if smask is not None else "")
+                + (f", glitch={pbr_vars['glitch_amount']:.2f}" if float(pbr_vars["glitch_amount"]) > 0 else "")  # type: ignore[arg-type]
                 + ")"
+            )
+        elif active_preset is not None and active_preset.kind == "native_anim_emissive" and not wants_alpha:
+            # Explicit or inferred opaque GPU-animated neon preset (`neon_pulse`, `neon_wave`, `neon_rainbow`, `neon_flicker`)
+            op_alb = _resize_rgba(diff_rgba, min(mcfg.max_texture_size, 1024)).copy()
+            op_alb[:, :, 3] = 255
+            rough_u8 = int(np.clip(int(preset_params.get("roughness_u8", 54)), 10, 248))
+            metal_u8 = int(np.clip(int(preset_params.get("metallic_u8", 20)), 0, 255))
+            op_rmo = np.full((64, 64, 4), [metal_u8, rough_u8, 255, 0], dtype=np.uint8)
+            if norm_clean_for_translucent is not None:
+                op_nrm = _resize_rgba(norm_clean_for_translucent, min(mcfg.max_texture_size, 1024)).copy()
+                op_nrm[:, :, 2] = rough_u8
+                op_nrm[:, :, 3] = 255
+            else:
+                op_nrm = np.full((64, 64, 4), [128, 128, rough_u8, 255], dtype=np.uint8)
+            if glow_rgba_for_native is not None:
+                op_ems = glow_rgba_for_native.copy()
+                op_ems[:, :, 3] = 255
+                op_em_rgb = (1.0, 1.0, 1.0) if glow_is_precolored else (emissive_color_out or (1.0, 1.0, 1.0))
+            else:
+                # Derive glowing accents from bright/saturated areas of diffuse when source NIF has no _g.dds
+                op_ems = op_alb.copy()
+                op_em_rgb = emissive_color_out or tuple(float(c) for c in preset_params.get("fallback_emissive_rgb", (1.0, 1.0, 1.0)))  # type: ignore[arg-type]
+            wdir = preset_params.get("wave_dir", (0.25, 1.0))
+            op_anim = EmissiveAnimParams(
+                mode=str(preset_params.get("anim_mode", "pulse_wave")),
+                pulse_speed=float(preset_params.get("pulse_speed", mcfg.emissive_pulse_speed)),
+                pulse_min=float(preset_params.get("pulse_min", mcfg.emissive_pulse_min)),
+                wave_speed=float(preset_params.get("wave_speed", mcfg.emissive_wave_speed)),
+                wave_freq=float(preset_params.get("wave_freq", mcfg.emissive_wave_freq)),
+                wave_dir=(float(wdir[0]), float(wdir[1])),  # type: ignore[index]
+                wave_strength=float(preset_params.get("wave_strength", mcfg.emissive_wave_strength)),
+                emissive_rgb=(float(op_em_rgb[0]), float(op_em_rgb[1]), float(op_em_rgb[2])),
+                emissive_intensity=float(
+                    emissive_intensity_out
+                    if emissive_intensity_out > 0.0
+                    else float(preset_params.get("emissive_intensity", 2.2)) * emissive_gain
+                ),
+                has_emissive_tex=True,
+                toc_intensity=float(getattr(mcfg, "emissive_toc_intensity", 0.0)),
+            )
+            translucent_spec = {
+                "kind": "native_anim_emissive",
+                "preset": active_preset.name,
+                "albedo_rgba": op_alb,
+                "rmo_rgba": op_rmo,
+                "normal_rgba": op_nrm,
+                "emissive_rgba": op_ems,
+                "params": op_anim,
+            }
+            diag.append(
+                f"HD2 native_anim_emissive preset '{active_preset.name}' queued "
+                f"(mode={op_anim.normalized_mode()}, em={op_anim.emissive_intensity:.2f})"
             )
         elif is_sheer_weave_cup and not is_face and sh.shader_type != 5:
             translucent_spec = {
@@ -1805,8 +2539,8 @@ class MaterialCompiler:
 
             cutout_tex_low = (sh.diffuse_path or "").lower()
             cutout_wants_emissive = bool(
-                mcfg.native_animated_emissive
-                and str(mcfg.emissive_anim_mode or "none").strip().lower() != "none"
+                mcfg_eff.native_animated_emissive
+                and str(mcfg_eff.emissive_anim_mode or "none").strip().lower() != "none"
                 and (
                     (sh.emissive_mult > 0.25 and max(sh.emissive_color) > 0.15)
                     or any(k in cutout_tex_low for k in ("glow", "title", "emissive", "neon"))
@@ -1822,7 +2556,7 @@ class MaterialCompiler:
                 )
                 cutout_em_int = float(np.clip(max(sh.emissive_mult, 1.0) * 1.35, 1.20, 2.40))
                 cutout_anim = _make_emissive_anim_params(
-                    mcfg,
+                    mcfg_eff,
                     emissive_rgb=ec_norm,
                     emissive_intensity=cutout_em_int,
                     has_emissive_tex=True,
@@ -1838,7 +2572,7 @@ class MaterialCompiler:
                     "emissive_rgba": base_col_rgba,
                     "alpha_rgba": opac_rgba,
                     "params": _make_latex_params(
-                        mcfg,
+                        mcfg_eff,
                         base_alpha_override=1.0,
                         emissive_anim=cutout_anim,
                         cutout_alpha_threshold=0.45,
@@ -1865,8 +2599,8 @@ class MaterialCompiler:
         # native DXBC opaque carrier `0x8798da02f15ceb89` for GPU realtime pulse/wave animation.
         if (
             translucent_spec is None
-            and mcfg.native_animated_emissive
-            and str(mcfg.emissive_anim_mode or "none").strip().lower() != "none"
+            and mcfg_eff.native_animated_emissive
+            and str(mcfg_eff.emissive_anim_mode or "none").strip().lower() != "none"
             and emissive_intensity_out > 0.0
             and emissive_color_out is not None
             and not is_face
@@ -1890,7 +2624,7 @@ class MaterialCompiler:
                 op_ems = np.full((64, 64, 4), [255, 255, 255, 255], dtype=np.uint8)
                 op_em_rgb = emissive_color_out
             op_anim = _make_emissive_anim_params(
-                mcfg,
+                mcfg_eff,
                 emissive_rgb=op_em_rgb,
                 emissive_intensity=float(emissive_intensity_out),
                 has_emissive_tex=True,
@@ -2210,8 +2944,28 @@ def build_hd2_alphaclip_material_and_textures(
 
 _HD2_VAR_CLEARCOAT_INTENSITY = 0xB132B95E
 _HD2_VAR_CLEARCOAT_ROUGHNESS = 0x868E1F43
+_HD2_VAR_CLEARCOAT_NORMAL_MIX = 0x92607599
+_HD2_VAR_DETAIL_NORM_CLEARCOAT_INTENSITY = 0x77CE49FA
 _HD2_VAR_SUBSURFACE_INTENSITY = 0x38DAE7BD
+_HD2_VAR_SUBSURFACE_DIFFUSION = 0xD43CFC8B
+_HD2_VAR_SUBSURFACE_WRAP = 0x2C9D0736
+_HD2_VAR_SUBSURFACE_THICKNESS = 0x15E00526
+_HD2_VAR_DETAIL_NORM_INTENSITY_LEATHER = 0x11855634
+_HD2_VAR_DETAIL_NORM_TILER_LEATHER = 0xCFF8242B
+_HD2_VAR_DETAIL_CURV_INTENSITY_LEATHER = 0x6E8E2D58
+_HD2_VAR_DETAIL_NORM_INTENSITY_PORCELAIN = 0x4C5D8840
+_HD2_VAR_DETAIL_NORM_TILER_PORCELAIN = 0x8DE83B3E
+_HD2_VAR_DETAIL_CURV_INTENSITY_PORCELAIN = 0x02325C30
 _HD2_VAR_MICRO_AO_INTENSITY = 0x6A0B8014
+_HD2_VAR_EMISSIVE_ANIMATION = 0x7415AB88
+_HD2_VAR_EMISSIVE_WAVE_SPEED = 0x14F7CEAC
+_HD2_VAR_EMISSIVE_WAVE_SIZE = 0xD0A0E0FC
+_HD2_VAR_EMISSIVE_WAVE_GRADIENT = 0x3DE979AC
+_HD2_VAR_GLITCH_AMOUNT = 0x4408549C
+_HD2_VAR_GLITCH_GRIDSIZE = 0x6FD56A28
+_HD2_VAR_GLITCH_SPEED = 0x88B1A3E2
+_HD2_VAR_GLITCH_COLOR = 0x80B10F6D
+_HD2_VAR_TINT_MASK_COLOR = 0xC3BEFBFF
 
 
 def build_hd2_glossy_latex_material_and_textures(
@@ -2291,6 +3045,106 @@ def build_hd2_glossy_latex_material_and_textures(
     ]
 
 
+def build_hd2_advanced_pbr_material_and_textures(
+    mat_id: int,
+    spec: dict[str, object],
+    texconv_exe: Path | None = None,
+    cache_dir: Path | None = None,
+    template_path: Path | None = None,
+) -> tuple[bytes, list[tuple[int, bytes, bytes]]]:
+    """Synthesize a full-texture zero-prereq HD2 `advanced.material` PBR surface.
+
+    Supports Clearcoat (patent leather / porcelain), Subsurface wrap (velvet / satin),
+    metallic maps (chrome / brushed metal), native HD2 leather/porcelain micro-detail normals,
+    and native Glitch / Emissive wave shader variables without needing any `render_config` prereq.
+    """
+    tmpl = template_path or (
+        Path(__file__).resolve().parent.parent / "third_party" / "hd2sdk_ce" / "materials" / "advanced.material"
+    )
+    if not tmpl.is_file():
+        raise FileNotFoundError(f"HD2 advanced.material template not found at {tmpl}")
+
+    buf = bytearray(tmpl.read_bytes())
+    t_cnt = struct.unpack_from("<I", buf, 64)[0]
+    v_cnt = struct.unpack_from("<I", buf, 104)[0]
+    if t_cnt <= 5 or len(buf) < 136 + 12 * t_cnt + 20 * v_cnt:
+        raise ValueError(f"Invalid advanced.material template ({len(buf)} bytes)")
+
+    def _tid(suffix: str) -> int:
+        return int.from_bytes(
+            hashlib.blake2b(f"hd2_adv_pbr_{suffix}|{mat_id:016x}".encode("utf-8"), digest_size=8).digest(),
+            "little",
+        )
+
+    nar_rgba = spec["nar_rgba"]  # type: ignore[assignment]
+    met_rgba = spec["met_rgba"]  # type: ignore[assignment]
+    alb_rgba = spec["alb_rgba"]  # type: ignore[assignment]
+    vmap = spec.get("vars")
+    vdict: dict[str, object] = vmap if isinstance(vmap, dict) else {}
+
+    nar_id, met_id, alb_id = _tid("nar"), _tid("met"), _tid("alb")
+    nar_toc, nar_gpu = _encode_rgba_to_hd2_texture(nar_rgba, texconv_exe, cache_dir, f"pbr_{mat_id:016x}_nar", srgb=False)  # type: ignore[arg-type]
+    met_toc, met_gpu = _encode_rgba_to_hd2_texture(met_rgba, texconv_exe, cache_dir, f"pbr_{mat_id:016x}_met", srgb=False)  # type: ignore[arg-type]
+    alb_toc, alb_gpu = _encode_rgba_to_hd2_texture(alb_rgba, texconv_exe, cache_dir, f"pbr_{mat_id:016x}_alb", srgb=True)  # type: ignore[arg-type]
+
+    tid_base = 136 + 4 * t_cnt
+    struct.pack_into("<Q", buf, tid_base + 8 * 2, nar_id)
+    struct.pack_into("<Q", buf, tid_base + 8 * 3, met_id)
+    struct.pack_into("<Q", buf, tid_base + 8 * 5, alb_id)
+
+    scalar_patches: dict[int, float] = {
+        _HD2_VAR_CLEARCOAT_INTENSITY: float(vdict.get("clearcoat_intensity", 0.0)),
+        _HD2_VAR_CLEARCOAT_ROUGHNESS: float(vdict.get("clearcoat_roughness", 0.15)),
+        _HD2_VAR_CLEARCOAT_NORMAL_MIX: float(vdict.get("clearcoat_normal_mix", 0.0)),
+        _HD2_VAR_DETAIL_NORM_CLEARCOAT_INTENSITY: float(vdict.get("detail_norm_clearcoat_intensity", 0.0)),
+        _HD2_VAR_SUBSURFACE_INTENSITY: float(vdict.get("subsurface_intensity", 0.0)),
+        _HD2_VAR_SUBSURFACE_DIFFUSION: float(vdict.get("subsurface_diffusion", 0.7)),
+        _HD2_VAR_SUBSURFACE_WRAP: float(vdict.get("subsurface_wrap", 0.0)),
+        _HD2_VAR_SUBSURFACE_THICKNESS: float(vdict.get("subsurface_thickness", 0.0)),
+        _HD2_VAR_DETAIL_NORM_INTENSITY_LEATHER: float(vdict.get("detail_leather_intensity", 0.0)),
+        _HD2_VAR_DETAIL_NORM_TILER_LEATHER: float(vdict.get("detail_leather_tiler", 0.0)),
+        _HD2_VAR_DETAIL_CURV_INTENSITY_LEATHER: float(vdict.get("detail_leather_curv", 0.0)),
+        _HD2_VAR_DETAIL_NORM_INTENSITY_PORCELAIN: float(vdict.get("detail_porcelain_intensity", 0.0)),
+        _HD2_VAR_DETAIL_NORM_TILER_PORCELAIN: float(vdict.get("detail_porcelain_tiler", 0.0)),
+        _HD2_VAR_DETAIL_CURV_INTENSITY_PORCELAIN: float(vdict.get("detail_porcelain_curv", 0.0)),
+        _HD2_VAR_MICRO_AO_INTENSITY: float(vdict.get("micro_ao_intensity", 0.25)),
+        _HD2_VAR_EMISSIVE_ANIMATION: float(vdict.get("emissive_animation", 0.0)),
+        _HD2_VAR_EMISSIVE_WAVE_SPEED: float(vdict.get("emissive_wave_speed", 1.0)),
+        _HD2_VAR_EMISSIVE_WAVE_SIZE: float(vdict.get("emissive_wave_size", 1.0)),
+        _HD2_VAR_EMISSIVE_WAVE_GRADIENT: float(vdict.get("emissive_wave_gradient", 0.5)),
+        _HD2_VAR_EMISSIVE_INTENSITY: float(vdict.get("emissive_intensity", 0.0)),
+        _HD2_VAR_GLITCH_AMOUNT: float(vdict.get("glitch_amount", 0.0)),
+        _HD2_VAR_GLITCH_GRIDSIZE: float(vdict.get("glitch_gridsize", 0.0)),
+        _HD2_VAR_GLITCH_SPEED: float(vdict.get("glitch_speed", 0.0)),
+    }
+    vec3_patches: dict[int, tuple[float, float, float]] = {}
+    for var_id, key in (
+        (_HD2_VAR_EMISSIVE_COLOR, "emissive_color"),
+        (_HD2_VAR_GLITCH_COLOR, "glitch_color"),
+        (_HD2_VAR_TINT_MASK_COLOR, "tint_color"),
+    ):
+        raw_c = vdict.get(key)
+        if isinstance(raw_c, (tuple, list)) and len(raw_c) >= 3:
+            vec3_patches[var_id] = (float(raw_c[0]), float(raw_c[1]), float(raw_c[2]))
+
+    var_table_start = 136 + 12 * t_cnt
+    value_area_start = var_table_start + 20 * v_cnt
+    for i in range(v_cnt):
+        cls, _elems, vid, off, _stride = struct.unpack_from("<5I", buf, var_table_start + 20 * i)
+        at = value_area_start + off
+        if vid in scalar_patches and at + 4 <= len(buf):
+            struct.pack_into("<f", buf, at, scalar_patches[vid])
+        elif vid in vec3_patches and cls >= 2 and at + 12 <= len(buf):
+            c0, c1, c2 = vec3_patches[vid]
+            struct.pack_into("<3f", buf, at, c0, c1, c2)
+
+    return bytes(buf), [
+        (nar_id, nar_toc, nar_gpu),
+        (met_id, met_toc, met_gpu),
+        (alb_id, alb_toc, alb_gpu),
+    ]
+
+
 def _make_emissive_anim_params(
     mcfg: MaterialConfig,
     *,
@@ -2341,6 +3195,81 @@ def _make_latex_params(
         use_prereq_queues=bool(mcfg.latex_use_prereq_queues),
         emissive_anim=emissive_anim,
         cutout_alpha_threshold=float(cutout_alpha_threshold),
+    )
+
+
+def _rgb3(val: object, default: tuple[float, float, float] = (1.0, 1.0, 1.0)) -> tuple[float, float, float]:
+    if isinstance(val, (tuple, list)) and len(val) >= 3:
+        return (float(val[0]), float(val[1]), float(val[2]))
+    return default
+
+
+def _make_latex_params_from_preset(
+    mcfg: MaterialConfig,
+    pdict: dict[str, object],
+    *,
+    base_alpha_override: float | None = None,
+    emissive_anim: EmissiveAnimParams | None = None,
+    cutout_alpha_threshold: float = 0.0,
+) -> LatexShaderParams:
+    """Build `LatexShaderParams` from a merged material preset + per-part overrides."""
+    base_a = (
+        float(base_alpha_override)
+        if base_alpha_override is not None
+        else float(pdict.get("base_alpha_scale", mcfg.latex_base_alpha_scale))
+    )
+    return LatexShaderParams(
+        base_alpha_scale=base_a,
+        edge_alpha=float(pdict.get("edge_alpha", mcfg.latex_edge_alpha)),
+        fresnel_power=float(pdict.get("fresnel_power", mcfg.latex_fresnel_power)),
+        fresnel_strength=float(pdict.get("fresnel_strength", mcfg.latex_fresnel_strength)),
+        specular_boost=float(pdict.get("specular_boost", mcfg.latex_specular_boost)),
+        specular_preserve=float(pdict.get("specular_preserve", mcfg.latex_specular_preserve)),
+        clearcoat_roughness=float(pdict.get("clearcoat_roughness", mcfg.latex_clearcoat_roughness)),
+        rim_boost=float(pdict.get("rim_boost", mcfg.latex_rim_boost)),
+        rim_power=float(pdict.get("rim_power", mcfg.latex_rim_power)),
+        double_sided=bool(pdict.get("double_sided", mcfg.latex_double_sided)),
+        use_prereq_queues=bool(pdict.get("use_prereq_queues", mcfg.latex_use_prereq_queues)),
+        emissive_anim=emissive_anim,
+        cutout_alpha_threshold=float(pdict.get("cutout_alpha_threshold", cutout_alpha_threshold)),
+        iridescence_strength=float(pdict.get("iridescence_strength", 0.0)),
+        iridescence_thickness=float(pdict.get("iridescence_thickness", 1.6)),
+        iridescence_shift=float(pdict.get("iridescence_shift", 0.0)),
+        sheen_color=_rgb3(pdict.get("sheen_color"), (1.0, 1.0, 1.0)),
+        velvet_scatter=float(pdict.get("velvet_scatter", 0.0)),
+        transmission_tint=_rgb3(pdict.get("transmission_tint"), (1.0, 1.0, 1.0)),
+        scanline_density=float(pdict.get("scanline_density", 0.0)),
+        scanline_speed=float(pdict.get("scanline_speed", 0.0)),
+        scanline_contrast=float(pdict.get("scanline_contrast", 0.55)),
+        alpha_min=float(pdict.get("alpha_min", 0.0)),
+        alpha_max=float(pdict.get("alpha_max", 1.0)),
+        opaque_mode=bool(pdict.get("opaque_mode", False)),
+        toon_strength=float(pdict.get("toon_strength", 0.0)),
+        toon_shadow_border=float(pdict.get("toon_shadow_border", 0.5)),
+        toon_shadow_blur=float(pdict.get("toon_shadow_blur", 0.1)),
+        toon_shadow_color=_rgb3(pdict.get("toon_shadow_color"), (0.82, 0.76, 0.85)),
+        toon_shadow2_strength=float(pdict.get("toon_shadow2_strength", 0.0)),
+        toon_shadow2_border=float(pdict.get("toon_shadow2_border", 0.35)),
+        toon_shadow2_blur=float(pdict.get("toon_shadow2_blur", 0.15)),
+        toon_shadow2_color=_rgb3(pdict.get("toon_shadow2_color"), (0.68, 0.62, 0.74)),
+        toon_as_unlit=float(pdict.get("toon_as_unlit", 0.0)),
+        toon_rim_shade_strength=float(pdict.get("toon_rim_shade_strength", 0.0)),
+        toon_rim_shade_border=float(pdict.get("toon_rim_shade_border", 0.5)),
+        toon_rim_shade_blur=float(pdict.get("toon_rim_shade_blur", 0.3)),
+        toon_rim_shade_color=_rgb3(pdict.get("toon_rim_shade_color"), (0.75, 0.70, 0.80)),
+        toon_backlight_strength=float(pdict.get("toon_backlight_strength", 0.0)),
+        toon_backlight_border=float(pdict.get("toon_backlight_border", 0.35)),
+        toon_backlight_color=_rgb3(pdict.get("toon_backlight_color"), (1.0, 0.96, 0.92)),
+        toon_rim_strength=float(pdict.get("toon_rim_strength", 0.0)),
+        toon_rim_color=_rgb3(pdict.get("toon_rim_color"), (1.0, 1.0, 1.0)),
+        toon_rim_border=float(pdict.get("toon_rim_border", 0.85)),
+        toon_rim_blur=float(pdict.get("toon_rim_blur", 0.25)),
+        toon_rim_fresnel_power=float(pdict.get("toon_rim_fresnel_power", 3.0)),
+        toon_rim_dir_strength=float(pdict.get("toon_rim_dir_strength", 0.5)),
+        toon_matcap_strength=float(pdict.get("toon_matcap_strength", 0.0)),
+        toon_matcap_color=_rgb3(pdict.get("toon_matcap_color"), (1.0, 1.0, 1.0)),
+        toon_matcap_blend_mode=int(pdict.get("toon_matcap_blend_mode", 1)),
+        toon_matcap_power=float(pdict.get("toon_matcap_power", 10.0)),
     )
 
 
@@ -2491,6 +3420,11 @@ def build_hd2_custom_material_with_gpu(
             cache_dir=cache_dir,
             game_data_dir=game_data_dir,
         )
+    if kind == "advanced_pbr":
+        mat_toc, texs = build_hd2_advanced_pbr_material_and_textures(
+            mat_id=mat_id, spec=spec, texconv_exe=texconv_exe, cache_dir=cache_dir
+        )
+        return mat_toc, b"", texs
     if kind == "glossy_latex":
         mat_toc, texs = build_hd2_glossy_latex_material_and_textures(
             mat_id=mat_id, spec=spec, texconv_exe=texconv_exe, cache_dir=cache_dir

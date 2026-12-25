@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "skyrim-to-hd2"
 version = "0.1.0"
-description = "Convert Skyrim SE outfits + Erin/3BA BodySlide/RaceMenu heads or existing HD2 character mod bodies into Helldivers 2 IAS dual-packages and native HD2ModManager ZIPs"
+description = "Convert VRChat avatars/outfits (Route 1) or Skyrim SE outfits onto existing HD2 character mod bodies (Route 2) into Helldivers 2 IAS 2.0 and native HD2ModManager packages"
 readme = "README.md"
-license = "GPL-3.0-or-later"
+license = "AGPL-3.0-only"
 requires-python = ">=3.10"
 keywords = ["helldivers-2", "skyrim", "modding", "bodyslide", "nif", "ias"]
 classifiers = [
@@ -52,3 +52,10 @@ include = ["skyrim_to_hd2*"]
 
 [tool.setuptools.package-data]
 skyrim_to_hd2 = ["data/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = [
+    "_work", "out", "node_modules", ".git", "dist", "build",
+    "third_party", "tools", "console", "docs",
+]

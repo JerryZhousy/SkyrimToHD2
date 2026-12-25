@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <SliderPresets>
-    <Preset name="Milltina Lune Eclipse" set="CBBE 3BBB Body Amazing">
+    <Preset name="Default Curvy 3BA" set="CBBE 3BBB Body Amazing">
         <Group name="CBBE"/>
         <Group name="CBBE Bodies"/>
         <Group name="3BA"/>
         <Group name="3BBB"/>
-        <Group name="HD2 Milltina"/>
+        <Group name="SkyrimToHD2"/>
         <SetSlider name="AppleCheeks" size="big" value="80"/>
         <SetSlider name="Back" size="big" value="60"/>
         <SetSlider name="BackArch" size="big" value="80"/>

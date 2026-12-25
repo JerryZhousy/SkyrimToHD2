@@ -209,18 +209,62 @@ class Unit:
         out = []
         for v in range(s.num_vertices):
             o = base + v * stride
-            px, py, pz = struct.unpack_from("<3f", gpu, o + pos_c["byte_offset"]) if pos_c else (0, 0, 0)
+            if pos_c:
+                poff = o + pos_c["byte_offset"]
+                pfmt = pos_c["format_name"]
+                if pfmt == "vec4_half":
+                    px, py, pz, _ = struct.unpack_from("<4e", gpu, poff)
+                elif pfmt == "vec4_float":
+                    px, py, pz, _ = struct.unpack_from("<4f", gpu, poff)
+                else:
+                    px, py, pz = struct.unpack_from("<3f", gpu, poff)
+            else:
+                px, py, pz = (0, 0, 0)
             if nrm_c:
-                nv = u32(gpu, o + nrm_c["byte_offset"])
-                n = decode_oct_normal(nv)
+                noff = o + nrm_c["byte_offset"]
+                nfmt = nrm_c["format_name"]
+                if nfmt == "vec3_float":
+                    nx, ny, nz = struct.unpack_from("<3f", gpu, noff)
+                    ln = (nx * nx + ny * ny + nz * nz) ** 0.5
+                    n = (nx / ln, ny / ln, nz / ln) if ln > 1e-9 else (0.0, 0.0, 0.0)
+                elif nfmt == "vec4_float":
+                    nx, ny, nz, _ = struct.unpack_from("<4f", gpu, noff)
+                    ln = (nx * nx + ny * ny + nz * nz) ** 0.5
+                    n = (nx / ln, ny / ln, nz / ln) if ln > 1e-9 else (0.0, 0.0, 0.0)
+                elif nfmt == "vec4_half":
+                    nx, ny, nz, _ = struct.unpack_from("<4e", gpu, noff)
+                    ln = (nx * nx + ny * ny + nz * nz) ** 0.5
+                    n = (nx / ln, ny / ln, nz / ln) if ln > 1e-9 else (0.0, 0.0, 0.0)
+                else:
+                    n = decode_oct_normal(u32(gpu, noff))
             else:
                 n = (0.0, 0.0, 0.0)
             if bw_c:
-                w = struct.unpack_from("<4e", gpu, o + bw_c["byte_offset"])
+                woff = o + bw_c["byte_offset"]
+                wfmt = bw_c["format_name"]
+                if wfmt == "vec4_float":
+                    w = struct.unpack_from("<4f", gpu, woff)
+                elif wfmt in ("rgba_r8g8b8a8", "vec4_uint8"):
+                    w = tuple(b / 255.0 for b in gpu[woff:woff + 4])
+                elif wfmt == "vec4_1010102":
+                    packed_w = u32(gpu, woff)
+                    w = (
+                        (packed_w & 0x3FF) / 1023.0,
+                        ((packed_w >> 10) & 0x3FF) / 1023.0,
+                        ((packed_w >> 20) & 0x3FF) / 1023.0,
+                        (packed_w >> 30) / 3.0,
+                    )
+                else:
+                    w = struct.unpack_from("<4e", gpu, woff)
             else:
                 w = (0.0, 0.0, 0.0, 0.0)
             if bi_c:
-                bi = tuple(gpu[o + bi_c["byte_offset"]: o + bi_c["byte_offset"] + 4])
+                bioff = o + bi_c["byte_offset"]
+                bifmt = bi_c["format_name"]
+                if bifmt == "vec4_uint32":
+                    bi = struct.unpack_from("<4I", gpu, bioff)
+                else:
+                    bi = tuple(gpu[bioff:bioff + 4])
             else:
                 bi = (0, 0, 0, 0)
             out.append((v, (px, py, pz), n, w, bi))

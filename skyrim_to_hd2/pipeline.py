@@ -1,4 +1,9 @@
-"""End-to-end Skyrim Outfit + Erin/3BA Body + CharGen Head -> HD2 VPK / Patch pipeline."""
+"""Shared pipeline helpers and route dispatcher for SkyrimToHD2.
+
+Routes:
+- Route 1 (VRChat): `body.preset = "vrc_ias_pack"` or `"vrc_fbx"`
+- Route 2 (HD2 Base Mod): `body.preset = "hd2_mod"` (default)
+"""
 
 from __future__ import annotations
 
@@ -10,12 +15,9 @@ from typing import Any
 import numpy as np
 
 from .body_cull import (
-    align_head_to_body_neck,
-    cull_hidden_body_triangles,
     deduplicate_coplanar_overlays_and_glass_sheaths,
     extract_translucent_patterned_net_shells,
     is_body_skin_shape,
-    is_eye_overlay_or_helper_head_shape,
     is_hand_skin_shape,
     split_sheer_uniform_islands,
 )
@@ -32,29 +34,19 @@ from .config import ProjectConfig
 from .hd2_bridge import (
     Hd2RunResult,
     extract_hd2_patch_unit_meshes,
-    import_sources_to_library,
     lift_patch_sole_to_ground,
     relax_patch_shoulder_hump,
-    resolve_import_sources,
-    run_vpk2patch,
 )
 from .ias_exporter import (
     IasExportResult,
     PatchEntryPayload,
     TYPE_UNIT,
-    _load_ias_source_table_63,
     export_ias_dual_packages,
     export_native_armor_patch,
     parse_patch_toc,
     write_patch_triad,
 )
-from .ias_rig import IasCustomRigData, build_ias_custom_skeleton_and_shapes, extract_ias_unique_slot_meshes
-from .jslot_head import (
-    apply_skin_weighted_head_scale,
-    extract_jslot_head_scale,
-    extract_jslot_skin_tone,
-    load_head_from_jslot,
-)
+from .ias_rig import IasCustomRigData, extract_ias_unique_slot_meshes
 from .materials import (
     CompiledMaterial,
     MaterialCompiler,
@@ -65,12 +57,10 @@ from .materials import (
     sanitize_mat_name,
 )
 from .mo2 import Mo2Vfs
-from .native_shader_mat import build_translucent_prerequisite_zip
 from .nif_reader import NifFile, NifShape, read_nif
-from .preview import render_hd2_units_preview_sheet, render_source_preview_sheet
+from .preview import render_hd2_units_preview_sheet
 from .selector import apply_outfit_texture_selection
-from .skeleton import SkyrimSkeleton, align_shape_to_skeleton, build_source_rig_and_retarget, smooth_armpit_weight_cliffs
-from .source_writer import compile_source_model, write_vpk
+from .skeleton import SkyrimSkeleton, align_shape_to_skeleton, smooth_armpit_weight_cliffs
 
 
 @dataclass
@@ -88,6 +78,7 @@ class BuildReport:
     hd2_patch_path: str | None = None
     translucent_prereq_zip_path: str | None = None
     ias_armor: str | None = None
+    native_armors: list[str] = field(default_factory=list)
     ias_patch_dir: str | None = None
     ias_patch_zip_path: str | None = None
     ias_irpack_path: str | None = None
@@ -183,43 +174,6 @@ def inspect_project(cfg: ProjectConfig) -> dict[str, Any]:
         })
 
     head_info = None
-    if cfg.head.jslot:
-        jp = Path(cfg.head.jslot)
-        if jp.is_file():
-            try:
-                jdata = json.loads(jp.read_text(encoding="utf-8-sig"))
-                head_info = {
-                    "kind": "jslot",
-                    "jslot": str(jp),
-                    "head_parts": len(jdata.get("headParts") or []),
-                    "sculpt_blocks": len((jdata.get("morphs") or {}).get("sculpt") or []),
-                    "tint_layers": len(jdata.get("tintInfo") or []),
-                    "hair_override_jslot": cfg.head.hair_override_jslot or None,
-                    "head_scale": cfg.head.head_scale,
-                }
-            except Exception as exc:
-                head_info = {"kind": "jslot", "jslot": str(jp), "error": str(exc)}
-        else:
-            head_info = {"kind": "jslot", "jslot": str(jp), "exists": False}
-    elif cfg.head.chargen_nif and Path(cfg.head.chargen_nif).is_file():
-        hnf = read_nif(cfg.head.chargen_nif)
-        ft = cfg.head.chargen_facetint_dds or str(Path(cfg.head.chargen_nif).with_suffix(".dds"))
-        head_info = {
-            "kind": "chargen_nif",
-            "nif": str(Path(cfg.head.chargen_nif)),
-            "facetint_dds": ft if Path(ft).is_file() else None,
-            "shapes": [
-                {
-                    "name": s.name,
-                    "verts": len(s.vertices),
-                    "tris": len(s.triangles),
-                    "diffuse": s.shader.diffuse_path,
-                    "skipped_overlay": is_eye_overlay_or_helper_head_shape(s),
-                }
-                for s in hnf.shapes
-            ],
-        }
-
     hd2_base_info = None
     if cfg.body.preset.lower() == "hd2_mod" and cfg.body.base_hd2_mod.strip():
         try:
@@ -374,19 +328,42 @@ def _render_hd2_post_retarget_preview(
     hd2_res: Hd2RunResult,
     out_dir: Path,
     model_folder: str,
+    compiled_materials: list[CompiledMaterial] | None = None,
 ) -> str | None:
-    """Render the post-`vpk2patch` multi-view sheet; returns its path (or None)."""
+    """Render the post-`vpk2patch` multi-view sheet; returns its path (or None).
+
+    When ``compiled_materials`` are supplied and the sibling ``sections.json`` maps Unit material
+    IDs back to compiled material names, the sheet is rendered with the real albedo textures
+    (colored preview); otherwise it falls back to the flat per-Unit palette sheet.
+    """
     if not hd2_res.patch_file:
         return None
     unit_meshes = extract_hd2_patch_unit_meshes(cfg, hd2_res.patch_file)
     if not unit_meshes:
         return None
     hd2_prev = out_dir / f"{model_folder}_preview_hd2.png"
-    render_hd2_units_preview_sheet(
-        unit_meshes=unit_meshes,
-        output_path=hd2_prev,
-        panel_size=max(360, min(cfg.preview.width, 720)),
-    )
+    panel = max(360, min(cfg.preview.width, 720))
+    rendered_textured = False
+    if compiled_materials:
+        try:
+            from .hd2_bridge import extract_hd2_patch_unit_sections, patch_section_material_names
+            from .preview import render_hd2_textured_preview_sheet
+
+            sections = extract_hd2_patch_unit_sections(cfg, hd2_res.patch_file)
+            names = patch_section_material_names(hd2_res.patch_file)
+            by_name = {m.name: m for m in compiled_materials}
+            mats_by_id = {mid: by_name.get(nm) for mid, nm in names.items()}
+            if sections and any(m is not None for m in mats_by_id.values()):
+                render_hd2_textured_preview_sheet(sections, mats_by_id, hd2_prev, panel_size=panel)
+                rendered_textured = True
+        except Exception:
+            rendered_textured = False
+    if not rendered_textured:
+        render_hd2_units_preview_sheet(
+            unit_meshes=unit_meshes,
+            output_path=hd2_prev,
+            panel_size=panel,
+        )
 
     if "normals" in (cfg.preview.diagnostics or []):
         _render_normal_winding_diagnostic(cfg, unit_meshes, out_dir, model_folder)
@@ -456,8 +433,15 @@ def _export_ias_track(
     ias_custom_rig: IasCustomRigData | None,
     preview_icon: Path | None,
     model_folder: str,
+    textured_materials: dict[int, CompiledMaterial | None] | None = None,
 ) -> tuple[IasExportResult, str | None, list[str]]:
-    """Export the IAS dual package and render its preview sheet."""
+    """Export the IAS dual package and render its preview sheet.
+
+    When ``textured_materials`` (materialId -> CompiledMaterial, usually from the sibling
+    ``sections.json``) is supplied and the exported IAS Units still carry those material IDs,
+    the preview is rendered with real albedo textures; otherwise it falls back to the flat
+    per-Unit palette sheet.
+    """
     t_res = export_ias_dual_packages(
         cfg,
         vpk2patch_mod_dir,
@@ -474,14 +458,33 @@ def _export_ias_track(
         t_warns.append(f"IAS export validation reported an issue: {detail}")
     elif cfg.preview.enabled and t_res.ias_patch_dir:
         try:
-            ias_meshes = extract_ias_unique_slot_meshes(t_res.ias_patch_dir, t_res.published_units)
-            if ias_meshes:
-                ias_prev = out_dir / f"{model_folder}_preview_ias.png"
-                render_hd2_units_preview_sheet(
-                    unit_meshes=ias_meshes,
-                    output_path=ias_prev,
-                    panel_size=max(360, min(cfg.preview.width, 720)),
-                )
+            ias_prev = out_dir / f"{model_folder}_preview_ias.png"
+            panel = max(360, min(cfg.preview.width, 720))
+            rendered = False
+            if textured_materials and any(m is not None for m in textured_materials.values()):
+                from .hd2_bridge import extract_hd2_patch_unit_sections
+                from .preview import render_hd2_textured_preview_sheet
+
+                sections: list[dict[str, Any]] = []
+                for pf in sorted(t_res.ias_patch_dir.glob("*.patch_0")):
+                    if pf.name.lower().startswith("9ba626afa44a3aa3"):
+                        continue
+                    sections.extend(extract_hd2_patch_unit_sections(cfg, pf))
+                if sections:
+                    render_hd2_textured_preview_sheet(
+                        sections, textured_materials, ias_prev, panel_size=panel, title_prefix="IAS Colored",
+                    )
+                    rendered = True
+            if not rendered:
+                ias_meshes = extract_ias_unique_slot_meshes(t_res.ias_patch_dir, t_res.published_units)
+                if ias_meshes:
+                    render_hd2_units_preview_sheet(
+                        unit_meshes=ias_meshes,
+                        output_path=ias_prev,
+                        panel_size=panel,
+                    )
+                    rendered = True
+            if rendered:
                 t_prev = str(ias_prev)
         except Exception as exc_prev:
             t_warns.append(f"IAS custom-skeleton preview render skipped: {exc_prev}")
@@ -500,6 +503,7 @@ def _export_tracks(
     preview_icon: Path | None,
     model_folder: str,
     warnings: list[str],
+    textured_materials: dict[int, CompiledMaterial | None] | None = None,
 ) -> _TrackExportResult:
     """Run the Native and/or IAS export track(s) selected by `output_mode`."""
     result = _TrackExportResult()
@@ -514,6 +518,7 @@ def _export_tracks(
         return _export_ias_track(
             cfg, vpk2patch_mod_dir, out_dir, work_dir,
             jiggle_names, ias_custom_rig, preview_icon, model_folder,
+            textured_materials=textured_materials,
         )
 
     def _take_native(payload: tuple[Path, Path | None, list[str]]) -> None:
@@ -747,156 +752,6 @@ def _load_body_shapes(
     return body_shapes
 
 
-@dataclass
-class _HeadStage:
-    """Result of stage 3 (head loading + head scale)."""
-
-    shapes: list[tuple[NifShape, str]] = field(default_factory=list)
-    nifs: list[NifFile] = field(default_factory=list)
-    facetint_path: Path | None = None
-    diag_logs: list[str] = field(default_factory=list)
-
-
-def _load_head_shapes(
-    cfg: ProjectConfig,
-    vfs: Mo2Vfs,
-    skel: SkyrimSkeleton,
-    exc_shapes_low: list[str],
-    loaded_nifs: list[NifFile],
-    work_dir: Path,
-    warnings: list[str],
-) -> _HeadStage:
-    """Stage 3: load the head from a RaceMenu `.jslot` or a CharGen `.nif`, plus extra head NIFs."""
-    stage = _HeadStage()
-    bsa_cache_dir = work_dir / "_bsa_cache"
-
-    if cfg.head.jslot:
-        j_nifs, j_shapes, j_logs = load_head_from_jslot(cfg.head.jslot, cfg, vfs, bsa_cache_dir)
-        loaded_nifs.extend(j_nifs)
-        stage.nifs.extend(j_nifs)
-        for s, role_pref in j_shapes:
-            if cfg.head.skip_eye_overlay and is_eye_overlay_or_helper_head_shape(s):
-                continue
-            if any(ex in s.name.lower() for ex in exc_shapes_low):
-                continue
-            align_shape_to_skeleton(s, skel)
-            stage.shapes.append((s, role_pref))
-        for jl in j_logs:
-            if "missing" in jl.lower():
-                warnings.append(jl)
-        # Keep jslot logs for build_report
-        stage.diag_logs = list(j_logs)
-    elif cfg.head.chargen_nif:
-        hp = Path(cfg.head.chargen_nif)
-        if not hp.is_file():
-            raise FileNotFoundError(f"CharGen head NIF not found: {hp}")
-        if cfg.head.chargen_facetint_dds and Path(cfg.head.chargen_facetint_dds).is_file():
-            stage.facetint_path = Path(cfg.head.chargen_facetint_dds)
-        else:
-            sib = hp.with_suffix(".dds")
-            if sib.is_file():
-                stage.facetint_path = sib
-        hnf = read_nif(hp)
-        loaded_nifs.append(hnf)
-        stage.nifs.append(hnf)
-        for s in hnf.shapes:
-            if cfg.head.skip_eye_overlay and is_eye_overlay_or_helper_head_shape(s):
-                continue
-            if cfg.head.skip_mouth_interior and "mouth" in s.name.lower():
-                continue
-            if any(ex in s.name.lower() for ex in exc_shapes_low):
-                continue
-            align_shape_to_skeleton(s, skel)
-            stage.shapes.append((s, "head"))
-
-    for extra_p in cfg.head.extra_head_nifs:
-        ep = Path(extra_p)
-        if not ep.is_file():
-            resolved = vfs.resolve(extra_p)
-            ep = resolved if resolved else ep
-        if ep.is_file():
-            enf = read_nif(ep)
-            loaded_nifs.append(enf)
-            stage.nifs.append(enf)
-            for s in enf.shapes:
-                align_shape_to_skeleton(s, skel)
-                stage.shapes.append((s, f"head_{sanitize_mat_name(ep.stem)}"))
-
-    _apply_head_scale(cfg, skel, stage.shapes, stage.nifs, stage.diag_logs)
-    return stage
-
-
-def _apply_head_scale(
-    cfg: ProjectConfig,
-    skel: SkyrimSkeleton,
-    head_shapes: list[tuple[NifShape, str]],
-    head_nifs: list[NifFile],
-    diag_logs: list[str],
-) -> None:
-    """Scale the head around the `NPC Head [Head]` pivot with skin weights so the neck ring stays locked.
-
-    Head/hair SMP extra bone origins are scaled around the same pivot so jiggle chains stay
-    aligned with the hair.
-    """
-    jslot_hscale = extract_jslot_head_scale(cfg.head.jslot) if cfg.head.jslot else 1.0
-    eff_head_scale = float(cfg.head.head_scale) * float(jslot_hscale)
-    if abs(eff_head_scale - 1.0) <= 1e-4 or not head_shapes:
-        return
-    hpiv = skel.pos("NPC Head [Head]")
-    if hpiv is None:
-        return
-    apply_skin_weighted_head_scale([s for s, _ in head_shapes], hpiv, eff_head_scale)
-    non_head_b = ("spine", "clavicle", "pelvis", "com", "root", "neck", "breast", "butt", "thigh", "calf")
-    for hnf_item in head_nifs:
-        for node in hnf_item.nodes.values():
-            if not node.name or skel.pos(node.name) is not None:
-                continue
-            if any(tok in node.name.lower() for tok in non_head_b) and "head" not in node.name.lower():
-                continue
-            pos3 = node.world_matrix[:3, 3]
-            if float(pos3[2]) > float(hpiv[2]) - 15.0:
-                node.world_matrix = node.world_matrix.copy()
-                node.world_matrix[:3, 3] = hpiv + (pos3 - hpiv) * eff_head_scale
-    if cfg.head.jslot and abs(jslot_hscale - 1.0) > 1e-4:
-        diag_logs.append(f"jslot applied skin-weighted NPC Head scale={jslot_hscale:.3f} (effective={eff_head_scale:.3f})")
-
-
-def _align_neck_seam(
-    cfg: ProjectConfig,
-    head_shapes: list[tuple[NifShape, str]],
-    body_shapes: list[tuple[NifShape, str]],
-) -> np.ndarray:
-    """Shift the head so its neck ring welds onto the body neck ring; returns the applied delta."""
-    if not (cfg.head.align_neck_seam and head_shapes and body_shapes):
-        return np.zeros(3, dtype=np.float64)
-    return align_head_to_body_neck(
-        [s for s, _ in head_shapes],
-        [s for s, _ in body_shapes],
-    )
-
-
-def _cull_hidden_body_shapes(
-    cfg: ProjectConfig,
-    body_shapes: list[tuple[NifShape, str]],
-    outfit_shapes: list[tuple[NifShape, str]],
-) -> tuple[list[tuple[NifShape, str]], int]:
-    """Stage 4: drop body skin triangles fully hidden behind opaque outfit cloth (never hands/feet)."""
-    if not (cfg.body.cull_hidden_triangles and body_shapes and outfit_shapes):
-        return body_shapes, 0
-    cloth_only = [s for s, _ in outfit_shapes]
-    culled_total = 0
-    culled_body_shapes: list[tuple[NifShape, str]] = []
-    for s, role in body_shapes:
-        if role in ("body_hands", "body_feet"):
-            culled_body_shapes.append((s, role))
-            continue
-        s_out, n_rem = cull_hidden_body_triangles(s, cloth_only, margin=cfg.body.cull_margin)
-        culled_total += n_rem
-        if len(s_out.triangles) > 0:
-            culled_body_shapes.append((s_out, role))
-    return culled_body_shapes, culled_total
-
-
 def _compile_all_materials(
     cfg: ProjectConfig,
     vfs: Mo2Vfs,
@@ -907,22 +762,20 @@ def _compile_all_materials(
     body_shapes: list[tuple[NifShape, str]],
     outfit_shapes: list[tuple[NifShape, str]],
 ) -> tuple[str, list[CompiledMaterial], list[tuple[NifShape, str, bool]]]:
-    """Stage 5: compile every shape's DDS material set (VTF + VMT).
+    """Compile every shape's DDS material set (VTF + VMT).
 
     Returns `(model_folder, compiled_materials, all_tagged_shapes)` where each tagged shape is
     `(shape, material_name, is_toggleable)`.
     """
     model_folder = sanitize_mat_name(cfg.name)
-    skin_tone_lift = extract_jslot_skin_tone(cfg.head.jslot) if cfg.head.jslot else None
-    has_erin_head = any("erin" in s.name.lower() or "erin" in (s.shader.diffuse_path or "").lower() for s, _ in head_shapes)
     mat_compiler = MaterialCompiler(
         cfg=cfg,
         vfs=vfs,
         model_folder=model_folder,
         cache_dir=tex_cache,
         facetint_path=facetint_path,
-        skin_tone_lift=skin_tone_lift,
-        use_erin_skin=(cfg.body.preset.lower() == "erin" or has_erin_head),
+        skin_tone_lift=None,
+        use_erin_skin=False,
         decoder=tex_decoder,
     )
 
@@ -953,366 +806,40 @@ def _compile_all_materials(
     return model_folder, compiled_materials, all_tagged_shapes
 
 
-def _build_rig_and_vpk(
-    cfg: ProjectConfig,
-    skel: SkyrimSkeleton,
-    loaded_nifs: list[NifFile],
-    all_tagged_shapes: list[tuple[NifShape, str, bool]],
-    compiled_materials: list[CompiledMaterial],
-    out_dir: Path,
-    work_dir: Path,
-    model_folder: str,
-) -> tuple[list[Any], list[Any], dict[str, Any], dict[str, Any], Path]:
-    """Stages 6-7: repose A-pose -> ValveBiped T-pose, then compile MDL/VVD/VTX + VMT/VTF into a VPK."""
-    extra_world, extra_parents = _collect_extra_bone_hierarchy(loaded_nifs)
-    bones, retargeted_parts, _bone_map = build_source_rig_and_retarget(
-        shapes=all_tagged_shapes,
-        skel=skel,
-        cfg=cfg.rig,
-        extra_bone_world=extra_world,
-        extra_bone_parents=extra_parents,
-    )
-
-    model_stem = "models/survivors/survivor_namvet"
-    internal_mdl_name = "survivors/survivor_namvet.mdl"
-    material_dir = f"models/{model_folder}"
-    mdl_bytes, vvd_bytes, vtx_bytes = compile_source_model(
-        model_internal_name=internal_mdl_name,
-        material_folder=material_dir,
-        bones=bones,
-        parts=retargeted_parts,
-        materials=compiled_materials,
-    )
-
-    vpk_files: dict[str, bytes] = {
-        f"{model_stem}.mdl": mdl_bytes,
-        f"{model_stem}.vvd": vvd_bytes,
-        f"{model_stem}.dx90.vtx": vtx_bytes,
-    }
-    for cm in compiled_materials:
-        vpk_files[f"materials/{material_dir}/{cm.name}.vmt"] = cm.vmt_text.encode("utf-8")
-        for tstem, tbytes in cm.textures.items():
-            vpk_files[f"materials/{material_dir}/{tstem}.vtf"] = tbytes
-
-    vpk_path = (work_dir if cfg.hd2.package_as_zip and not cfg.hd2.keep_unpacked else out_dir) / f"{model_folder}.vpk"
-    write_vpk(vpk_path, vpk_files)
-    return bones, retargeted_parts, extra_world, extra_parents, vpk_path
-
-
 def run_pipeline(cfg: ProjectConfig) -> BuildReport:
-    """Execute full Skyrim -> BodySlide Morph -> Source VPK -> HD2 vpk2patch (+ previews) pipeline,
-    or the Blender + HD2SDK-CommunityEdition existing-HD2-mod body extraction + Skyrim outfit pipeline
-    when `cfg.body.base_hd2_mod` is configured.
+    """Dispatch conversion to Route 1 (VRChat) or Route 2 (HD2 Base Mod).
+
+    - Route 1A (`body.preset = "vrc_ias_pack"` + `body.vrc_fbx`): VRChat FBX -> IAS pack body -> Route 2 outfit fitting.
+    - Route 1B (`body.preset = "vrc_fbx"` + `body.vrc_fbx`): VRChat FBX standalone export (supports VRC outfits & lilToon).
+    - Route 2  (`body.preset = "hd2_mod"` + `body.base_hd2_mod`): existing HD2 character mod base + Skyrim outfit fitting.
     """
-    if cfg.body.preset.lower() == "hd2_mod" and cfg.body.base_hd2_mod.strip():
+    preset_low = (cfg.body.preset or "").strip().lower()
+
+    if preset_low == "vrc_fbx":
+        if not cfg.body.vrc_fbx.strip():
+            raise ValueError("Route 1B (`vrc_fbx`) requires `body.vrc_fbx` to be set to a VRChat FBX/archive path.")
+        from .vrc_pipeline import run_vrc_fbx_pipeline
+        return run_vrc_fbx_pipeline(cfg)
+
+    if preset_low == "vrc_ias_pack":
+        if not cfg.body.vrc_fbx.strip():
+            raise ValueError("Route 1A (`vrc_ias_pack`) requires `body.vrc_fbx` to be set to a VRChat FBX/archive path.")
+        from .vrc_ias_pack import run_vrc_ias_base_pipeline, run_vrc_ias_pack_pipeline
+
+        if getattr(cfg.body, "vrc_base_only", False):
+            return run_vrc_ias_base_pipeline(cfg)
+        return run_vrc_ias_pack_pipeline(cfg)
+
+    if preset_low == "hd2_mod":
+        if not cfg.body.base_hd2_mod.strip():
+            raise ValueError(
+                "Route 2 (`hd2_mod`) requires `body.base_hd2_mod` to be set "
+                "(existing HD2 character mod name, substring, or directory path; run `list-hd2-mods` to inspect)."
+            )
         from .hd2_base_mod import run_hd2_base_mod_pipeline
         return run_hd2_base_mod_pipeline(cfg)
 
-    out_dir = Path(cfg.output_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    work_dir = out_dir if cfg.hd2.keep_unpacked else (out_dir / "_work")
-    work_dir.mkdir(parents=True, exist_ok=True)
-    tex_cache = work_dir / "_tex_cache"
-    warnings: list[str] = []
-
-    vfs = Mo2Vfs(cfg)
-    skel_path = vfs.resolve_skeleton()
-    skel = SkyrimSkeleton.load(skel_path)
-    diff_cache = DiffCache()
-    shared_tex_decoder = TextureDecoder(cfg.paths.texconv, tex_cache)
-
-    # Resolve BodySlide presets (default: "Vanta Luxe")
-    body_bs: BodySlidePreset | None = resolve_preset(cfg.body.bodyslide_preset, vfs)
-    if cfg.body.bodyslide_preset and cfg.body.bodyslide_preset.lower() not in ("none", "off", "false") and body_bs is None:
-        warnings.append(f"BodySlide preset {cfg.body.bodyslide_preset!r} not found in MO2; falling back to unmorphed NIFs.")
-
-    outfit_bs_spec = cfg.outfit.bodyslide_preset if cfg.outfit.bodyslide_preset else cfg.body.bodyslide_preset
-    outfit_bs: BodySlidePreset | None = resolve_preset(outfit_bs_spec, vfs)
-    if outfit_bs_spec and outfit_bs_spec.lower() not in ("none", "off", "false") and outfit_bs is None and outfit_bs_spec != cfg.body.bodyslide_preset:
-        warnings.append(f"Outfit BodySlide preset {outfit_bs_spec!r} not found in MO2; falling back to unmorphed outfit NIFs.")
-
-    morphed_sets_log: list[dict[str, Any]] = []
-    loaded_nifs: list[NifFile] = []
-
-    exc_shapes_low = [x.lower() for x in cfg.outfit.exclude_shapes]
-
-    # ── 1. Load Outfit NIFs (with live BodySlide morphing when preset active!) ──
-    outfit_stage = _load_outfit_shapes(
-        cfg, vfs, skel, outfit_bs, shared_tex_decoder, diff_cache,
-        exc_shapes_low, morphed_sets_log, loaded_nifs,
+    raise ValueError(
+        f"Unsupported body.preset {cfg.body.preset!r}. The standalone Skyrim Erin/3BA body route has been removed. "
+        "Use Route 1 (`vrc_ias_pack` / `vrc_fbx` with `body.vrc_fbx`) or Route 2 (`hd2_mod` with `body.base_hd2_mod`)."
     )
-    outfit_shapes = outfit_stage.shapes
-    outfit_has_boots = outfit_stage.has_boots
-    armpit_diag_logs = outfit_stage.diag_logs
-
-    # ── 2. Load Body NIFs (3BA or Erin, morphed with BodySlide preset!) ──
-    body_shapes = _load_body_shapes(
-        cfg, vfs, skel, body_bs, outfit_has_boots, diff_cache,
-        exc_shapes_low, morphed_sets_log, loaded_nifs,
-    )
-
-    # ── 3. Load Head from RaceMenu `.jslot` OR CharGen `.nif` (+ optional extra ears/tail/hair) ──
-    head_stage = _load_head_shapes(cfg, vfs, skel, exc_shapes_low, loaded_nifs, work_dir, warnings)
-    head_shapes = head_stage.shapes
-    facetint_path = head_stage.facetint_path
-    jslot_diag_logs = head_stage.diag_logs
-
-    # Align head neck seam cleanly onto body neck seam
-    neck_delta = _align_neck_seam(cfg, head_shapes, body_shapes)
-
-    # ── 4. Cull hidden body skin triangles covered by opaque outfit (never cull hands/feet!) ──
-    body_shapes, culled_total = _cull_hidden_body_shapes(cfg, body_shapes, outfit_shapes)
-
-    # ── 5. Compile Materials (DDS -> VTF + VMT) ──────────────────────────
-    model_folder, compiled_materials, all_tagged_shapes = _compile_all_materials(
-        cfg, vfs, tex_cache, shared_tex_decoder, facetint_path,
-        head_shapes, body_shapes, outfit_shapes,
-    )
-
-    # ── 6 & 7. Repose Skyrim A-pose -> ValveBiped T-pose, then compile MDL/VVD/VTX -> VPK ──
-    bones, retargeted_parts, extra_world, extra_parents, vpk_path = _build_rig_and_vpk(
-        cfg, skel, loaded_nifs, all_tagged_shapes, compiled_materials,
-        out_dir, work_dir, model_folder,
-    )
-
-    # ── 8 & 9a. Overlap Source preview + IAS custom skeleton with external vpk2patch subprocess
-    source_preview_path: str | None = None
-    hd2_res: Hd2RunResult | None = None
-    ias_res: IasExportResult | None = None
-    ias_custom_rig: IasCustomRigData | None = None
-    hd2_preview_path: str | None = None
-    ias_preview_path: str | None = None
-    native_out_dir: Path | None = None
-    native_zip_path: Path | None = None
-    output_mode = (cfg.hd2.output_mode or "both").lower()
-
-    def _build_source_prev() -> str | None:
-        if cfg.preview.enabled and cfg.preview.render_source_pose:
-            prev_file = out_dir / f"{model_folder}_preview_source.png"
-            render_source_preview_sheet(
-                parts=retargeted_parts,
-                materials=compiled_materials,
-                bones=bones,
-                output_path=prev_file,
-                panel_size=max(360, min(cfg.preview.width, 720)),
-            )
-            return str(prev_file)
-        return None
-
-    def _build_ias_rig() -> IasCustomRigData | None:
-        src_block_63, src_names_63, _ = _load_ias_source_table_63(cfg)
-        return build_ias_custom_skeleton_and_shapes(
-            cfg=cfg,
-            shapes=all_tagged_shapes,
-            skel=skel,
-            extra_bone_world=extra_world,
-            extra_bone_parents=extra_parents,
-            source_block_63=src_block_63,
-            source_names_63=src_names_63,
-        )
-
-    want_ias_rig = bool(cfg.hd2.run_vpk2patch and output_mode in ("both", "ias") and cfg.rig.ias_custom_skeleton)
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        fut_prev = pool.submit(_build_source_prev)
-        fut_rig = pool.submit(_build_ias_rig) if want_ias_rig else None
-        fut_vpk = pool.submit(run_vpk2patch, cfg, vpk_path, work_dir, skip_import=True) if cfg.hd2.run_vpk2patch else None
-
-        source_preview_path = fut_prev.result()
-        if fut_rig is not None:
-            try:
-                ias_custom_rig = fut_rig.result()
-            except Exception as exc:
-                warnings.append(f"IAS custom skeleton build failed, falling back to vpk2patch skeleton: {exc}")
-                ias_custom_rig = None
-        if fut_vpk is not None:
-            hd2_res = fut_vpk.result()
-
-    if hd2_res is not None:
-        if not hd2_res.ok:
-            warnings.append("hd2mod.exe vpk2patch reported an error; inspect hd2_logs in build_report.json.")
-        else:
-            _activate_emissive_and_translucent_materials(cfg, hd2_res, compiled_materials, work_dir, warnings)
-            _postprocess_patch_geometry(cfg, hd2_res)
-
-            if cfg.preview.enabled and cfg.preview.render_hd2_post_retarget and hd2_res.patch_file:
-                try:
-                    hd2_preview_path = _render_hd2_post_retarget_preview(cfg, hd2_res, out_dir, model_folder)
-                except Exception as exc:
-                    warnings.append(f"Post-vpk2patch preview render skipped: {exc}")
-
-            preview_icon = Path(source_preview_path) if source_preview_path else (Path(hd2_preview_path) if hd2_preview_path else None)
-            exports = _export_tracks(
-                cfg,
-                hd2_res,
-                out_dir=out_dir,
-                work_dir=work_dir,
-                output_mode=output_mode,
-                jiggle_names=[b.name for b in bones if b.is_jiggle],
-                ias_custom_rig=ias_custom_rig,
-                preview_icon=preview_icon,
-                model_folder=model_folder,
-                warnings=warnings,
-            )
-            native_out_dir = exports.native_out_dir
-            native_zip_path = exports.native_zip_path
-            ias_res = exports.ias_res
-            ias_preview_path = exports.ias_preview_path
-
-    translucent_prereq_zip_path: Path | None = None
-    has_native_latex = any(
-        cm.translucent_spec is not None and cm.translucent_spec.get("kind") in ("native_latex", "native_cutout_emissive")
-        for cm in compiled_materials
-    )
-    if (
-        has_native_latex
-        and cfg.materials.latex_translucent_prereq_zip
-        and cfg.materials.latex_use_prereq_queues
-        and cfg.paths.hd2_game_data
-    ):
-        try:
-            prereq_out = out_dir / f"{model_folder}_prereq_ee6b1ba7e22d71ed.zip"
-            translucent_prereq_zip_path = build_translucent_prerequisite_zip(
-                output_zip=prereq_out,
-                game_data_dir=Path(cfg.paths.hd2_game_data),
-                hd2mod_exe=Path(cfg.paths.hd2mod_exe) if cfg.paths.hd2mod_exe else None,
-                cache_dir=work_dir / "_tex_cache" / "_carrier_cache",
-            )
-            if hd2_res is not None:
-                hd2_res.logs.append(f"Built shared translucent prerequisite ZIP: {translucent_prereq_zip_path}")
-        except Exception as exc:
-            warnings.append(
-                "Translucent render_config prerequisite ZIP export failed: "
-                f"{exc} — materials are routed to the s2h_translucent_* queues, so this build must not be "
-                "delivered; run `python -m skyrim_to_hd2 refresh-prereq -c <config>` and rebuild."
-            )
-
-    import_result: dict[str, Any] | None = None
-    compression_results: list[dict[str, Any]] = []
-    if cfg.hd2.package_compression and cfg.hd2.package_compression != "off":
-        from .pack import compress_packages
-
-        pkg_targets = [
-            p
-            for p in (
-                native_zip_path,
-                ias_res.ias_patch_zip_path if ias_res else None,
-                ias_res.ias2_zip_path if ias_res else None,
-                ias_res.irpack_zip_path if ias_res else None,
-                translucent_prereq_zip_path,
-            )
-            if p is not None and Path(p).is_file()
-        ]
-        try:
-            compression_results = compress_packages(
-                pkg_targets,
-                method=cfg.hd2.package_compression,
-                level=int(cfg.hd2.package_compression_level or 9),
-                keep_zip=bool(cfg.hd2.package_compression_keep_zip or cfg.hd2.auto_import),
-                lzma_level=int(getattr(cfg.hd2, "package_compression_7z_level", 5) or 5),
-                lzma_dict=str(getattr(cfg.hd2, "package_compression_7z_dict", "8m") or "8m"),
-            )
-            for entry in compression_results:
-                msg = (
-                    f"Recompressed {Path(entry['path']).name}: "
-                    f"{entry['before'] / 1048576:.1f} MB -> {entry['after'] / 1048576:.1f} MB "
-                    f"({entry['method']})"
-                )
-                if hd2_res is not None:
-                    hd2_res.logs.append(msg)
-        except Exception as exc:
-            warnings.append(
-                f"Post-build package recompression failed ({cfg.hd2.package_compression}): {exc} — "
-                "the original packages are untouched and still importable."
-            )
-            compression_results = []
-
-    if cfg.hd2.auto_import:
-        sources = resolve_import_sources(
-            cfg,
-            mode=output_mode,
-            ias2_zip=ias_res.ias2_zip_path if ias_res else None,
-            ias_patch_zip=ias_res.ias_patch_zip_path if ias_res else None,
-            native_zip=native_zip_path,
-            prereq_zip=translucent_prereq_zip_path,
-        )
-        if not sources:
-            if hd2_res is not None:
-                hd2_res.logs.append("Auto-import skipped: no importable package was produced")
-        else:
-            import_result = import_sources_to_library(cfg, sources, out_dir, cfg.hd2.add_to_profile)
-            if hd2_res is not None:
-                if import_result.get("skipped"):
-                    hd2_res.logs.append(f"Auto-import skipped: {import_result['skipped']}")
-                else:
-                    for entry in import_result.get("sources", []):
-                        nm = Path(entry.get("source", "?")).name
-                        if entry.get("error"):
-                            hd2_res.logs.append(f"Auto-import failed for {nm}: {entry['error']}")
-                        elif entry.get("applied"):
-                            hd2_res.logs.append(f"Imported into HD2ModManager library: {nm}")
-                        else:
-                            hd2_res.logs.append(
-                                f"Import plan validated for {nm} (pass --import-apply or set hd2.confirm_import=true to apply)"
-                            )
-
-    # ── 10. Save Build Report ────────────────────────────────────────────
-    all_hd2_logs = list(armpit_diag_logs) + list(jslot_diag_logs) + list(hd2_res.logs if hd2_res else [])
-    if ias_res:
-        all_hd2_logs.extend(ias_res.logs)
-
-    report = BuildReport(
-        name=cfg.name,
-        output_dir=str(out_dir),
-        vpk_path=str(vpk_path),
-        source_preview_path=source_preview_path,
-        hd2_preview_path=hd2_preview_path,
-        ias_preview_path=ias_preview_path,
-        ias_custom_skeleton=(ias_custom_rig is not None),
-        output_mode=output_mode,
-        native_patch_dir=str(native_out_dir) if native_out_dir else (str(hd2_res.patch_file.parent) if (hd2_res and hd2_res.patch_file and output_mode in ("both", "native")) else None),
-        native_zip_path=str(native_zip_path) if native_zip_path else None,
-        hd2_patch_path=str(hd2_res.patch_file) if (hd2_res and hd2_res.patch_file) else None,
-        translucent_prereq_zip_path=str(translucent_prereq_zip_path) if translucent_prereq_zip_path else None,
-        ias_armor=ias_res.armor_code if ias_res else None,
-        ias_patch_dir=str(ias_res.ias_patch_dir) if (ias_res and ias_res.ias_patch_dir) else None,
-        ias_patch_zip_path=str(ias_res.ias_patch_zip_path) if (ias_res and ias_res.ias_patch_zip_path) else None,
-        ias_irpack_path=str(ias_res.irpack_zip_path) if (ias_res and ias_res.irpack_zip_path) else None,
-        ias2_zip_path=str(ias_res.ias2_zip_path) if (ias_res and ias_res.ias2_zip_path) else None,
-        ias_validation=ias_res.validation if ias_res else {},
-        ias2_validation=ias_res.ias2_validation if ias_res else {},
-        bodyslide_preset_body=body_bs.name if body_bs else None,
-        bodyslide_preset_outfit=outfit_bs.name if outfit_bs else None,
-        bodyslide_morphed_sets=morphed_sets_log,
-        total_vertices=sum(len(p.vertices) for p in retargeted_parts),
-        total_triangles=sum(len(p.triangles) for p in retargeted_parts),
-        bone_count=len(bones),
-        jiggle_bone_count=sum(1 for b in bones if b.is_jiggle),
-        culled_body_triangles=culled_total,
-        neck_align_delta=[round(float(x), 3) for x in neck_delta],
-        parts=[
-            {
-                "name": p.name,
-                "material": p.material_key,
-                "vertices": len(p.vertices),
-                "triangles": len(p.triangles),
-                "toggleable": p.toggleable,
-            }
-            for p in retargeted_parts
-        ],
-        materials=[
-            {
-                "name": m.name,
-                "textures": sorted(m.textures.keys()),
-                "diagnostics": m.diagnostics,
-            }
-            for m in compiled_materials
-        ],
-        hd2_logs=all_hd2_logs,
-        import_result=import_result,
-        package_compression=compression_results,
-        warnings=warnings,
-    )
-
-    report_path = out_dir / "build_report.json"
-    report_path.write_text(json.dumps(report.__dict__, ensure_ascii=False, indent=2), encoding="utf-8")
-    return report

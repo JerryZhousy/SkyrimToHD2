@@ -1,11 +1,12 @@
 # Python
 __pycache__/
 *.py[cod]
+!third_party/**/*.pyd
 *$py.class
 *.egg-info/
 .eggs/
-build/
-dist/
+/build/
+/dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -33,7 +34,13 @@ _tex_cache/
 # Local personal configs & presets (keep *.example.json and built-in BodySlide XML tracked)
 configs/*
 !configs/*.example.json
-!configs/Milltina Lune Eclipse.xml
+!configs/Default Curvy 3BA.xml
+
+# Node / IDE caches
+node_modules/
+.next/
+.next-dev/
+*.tsbuildinfo
 
 # IDE & OS
 .vscode/

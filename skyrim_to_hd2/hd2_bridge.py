@@ -309,6 +309,233 @@ def _manifest_display_name(zip_path: Path) -> str | None:
     return None
 
 
+IAS_ROLE_NOTES_PREFIX = "[IAS 2.0 角色 "
+
+
+def _manifest_identity(zip_path: Path) -> tuple[str | None, str | None]:
+    """Read `(Name, Guid)` from a built package's `manifest.json` (lower-cased Guid)."""
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            for name in zf.namelist():
+                if name.endswith("manifest.json"):
+                    data = json.loads(zf.read(name).decode("utf-8-sig"))
+                    nm = data.get("Name")
+                    gd = data.get("Guid")
+                    return (str(nm) if nm else None, str(gd).lower() if gd else None)
+    except Exception:
+        return None, None
+    return None, None
+
+
+def _is_ias2_ready_zip(zip_path: Path) -> bool:
+    """True when `zip_path` is a ready IAS 2.0 package (`hd2mod ias convert2` output).
+
+    The project names these `*_ias2.zip`; their manifest carries an `Addon` option wrapping the
+    patch payload. Native / prereq packages have neither an `Options` block nor an `Addon/` dir.
+    """
+    if zip_path.name.lower().endswith("_ias2.zip"):
+        return True
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            names = zf.namelist()
+            if not any(n.startswith("Addon/") and ".patch_" in n for n in names):
+                return False
+            for name in names:
+                if name.endswith("manifest.json"):
+                    data = json.loads(zf.read(name).decode("utf-8-sig"))
+                    return any(
+                        isinstance(opt, dict) and "Addon" in (opt.get("Include") or [])
+                        for opt in (data.get("Options") or [])
+                    )
+    except Exception:
+        return False
+    return False
+
+
+def _ias_role_notes(notes: str | None, node_id: str) -> str:
+    """Prefix notes with `[IAS 2.0 角色 <32hex>]` exactly like `IasModTransaction.EnsureLabel`."""
+    base = notes or ""
+    tag = f"{IAS_ROLE_NOTES_PREFIX}{node_id.replace('-', '').lower()}]"
+    if base.startswith(IAS_ROLE_NOTES_PREFIX):
+        return base
+    return f"{tag} {base}".rstrip()
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def tag_ias2_role_nodes(
+    cfg: ProjectConfig,
+    zip_path: Path,
+    apply_json: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Mark a just-imported ready IAS 2.0 package as an IAS role node in the mod library.
+
+    HD2ModManager's IAS page (`IasDeploymentService.ReadOfficialRoles`) only lists nodes whose
+    notes start with `[IAS 2.0 角色 <node-id:N>]` (what its drag-drop path
+    `ImportOfficialReadyBatchAsync` writes) or that have a companion registered in
+    `library/roles.json`. `hd2mod import apply` is the plain-mod path and writes neither, so a
+    build imported through it lands in the normal mod list only. After a successful apply of a
+    ready `*_ias2.zip` we prefix the imported root node's notes in `library.json` and in the
+    node's `.hd2modmanager-mod.json` sidecar so the IAS page recognises it.
+
+    Must run while the manager is closed (the import flow already guarantees that).
+    """
+    info: dict[str, Any] = {"tagged": [], "skipped": None, "error": None}
+    zip_p = Path(zip_path)
+    if not _is_ias2_ready_zip(zip_p):
+        info["skipped"] = "not an IAS 2.0 ready package"
+        return info
+    applied = (apply_json or {}).get("applied") or {}
+    library_root = Path(str(applied.get("libraryRoot") or cfg.paths.hd2_mods_library or ""))
+    library_json = library_root / "library.json"
+    if not str(library_root) or not library_json.is_file():
+        info["error"] = f"library.json not found at {library_json}"
+        return info
+
+    display_name, manifest_guid = _manifest_identity(zip_p)
+    candidate_ids = {
+        str(i).lower()
+        for key in ("importedNodeIds", "addedNodeIds")
+        for i in (applied.get(key) or [])
+    }
+    try:
+        data = json.loads(library_json.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        info["error"] = f"cannot read {library_json}: {exc}"
+        return info
+    nodes: dict[str, Any] = data.get("nodes") or {}
+
+    tagged_sources: dict[str, str] = {}
+    candidates: list[str] = []
+    for nid, node in nodes.items():
+        meta = node.get("metadata") or {}
+        if meta.get("kind") != "standard" or meta.get("sourcePackagePath"):
+            continue
+        notes = meta.get("notes") or ""
+        if notes.startswith(IAS_ROLE_NOTES_PREFIX):
+            src = (meta.get("sourcePackageGuid") or "").lower()
+            if src:
+                tagged_sources.setdefault(src, nid)
+            continue
+        if candidate_ids and nid.lower() not in candidate_ids:
+            continue
+        if manifest_guid and (meta.get("sourcePackageGuid") or "").lower() not in ("", manifest_guid):
+            continue
+        if display_name and meta.get("name") and meta.get("name") != display_name:
+            continue
+        candidates.append(nid)
+    if not candidates:
+        info["skipped"] = "no matching library node"
+        return info
+    # A fresh plain import always gets a random node id, so there is one candidate per package.
+    # If several match (no apply projection to narrow them), take the newest.
+    candidates.sort(key=lambda n: str((nodes[n].get("metadata") or {}).get("createdUtc") or ""), reverse=True)
+    node_id = candidates[0]
+    if manifest_guid and manifest_guid in tagged_sources and tagged_sources[manifest_guid].lower() != node_id.lower():
+        info["skipped"] = (
+            f"another IAS role node ({tagged_sources[manifest_guid]}) already owns manifest {manifest_guid}"
+        )
+        return info
+
+    entry, err = _write_role_tag(library_json, library_root, data, node_id)
+    if err:
+        info["error"] = err
+    if entry:
+        info["tagged"].append(entry)
+    return info
+
+
+def _write_role_tag(
+    library_json: Path,
+    library_root: Path,
+    data: dict[str, Any],
+    node_id: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Write the role tag into `library.json` + the node's sidecar; returns `(entry, error)`."""
+    nodes: dict[str, Any] = data.get("nodes") or {}
+    node = nodes.get(node_id)
+    if node is None:
+        return None, f"node {node_id} missing from {library_json}"
+    meta = node.setdefault("metadata", {})
+    meta["notes"] = _ias_role_notes(meta.get("notes"), node_id)
+    _write_json_atomic(library_json, data)
+    error: str | None = None
+    rel = node.get("relativePath")
+    if rel:
+        sidecar = library_root / str(rel) / ".hd2modmanager-mod.json"
+        if sidecar.is_file():
+            try:
+                side = json.loads(sidecar.read_text(encoding="utf-8-sig"))
+                side["notes"] = meta["notes"]
+                _write_json_atomic(sidecar, side)
+            except Exception as exc:
+                error = f"tagged library.json but sidecar update failed: {exc}"
+    return {"id": node_id, "name": meta.get("name"), "notes": meta["notes"]}, error
+
+
+# `hd2mod ias convert2` stamps every ready package with this description; the plain import path
+# keeps it as the node's notes, which is how pre-fix builds can be recognised for backfill.
+IAS2_READY_NOTES_PREFIX = "配合 IAS Patch 前置与物理解算"
+
+
+def backfill_ias2_role_tags(cfg: ProjectConfig) -> dict[str, Any]:
+    """Tag ready IAS 2.0 packages that were already imported as plain mods before the import
+    flow wrote the `[IAS 2.0 角色 <id>]` prefix.
+
+    Touches only untagged `standard` nodes whose notes start with convert2's description, and
+    skips any package whose `sourcePackageGuid` already has a tagged role node (otherwise the IAS
+    page would show two roles owning one armor). Run with HD2ModManager closed.
+    """
+    info: dict[str, Any] = {"tagged": [], "skipped": [], "error": None}
+    library_raw = str(cfg.paths.hd2_mods_library or "").strip()
+    library_root = Path(library_raw) if library_raw else None
+    library_json = library_root / "library.json" if library_root is not None else None
+    if library_json is None or not library_json.is_file():
+        info["error"] = f"library.json not found at {library_json}"
+        return info
+    try:
+        data = json.loads(library_json.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        info["error"] = f"cannot read {library_json}: {exc}"
+        return info
+    nodes: dict[str, Any] = data.get("nodes") or {}
+    tagged_sources: dict[str, str] = {}
+    pending: list[str] = []
+    for nid, node in nodes.items():
+        meta = node.get("metadata") or {}
+        if meta.get("kind") != "standard" or meta.get("sourcePackagePath"):
+            continue
+        notes = meta.get("notes") or ""
+        src = (meta.get("sourcePackageGuid") or "").lower()
+        if notes.startswith(IAS_ROLE_NOTES_PREFIX):
+            if src:
+                tagged_sources.setdefault(src, nid)
+        elif notes.startswith(IAS2_READY_NOTES_PREFIX):
+            pending.append(nid)
+    for nid in pending:
+        meta = nodes[nid].get("metadata") or {}
+        src = (meta.get("sourcePackageGuid") or "").lower()
+        if src and src in tagged_sources and tagged_sources[src].lower() != nid.lower():
+            info["skipped"].append({
+                "id": nid,
+                "name": meta.get("name"),
+                "reason": f"tagged role node {tagged_sources[src]} already owns manifest {src}",
+            })
+            continue
+        entry, err = _write_role_tag(library_json, library_root, data, nid)
+        if err:
+            info["error"] = err
+        if entry:
+            info["tagged"].append(entry)
+            if src:
+                tagged_sources[src] = nid
+    return info
+
+
 def _library_mods_named(cfg: ProjectConfig, display_name: str) -> list[str]:
     """Return library node ids whose display name equals `display_name` (read-only)."""
     hd2mod_exe = Path(cfg.paths.hd2mod_exe)
@@ -510,6 +737,13 @@ def _import_into_library(
             entry["apply_rc"] = p_app.returncode
             entry["apply"] = _try_parse_json(p_app.stdout)
             entry["applied"] = p_app.returncode == 0
+            if entry["applied"]:
+                # `import apply` is the plain-mod path: a ready `*_ias2.zip` imported this way gets
+                # no `[IAS 2.0 角色 <id>]` tag, so HD2ModManager's IAS page never lists it. Tag the
+                # fresh node now while the manager is still closed (see tag_ias2_role_nodes).
+                entry["ias_role"] = tag_ias2_role_nodes(cfg, src_p, entry["apply"])
+                if entry["ias_role"].get("tagged"):
+                    summary.setdefault("ias_roles", []).extend(entry["ias_role"]["tagged"])
             summary["applied"] = summary["applied"] or entry["applied"]
         summary["sources"].append(entry)
 
@@ -572,6 +806,132 @@ def extract_hd2_patch_unit_meshes(
         tris = idx_arr[: nt * 3].reshape(nt, 3)
         meshes.append((f"0x{e.file_id:016x}", pos, tris))
     return meshes
+
+
+def extract_hd2_patch_unit_sections(
+    cfg: ProjectConfig,
+    patch_file: Path,
+) -> list[dict[str, Any]]:
+    """Decode post-vpk2patch HD2 Unit LOD0 sections with positions, UVs and material IDs.
+
+    Returns a list of ``{"unit", "mat_slot", "mat_id", "verts", "tris", "uvs"}`` dicts used by
+    the colored (textured) HD2 preview renderer. ``uvs`` is ``None`` when the Unit stream has
+    no UV component. ``mat_id`` is looked up in the Unit TOC material binding table (``0x70``).
+    """
+    from . import hd2unit
+    from .ias_exporter import TYPE_UNIT, parse_patch_toc
+    from .vrc_ias_pack import unit_material_table
+
+    if not patch_file.is_file():
+        return []
+    _, _, entries = parse_patch_toc(patch_file)
+    out: list[dict[str, Any]] = []
+    for e in entries:
+        if e.type_id != TYPE_UNIT or len(e.gpu_data) <= 1000:
+            continue
+        toc = e.toc_data
+        if len(toc) < 0x70:
+            continue
+        try:
+            unit = hd2unit.Unit(toc, bytearray(e.gpu_data))
+        except Exception:
+            continue
+        if not unit.streams:
+            continue
+        stream = unit.streams[0]
+        pos_c = stream.comp("position")
+        if pos_c is None or stream.num_vertices == 0 or stream.num_indices < 3:
+            continue
+        stride = stream.vertex_stride
+        v_base = stream.vertex_buffer_offset
+        if v_base + stream.num_vertices * stride > len(unit.gpu):
+            continue
+        raw = np.frombuffer(unit.gpu, dtype=np.uint8, count=stream.num_vertices * stride, offset=v_base).reshape(
+            stream.num_vertices, stride
+        )
+        pos = raw[:, pos_c["byte_offset"] : pos_c["byte_offset"] + 12].copy().view(np.float32).reshape(-1, 3)
+        uv = None
+        uv_c = stream.comp("uv", 0)
+        if uv_c is not None and uv_c["byte_offset"] + 8 <= stride:
+            uv_off = uv_c["byte_offset"]
+            if uv_c["format_name"] == "vec2_float":
+                uv = raw[:, uv_off : uv_off + 8].copy().view(np.float32).reshape(-1, 2)
+            elif uv_c["format_name"] == "vec2_half":
+                uv = raw[:, uv_off : uv_off + 4].copy().view(np.float16).astype(np.float32).reshape(-1, 2)
+        step = 4 if stream.index_buffer_type == 1 else 2
+        idx_dtype = np.uint32 if step == 4 else np.uint16
+        if stream.index_buffer_offset + stream.num_indices * step > len(unit.gpu):
+            continue
+        idx = np.frombuffer(
+            unit.gpu, dtype=idx_dtype, count=stream.num_indices, offset=stream.index_buffer_offset
+        ).astype(np.int64)
+
+        mesh_at = struct.unpack_from("<I", toc, 0x64)[0]
+        if mesh_at + 4 > len(toc):
+            continue
+        m_cnt = struct.unpack_from("<I", toc, mesh_at)[0]
+        if m_cnt > 4096 or mesh_at + 4 + 4 * m_cnt > len(toc):
+            continue
+        mat_table = unit_material_table(toc)
+        for mi in range(m_cnt):
+            m_rel = struct.unpack_from("<I", toc, mesh_at + 4 + mi * 4)[0]
+            m_at = mesh_at + m_rel
+            if m_at + 128 > len(toc):
+                continue
+            lod_i = struct.unpack_from("<i", toc, m_at + 56)[0]
+            st_i = struct.unpack_from("<I", toc, m_at + 60)[0]
+            if lod_i != 0 or st_i != 0:
+                continue
+            nsec, sec_o = struct.unpack_from("<II", toc, m_at + 120)
+            if nsec == 0 or nsec > 4096 or m_at + sec_o + 24 * nsec > len(toc):
+                continue
+            for si in range(nsec):
+                m_slot, _sv_off, _sv_cnt, si_off, si_cnt, _grp = struct.unpack_from(
+                    "<6I", toc, m_at + sec_o + 24 * si
+                )
+                if si_cnt < 3 or si_off + si_cnt > len(idx):
+                    continue
+                tris = idx[si_off : si_off + si_cnt].reshape(-1, 3)
+                tris = tris[(tris >= 0).all(axis=1) & (tris < stream.num_vertices).all(axis=1)]
+                if len(tris) == 0:
+                    continue
+                v_idx = np.unique(tris)
+                remap = -np.ones(stream.num_vertices, dtype=np.int64)
+                remap[v_idx] = np.arange(len(v_idx), dtype=np.int64)
+                tris_c = remap[tris].astype(np.int32)
+                mat_id = int(mat_table[m_slot]) if m_slot < len(mat_table) else 0
+                out.append({
+                    "unit": f"0x{e.file_id:016x}",
+                    "mat_slot": int(m_slot),
+                    "mat_id": mat_id,
+                    "verts": pos[v_idx].astype(np.float64),
+                    "tris": tris_c,
+                    "uvs": uv[v_idx].astype(np.float64) if uv is not None else None,
+                })
+    return out
+
+
+def patch_section_material_names(patch_file: Path) -> dict[int, str]:
+    """Map material IDs (int) -> source material names from the sibling ``sections.json``."""
+    sec_path = Path(patch_file).parent / "sections.json"
+    if not sec_path.is_file():
+        return {}
+    try:
+        data = json.loads(sec_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: dict[int, str] = {}
+    for u in data.get("units", []):
+        for s in u.get("sections", []):
+            mid = s.get("materialId")
+            src = s.get("sourceMaterial")
+            if not mid or not src:
+                continue
+            try:
+                out[int(str(mid), 16)] = str(src)
+            except Exception:
+                continue
+    return out
 
 
 def lift_patch_sole_to_ground(

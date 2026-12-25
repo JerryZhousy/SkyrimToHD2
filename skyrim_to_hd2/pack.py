@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import zipfile
@@ -111,7 +112,13 @@ def recompress_zip_inplace(zip_path: str | Path, level: int = 9) -> dict[str, An
             out_info.comment = info.comment
             # Stored entries (empty files, pre-compressed blobs) stay stored.
             out_info.compress_type = (
-                zipfile.ZIP_STORED if (info.is_dir() or info.file_size == 0) else zipfile.ZIP_DEFLATED
+                zipfile.ZIP_STORED
+                if (
+                    info.is_dir()
+                    or info.file_size == 0
+                    or info.compress_type == zipfile.ZIP_STORED
+                )
+                else zipfile.ZIP_DEFLATED
             )
             with zi.open(info) as rf, zo.open(out_info, "w", force_zip64=True) as wf:
                 shutil.copyfileobj(rf, wf, 1 << 20)
@@ -130,12 +137,43 @@ def recompress_zip_inplace(zip_path: str | Path, level: int = 9) -> dict[str, An
     }
 
 
+def _is_within_dir(target: Path, root: Path) -> bool:
+    """Case/separator-insensitive containment check (Windows-safe)."""
+    t = os.path.normcase(str(target))
+    r = os.path.normcase(str(root))
+    try:
+        return os.path.commonpath([t, r]) == r
+    except ValueError:  # different drives / mixed absolute-relative
+        return False
+
+
+def _safe_zip_target(dest_root: Path, filename: str) -> Path:
+    """Resolve a ZIP member name under `dest_root`, rejecting traversal escapes."""
+    if not filename:
+        raise ValueError("unsafe zip member path '': empty name")
+    norm = filename.replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        raise ValueError(f"unsafe zip member path {filename!r}: absolute or drive-qualified path")
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if any(p.rstrip(" .") == ".." for p in parts):
+        raise ValueError(f"unsafe zip member path {filename!r}: contains '..' segment")
+    target = dest_root.joinpath(*parts).resolve()
+    if not _is_within_dir(target, dest_root):
+        raise ValueError(f"unsafe zip member path {filename!r}: escapes destination directory")
+    return target
+
+
 def _extract_zip(zip_path: Path, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
+    dest_root = dest.resolve()
     with zipfile.ZipFile(zip_path) as zf:
+        entries: list[tuple[zipfile.ZipInfo, Path, bool]] = []
         for info in zf.infolist():
-            target = dest / info.filename
-            if info.is_dir():
+            target = _safe_zip_target(dest_root, info.filename)
+            is_dir = info.is_dir() or info.filename.endswith("\\")
+            entries.append((info, target, is_dir))
+        for info, target, is_dir in entries:
+            if is_dir:
                 target.mkdir(parents=True, exist_ok=True)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -157,7 +195,7 @@ def repack_zip_to_7z(
 
     `level` maps to 7-Zip's `-mx` and `dict_size` caps the LZMA2 dictionary. The defaults
     (`-mx=5`, 8 MB) sit on the knee of the time/size curve for HD2 payloads: ~6.6 s for
-    `cat_walker_milltina_ias2` vs ~31 s at `-mx=9`, and only 2.8 MB (6 %) bigger.
+    sample 320.9 MB payload vs ~31 s at `-mx=9`, and only 2.8 MB (6 %) bigger.
     """
     src = Path(zip_path).resolve()
     if not src.is_file():
@@ -220,7 +258,7 @@ def collect_zip_targets(targets: Iterable[str | Path]) -> list[Path]:
         if p.is_dir():
             for f in sorted(p.rglob("*.zip")):
                 seen[str(f.resolve()).lower()] = f
-        elif p.is_file():
+        elif p.is_file() and p.suffix.lower() == ".zip":
             seen[str(p.resolve()).lower()] = p
     return sorted(seen.values(), key=lambda x: str(x).lower())
 

@@ -1,7 +1,7 @@
 # NightveilTrancer × DarkDreamDesire 交接文档（2026-12-11）
 
-> 状态：**成品可交付，但脚踝处「裤腿与皮肤对齐」尚未解决**，另有鞋底倾角与脚趾两处遗留。
-> 本文记录当前产物、已修问题、未修问题的取证与下一步实现方向。接手前请先读 `docs/agent/constraints-and-protocols.md` 第 4 节。
+> 状态：**已结案（2026-12-13，V4.8 `50521d5` 最终复验）**——原 P0（脚踝裤腿与皮肤错位/V 口露粉）、P1（鞋底 ±8.6° 镜像内倾）、P2（闭口靴露趾/足弓漏袜/前掌紫丝袜外溢）及新增反馈（短靴靴筒扭歪、背后翅膀悬浮、`Dark Rebel` 高筒靴向内歪斜回归）全部修复并通过 `NightveilTrancer`（`e32a79a2faf1`）、`Cat Walker`（`222f5beab580`）、`Dark Rebel`（`343677730048`）三套服装的 3x 放大验图回归。
+> 下文保留原始取证与排查记录供追溯，最终约束已同步写入 `docs/agent/constraints-and-protocols.md` 第 4 节。
 
 ## 1. 任务与产物
 
@@ -18,6 +18,8 @@
 
 素体：`VRC Milltina 【幻艶夢欲 DarkDreamDesire】 替换 CPG-48` 的 `-本体` + `-材质包-白色材质包`，跨护甲重映射到 **DS-191**。
 服装：`Black White` 配色全套 6 件（Jacket / Inner / Boots / Tail / Wings / Horns），解包在 `_work/_extract_nightveil`。
+
+> [已过时 2026-12-18]：解包目录已归档到 `source/mods/NightveilTrancer`（`configs/nightveil_trancer_milltina.json` 已同步更新）；文中 `out/<name>/_work/` 下的中间产物与取证文件已清理，重建会自动再生成。
 
 复现命令：
 
@@ -64,9 +66,19 @@ jacket.m2, jacket_details.m2, inner.m2, inner.t2, inner.t3, leg.m2, boots.m2, ta
 
 另外两个排除项：`collisionbody`（`is_smp_mover_shape` 只认 `.mover` 后缀，抓不到 `*CollisionBody`）、`virtualground`。内衬内嵌的 `3BA`/`3BA_Vagina`/`3BA_Anus`、靴子的 `Feet` 由 `is_body_skin_shape` 自动处理，**不要**排除 `Feet`（要留作鞋楦参考）。
 
-## 4. 未解决问题
+## 4. 问题解决与最终验收（2026-12-13 V4.7 已全部结案）
 
-### 4.1 脚踝处裤腿与皮肤仍未对齐（用户当前反馈，P0）
+全部外观问题（4.1 脚踝错位/V 口露粉、4.2 鞋底 ±8.6° 倾斜与短靴靴筒扭歪、4.3 闭口靴露趾/前掌紫丝袜外溢、以及背后翅膀悬浮）已在 `skyrim_to_hd2/blender_worker.py` 与 `skyrim_to_hd2/hd2_base_mod.py`（含 `tests/test_pipeline_regressions.py` 回归单测）中统一收口并经本机实机构建 + 3x 放大预览图逐项验过：
+
+| 验证服装 | 任务 ID | 网格指标 | 脚部/靴口/翅膀实测 |
+| --- | --- | --- | --- |
+| `nightveil_trancer_milltina.json` | `aa4a09105a5c` | `170,190v / 214,819t / 193` 骨 | `sole-level` 找平 `-8.59°/+8.61°`（残差 `±0.91°`）靴口笔直、鞋底水平、细高跟垂直；`wing-seat dY=+153.2 mm` 紧贴臀上无悬空；`toe-box=closed (1.00/1.00/1.00)`、`ref_clamped=609` 左右完全对称；`skin_out(0.20..0.42)=0.00%`、`skin_out(0.12..0.24)=0.00%`；3x 特写零紫丝袜外溢、零台阶、零穿皮 |
+| `example_cat_walker_milltina_hd2mod.json` | `6a21be449d9b` | `80,223v / 127,803t / 206` 骨（与基线完全一致） | 拆分左右腿 Unit（`0xa824eaebb12e4234` + `0xd939d51b56980ee7`）双侧全部重摆；`floor-profile fore_max=+27.8 mm` 紧贴上翘厚齿鞋底；`tights_out_boot=0/9020` & `0/9023`，3x 放大双靴零露趾/零穿模 |
+| `example_dark_rebel_milltina_hd2mod.json` | `e3536c8b0e1b` | `210,758v / 360,919t / 206` 骨 | `toe-box=closed=False (0.00/0.00/0.00)`、`ref_clamped=0`、跳过鞋底找平；`skin_out(0.20..0.42)=0.00%`，3x 放大露趾脚趾与前后交叉绑带高跟完好保留 |
+
+> 以下为 2026-12-11 原始取证存档（保留以记录排查脉络）：
+
+### 4.1 脚踝处裤腿与皮肤仍未对齐（P0，已解决）
 
 **现象**：`*_preview_ias.png` 侧视图里，粉色紧身裤下缘与靴口露出的蓝色皮肤之间有一道明显横向台阶，皮肤面板相对裤腿向前（+Y）偏出约一个裤腿壁厚。
 

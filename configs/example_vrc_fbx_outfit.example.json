@@ -1,0 +1,40 @@
+{
+  "name": "vrc_avatar_outfit",
+  "output_dir": "out/vrc_avatar_outfit",
+  "paths": {
+    "hd2_manager_root": "<PATH_TO_HD2_MANAGER>",
+    "hd2_game_data": "<PATH_TO_HD2_DATA>",
+    "blender_exe": "<PATH_TO_BLENDER_EXE>"
+  },
+  "body": {
+    "preset": "vrc_fbx",
+    "vrc_fbx": "<PATH_TO_VRC_SOURCE>/MyAvatar.7z",
+    "vrc_archive_password": "",
+    "vrc_texture_dir": "",
+    "vrc_mesh_map": {
+      "body": ["<BODY_MESH_NAME>"],
+      "head": ["<HEAD_MESH_NAME>"],
+      "hair": ["<HAIR_MESH_1>", "<HAIR_MESH_2>"]
+    },
+    "vrc_physbones": "basic",
+    "vrc_texture_scale": 2048,
+    "vrc_outfit_fbx": "<PATH_TO_VRC_OUTFIT>/MyOutfit.rar",
+    "vrc_outfit_avatar": "<AVATAR_VARIANT>",
+    "vrc_outfit_color": "<COLOR_VARIANT>",
+    "vrc_liltoon_shaders": true
+  },
+  "rig": {
+    "ias_custom_skeleton": true
+  },
+  "hd2": {
+    "output_mode": "ias",
+    "ias_armor": "UF-16",
+    "ias_format": "auto",
+    "import_target": "none"
+  },
+  "preview": {
+    "enabled": true,
+    "width": 720,
+    "height": 720
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "name": "vrc_iaspack_outfit",
+  "output_dir": "out/vrc_iaspack_outfit",
+  "paths": {
+    "mo2_root": "<PATH_TO_MO2>",
+    "hd2_manager_root": "<PATH_TO_HD2_MANAGER>",
+    "hd2_game_data": "<PATH_TO_HD2_DATA>",
+    "blender_exe": "<PATH_TO_BLENDER_EXE>"
+  },
+  "body": {
+    "preset": "vrc_ias_pack",
+    "vrc_fbx": "<PATH_TO_VRC_SOURCE>/MyAvatar.zip",
+    "vrc_mesh_map": {
+      "body": ["<BODY_MESH_NAME>"],
+      "head": ["<HEAD_MESH_NAME>"],
+      "hair": ["<HAIR_MESH_1>", "<HAIR_MESH_2>"]
+    },
+    "vrc_ias_rig_gender": "female",
+    "vrc_base_only": false,
+    "bodyslide_preset": "Default Curvy 3BA",
+    "weight": "100"
+  },
+  "outfit": {
+    "mod_dir": "<PATH_TO_MO2>/mods/MyOutfitMod",
+    "bodyslide_preset": "Default Curvy 3BA",
+    "weight": "100",
+    "zap_sliders": [],
+    "toggleable_parts": ["jacket", "belt"]
+  },
+  "materials": {
+    "auto_material_presets": true
+  },
+  "hd2": {
+    "output_mode": "both",
+    "ias_armor": "UF-16",
+    "ias_format": "auto",
+    "import_target": "none"
+  },
+  "preview": {
+    "enabled": true,
+    "width": 720,
+    "height": 720
+  }
+}

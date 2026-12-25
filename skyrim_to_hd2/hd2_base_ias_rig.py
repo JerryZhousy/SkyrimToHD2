@@ -82,7 +82,7 @@ def _measure_bust_apex(
     """Locate the real bust apex of THIS body instead of trusting a fixed offset from `chest`.
 
     The chain bones are authored at `chest + (±0.076, +0.108, -0.005)` — a modest-bust layout.
-    A large HD2 base body (e.g. `Milltina Lune Eclipse` at weight 100) puts the actual surface
+    A large HD2 base body (e.g. at weight 100) puts the actual surface
     ~13-16 cm in front of that point, so an ellipsoid centred on the bone reaches only the inner
     chest wall: the bust ends up ~80 % `chest` and never moves. Measuring the apex once from the
     base-skin mesh (units are processed base-skin-first) and re-centring the field fixes that for

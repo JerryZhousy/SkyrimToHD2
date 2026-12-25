@@ -79,9 +79,16 @@ def _file_hash(name):
     e = ext.encode("latin1", "replace")
     l = len(b)
     last = b[l - 1] if l >= 1 else 0
-    second_last = b[l - 2] if l >= 3 else 0
+    second_last = b[l - 2] if l >= 2 else 0
     first = b[0] if l >= 1 else 0
-    h1 = last | (second_last << 8) | ((l & 0xFFFFFFFF) << 16) | (first << 24)
+    if l > 2:
+        h1 = last | (second_last << 8) | ((l & 0xFFFFFFFF) << 16) | (first << 24)
+    elif l == 2:
+        h1 = last | (second_last << 8) | ((l & 0xFFFFFFFF) << 16)
+    elif l == 1:
+        h1 = last | ((l & 0xFFFFFFFF) << 16)
+    else:
+        h1 = 0
     if ext == ".kf":
         h1 |= 0x80
     elif ext == ".nif":
@@ -101,9 +108,16 @@ def _folder_hash(name):
     b = name.encode("latin1", "replace")
     l = len(b)
     last = b[l - 1] if l >= 1 else 0
-    second_last = b[l - 2] if l >= 3 else 0
+    second_last = b[l - 2] if l >= 2 else 0
     first = b[0] if l >= 1 else 0
-    h1 = last | (second_last << 8) | ((l & 0xFFFFFFFF) << 16) | (first << 24)
+    if l > 2:
+        h1 = last | (second_last << 8) | ((l & 0xFFFFFFFF) << 16) | (first << 24)
+    elif l == 2:
+        h1 = last | (second_last << 8) | ((l & 0xFFFFFFFF) << 16)
+    elif l == 1:
+        h1 = last | ((l & 0xFFFFFFFF) << 16)
+    else:
+        h1 = 0
     mid = b[1:l - 2] if l >= 3 else b""
     h2 = _roll(mid) & 0xFFFFFFFF
     return ((h2 << 32) | (h1 & 0xFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
@@ -150,6 +164,7 @@ def _lz4_frame(data, expected_size=0):
     if data[:4] != LZ4_FRAME_MAGIC:
         raise ArchiveError("不是 LZ4 帧数据")
     flg = data[4]
+    block_checksum = bool(flg & 0x10)
     pos = 6
     if flg & 0x08:  # content size
         pos += 8
@@ -172,6 +187,8 @@ def _lz4_frame(data, expected_size=0):
             out += chunk
         else:
             _lz4_block(chunk, out)
+        if block_checksum:
+            pos += 4  # skip per-block xxhash32 checksum
         if expected_size and len(out) >= expected_size:
             break
     if expected_size and len(out) != expected_size:
@@ -267,38 +284,44 @@ class BSA:
             if self.version not in (103, 104, 105):
                 raise ArchiveError("不支持的 BSA 版本: %d (支持 103/104/105)" % self.version)
             if self.version >= 105:
-                self._parse_v105(f, _tfnl)
+                self._parse_v105(f, _tfnl, _froff)
             else:
                 self._parse_v103_104(f, _tfl)
         self.compressed_default = bool(self.archive_flags & 0x4)
 
-    def _parse_v105(self, f, tfnl):
+    def _parse_v105(self, f, tfnl, froff=36):
         # 目录记录 24 字节: [hash u64][count u32][unknown u32][offset u64]
-        # 本读取器只用前 12 字节 (hash+count), 后 12 字节跳过不解析
         records = []
+        f.seek(froff)
         for _ in range(self.folder_count):
             r = _read_exact(f, 24, "folder record")
             fhash = struct.unpack("<Q", r[:8])[0]
             cnt, = struct.unpack("<I", r[8:12])
-            records.append((fhash, cnt))
+            off = struct.unpack("<Q", r[16:24])[0]
+            records.append((fhash, cnt, off))
 
         # 目录块: 依次为 [u8 L][名称][\0] + count 个文件记录
         # 文件记录: [hash u64][size u32][offset u32] 共 16 字节
         # 注意: L 的语义随打包工具而异 (可能含/不含长度字节自身),
         # 因此名称一律按 null 终止符读取, L 仅作提示。
         folders = []  # (folder_name, [records])
-        for fhash, cnt in records:
+        max_end = f.tell()
+        for fhash, cnt, off in records:
+            if off:
+                f.seek(off)
             _L = _read_exact(f, 1, "folder name length")[0]
             name = _read_terminated(f).decode("cp1252", "replace")
             frecords = []
             for _ in range(cnt):
                 e = _read_exact(f, 16, "file record")
                 fh = struct.unpack("<Q", e[:8])[0]
-                size, off = struct.unpack("<II", e[8:16])
-                frecords.append((fh, size, off))
+                size, doff = struct.unpack("<II", e[8:16])
+                frecords.append((fh, size, doff))
             folders.append((name, frecords))
+            max_end = max(max_end, f.tell())
 
         # 文件名表: null 结尾字符串流 (顺序与目录块一致; 个别打包工具会多写孤儿名)
+        f.seek(max_end)
         names_blob = f.read(tfnl)
         all_names = [s.decode("cp1252", "replace") for s in names_blob.split(b"\x00") if s]
         hash_to_name = {}
@@ -337,7 +360,7 @@ class BSA:
             f.seek(off)
             for _ in range(cnt):
                 nl = _read_exact(f, 1, "file name length")[0]
-                nm = _read_exact(f, nl, "file name").decode("cp1252", "replace")
+                nm = _read_exact(f, nl, "file name").decode("cp1252", "replace").rstrip("\x00")
                 size, doff = struct.unpack("<II", _read_exact(f, 8, "file record"))
                 entries.append({
                     "path": _normalize(fname + "\\" + nm),
@@ -352,10 +375,7 @@ class BSA:
 
     def read_data(self, f, entry):
         size_field = entry["_size_field"]
-        if self.version >= 105:
-            raw_size = size_field & 0x3FFFFFFF
-        else:
-            raw_size = size_field & 0x7FFFFFFF
+        raw_size = size_field & 0x3FFFFFFF
         f.seek(entry["offset"])
         data = _read_exact(f, raw_size, "文件数据 %s" % entry["path"])
         # 原版 AE 升级补丁变体: [u8 长度][路径][\0] + 少量字节 + LZ4 帧
@@ -369,6 +389,7 @@ class BSA:
         if self._is_compressed(size_field):
             if len(data) < 4:
                 raise ArchiveError("压缩文件数据过短: %s" % entry["path"])
+            usize = 0
             if data[:4] == LZ4_FRAME_MAGIC:
                 # AE 补丁变体剥离后: LZ4 帧从数据起点开始
                 data = _lz4_frame(data)
@@ -425,7 +446,15 @@ class BA2:
                 _hash = _read_exact(f, 4, "hash")
                 ext = _read_exact(f, 4, "ext").decode("ascii", "replace").rstrip("\x00")
                 _dir_hash = _read_exact(f, 4, "dir hash")
-                size_field, offset = struct.unpack("<IQ", _read_exact(f, 12, "entry"))
+                if self.ba2_type == "GNRL":
+                    # GNRL records are 36 bytes: [unk u32][offset u64][packedSize u32][unpackedSize u32][align u32]
+                    _read_exact(f, 4, "gnrl entry unknown")
+                    offset, size_field, _unpacked_size, _align = struct.unpack(
+                        "<QIII", _read_exact(f, 20, "gnrl entry")
+                    )
+                else:
+                    # DX10 records are 24 bytes (chunk metadata in the remaining 12 bytes)
+                    size_field, offset = struct.unpack("<IQ", _read_exact(f, 12, "entry"))
                 self.entries.append({
                     "path": None,
                     "ext": ext,
@@ -493,6 +522,21 @@ def _match(path, pattern):
     return fnmatch.fnmatch(path.lower(), pattern.lower())
 
 
+def _safe_extract_path(outdir, rel_path):
+    """Resolve an archive member under outdir, rejecting traversal/absolute/drive paths."""
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." or ":" in p for p in parts):
+        raise ArchiveError("非法归档路径: %s" % rel_path)
+    root = os.path.abspath(outdir)
+    dest = os.path.abspath(os.path.join(root, *parts))
+    try:
+        if os.path.commonpath([root, dest]) != root:
+            raise ArchiveError("归档路径越界: %s" % rel_path)
+    except ValueError:
+        raise ArchiveError("归档路径越界: %s" % rel_path)
+    return dest
+
+
 # ---------------------------------------------------------------- 命令
 def cmd_info(args):
     arch = open_archive(args.archive)
@@ -553,7 +597,11 @@ def cmd_extract(args):
     errors = []
     with open(args.archive, "rb") as f:
         for i, e in enumerate(selected):
-            dest = os.path.join(outdir, *e["path"].split("/"))
+            try:
+                dest = _safe_extract_path(outdir, e["path"])
+            except ArchiveError as exc:
+                errors.append({"path": e["path"], "error": str(exc)})
+                continue
             if os.path.exists(dest) and not args.overwrite:
                 skipped += 1
                 continue

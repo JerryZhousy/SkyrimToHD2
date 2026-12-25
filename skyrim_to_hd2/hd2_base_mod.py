@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import struct
 import subprocess
 import zipfile
@@ -407,6 +408,51 @@ def _detect_armor_code_from_units(cfg: ProjectConfig, unit_hexes: set[str]) -> s
         return None
 
 
+def _classify_units_via_hd2mod(cfg: ProjectConfig, patch_path: Path) -> list[UnitSlotRecord]:
+    """Classify every Unit entry of one patch triad via `hd2mod unit show`."""
+    _, _, entries = parse_patch_toc(patch_path)
+    unit_entries = {e.file_id: e for e in entries if e.type_id == TYPE_UNIT}
+    if not unit_entries:
+        return []
+    keys_arg = ",".join(f"0x{TYPE_UNIT:016x}:0x{fid:016x}" for fid in unit_entries)
+
+    proc = _run_hd2mod(
+        Path(cfg.paths.hd2mod_exe),
+        ["unit", "show", str(patch_path), "--keys", keys_arg, "--manager-root", str(cfg.paths.hd2_manager_root), "--json"],
+        cwd=Path(cfg.paths.hd2_manager_root),
+    )
+    info = _try_parse_json(proc.stdout)
+    if proc.returncode != 0 or not info or not info.get("units"):
+        raise RuntimeError(f"hd2mod unit show failed on {patch_path}: {proc.stderr or proc.stdout}")
+
+    records: list[UnitSlotRecord] = []
+    for u in info["units"]:
+        ukey = str(u["unitKey"])
+        uhex = ukey.split(":")[-1].lower().replace("0x", "").zfill(16)
+        uid = int(uhex, 16)
+        cust = u.get("customization") or {}
+        slot = str(cust.get("slot") or "").replace("HelldiverCustomizationSlot_", "")
+        btype = str(cust.get("bodyType") or "").replace("HelldiverCustomizationBodyType_", "")
+        ptype = str(cust.get("pieceType") or "").replace("HelldiverCustomizationPieceType_", "")
+        s0_verts = int(u["streams"][0]["numVertices"]) if u.get("streams") else 0
+        tbones = int(u.get("totalBones") or 0)
+        zmin, zmax = (999.0, -999.0)
+        if s0_verts > 200 and slot != "Helmet" and uid in unit_entries:
+            zmin, zmax = _measure_unit_world_z_bounds(cfg, unit_entries[uid].toc_data, unit_entries[uid].gpu_data)
+        records.append(UnitSlotRecord(
+            unit_id=uid,
+            unit_hex=uhex,
+            slot=slot,
+            body_type=btype,
+            piece_type=ptype,
+            num_vertices=s0_verts,
+            total_bones=tbones,
+            min_z_world=zmin,
+            max_z_world=zmax,
+        ))
+    return records
+
+
 def resolve_hd2_base_mod(cfg: ProjectConfig, spec: str) -> ResolvedHd2BaseMod:
     """Resolve `spec` (path, folder name, or substring in `hd2_mods_library`) into body + material patches."""
     mods_lib = Path(cfg.paths.hd2_mods_library)
@@ -499,44 +545,14 @@ def resolve_hd2_base_mod(cfg: ProjectConfig, spec: str) -> ResolvedHd2BaseMod:
             extra_head_patch = hp[0]
 
     # Inspect all Unit entries via `hd2mod.exe unit show`
-    _, _, entries = parse_patch_toc(body_patch)
-    unit_entries = {e.file_id: e for e in entries if e.type_id == TYPE_UNIT}
-    keys_arg = ",".join(f"0x{TYPE_UNIT:016x}:0x{fid:016x}" for fid in unit_entries)
-
-    proc = _run_hd2mod(
-        Path(cfg.paths.hd2mod_exe),
-        ["unit", "show", str(body_patch), "--keys", keys_arg, "--manager-root", str(cfg.paths.hd2_manager_root), "--json"],
-        cwd=Path(cfg.paths.hd2_manager_root),
-    )
-    info = _try_parse_json(proc.stdout)
-    if proc.returncode != 0 or not info or not info.get("units"):
-        raise RuntimeError(f"hd2mod unit show failed on {body_patch}: {proc.stderr or proc.stdout}")
-
-    records: list[UnitSlotRecord] = []
-    for u in info["units"]:
-        ukey = str(u["unitKey"])
-        uhex = ukey.split(":")[-1].lower().replace("0x", "").zfill(16)
-        uid = int(uhex, 16)
-        cust = u.get("customization") or {}
-        slot = str(cust.get("slot") or "").replace("HelldiverCustomizationSlot_", "")
-        btype = str(cust.get("bodyType") or "").replace("HelldiverCustomizationBodyType_", "")
-        ptype = str(cust.get("pieceType") or "").replace("HelldiverCustomizationPieceType_", "")
-        s0_verts = int(u["streams"][0]["numVertices"]) if u.get("streams") else 0
-        tbones = int(u.get("totalBones") or 0)
-        zmin, zmax = (999.0, -999.0)
-        if s0_verts > 200 and slot != "Helmet" and uid in unit_entries:
-            zmin, zmax = _measure_unit_world_z_bounds(cfg, unit_entries[uid].toc_data, unit_entries[uid].gpu_data)
-        records.append(UnitSlotRecord(
-            unit_id=uid,
-            unit_hex=uhex,
-            slot=slot,
-            body_type=btype,
-            piece_type=ptype,
-            num_vertices=s0_verts,
-            total_bones=tbones,
-            min_z_world=zmin,
-            max_z_world=zmax,
-        ))
+    records = _classify_units_via_hd2mod(cfg, body_patch)
+    if extra_head_patch and extra_head_patch.is_file():
+        # A sibling `-头` patch carries real Helmet Units (e.g. ias-pack VRC head, standalone head
+        # options); count them as helmet units so merge/export classify them as Helmet.
+        try:
+            records.extend(_classify_units_via_hd2mod(cfg, extra_head_patch))
+        except Exception:
+            pass
 
     helmet_units = [r for r in records if r.slot == "Helmet"]
     visual_body_units = [r for r in records if r.slot != "Helmet" and r.num_vertices > 200]
@@ -1017,11 +1033,17 @@ def _extract_shape_head_and_phys_hints(
       5 = hip dress/skirt flap
       6 = rigid breast-mounted mechanical attachment / nipple cover (preserve rigid 3D shape!)
       7 = rigid pelvis/body-embedded attachment (preserve rigid 3D shape, never anti-clip eject!)
+      8 = rigid back/pelvis-mounted wing accessory (preserve rigid 3D shape, seat flush onto rear body, bind to hips/chest)
     """
     n_v = len(shape.vertices)
     head_w = np.zeros(n_v, dtype=np.float32)
     chest_w = np.zeros(n_v, dtype=np.float32)
     phys_tag = np.zeros(n_v, dtype=np.int32)
+    wing_re = re.compile(r"(?:^|[^a-z])wings?(?:[^a-z]|$)")
+    low_shape = (shape.name or "").lower()
+    if wing_re.search(low_shape):
+        phys_tag[:] = 8
+        return head_w, chest_w, phys_tag
     if shape.bone_weights is None or shape.bone_indices is None or not shape.bone_names:
         return head_w, chest_w, phys_tag
 
@@ -1031,9 +1053,9 @@ def _extract_shape_head_and_phys_hints(
     pal_hd2 = [_resolve_skyrim_bone_to_hd2(bn, skel, extra_parents) for bn in shape.bone_names]
 
     # Whole-shape rigid mechanical attachment detection: shapes exclusively rigged to breast/nipple
-    # bones (e.g. `L Breast03` / `R Breast03` / `*BreastToy*`) or embedded pelvic toy bones must
-    # translate rigidly onto the target anchor instead of being sheared/exploded by per-vertex
-    # cage fitting and anti-clip!
+    # bones (e.g. `L Breast03` / `R Breast03` / `*BreastToy*`), embedded pelvic toy bones, or
+    # back/pelvis-mounted wings must translate rigidly onto their target anchor instead of being
+    # sheared, left floating, or distorted by per-vertex cage fitting and anti-clip!
     low_bones = [bn.lower() for bn in shape.bone_names]
     all_breast_rigid = bool(low_bones) and all(
         ("breast" in lb or "nipple" in lb or "pastie" in lb) and ("jacket" not in lb)
@@ -1043,12 +1065,16 @@ def _extract_shape_head_and_phys_hints(
         any(k in lb for k in ("analtoy", "pussytoy", "pelvictoy", "plug"))
         for lb in low_bones
     )
+    is_wing_bones = bool(low_bones) and any(wing_re.search(lb) for lb in low_bones)
     if all_breast_rigid:
         phys_tag[:] = 6
         chest_w[:] = 1.0
         return head_w, chest_w, phys_tag
     if all_pelvis_rigid:
         phys_tag[:] = 7
+        return head_w, chest_w, phys_tag
+    if is_wing_bones:
+        phys_tag[:] = 8
         return head_w, chest_w, phys_tag
 
     pal_tag = []
@@ -1924,7 +1950,63 @@ def _plan_cross_armor_retarget(
         "target_armor": target_armor,
         "src_to_dst": src_to_dst,
         "active_src_groups": chosen_src_groups,
+        "active_dst_groups": chosen_dst_groups,
         "extra_dummy_hexes": extra_dummy_hexes,
+    }
+
+
+def _plan_extra_armor_retarget(
+    cfg: ProjectConfig,
+    base_mod: ResolvedHd2BaseMod,
+    primary_plan: dict[str, Any],
+    extra_armor_code: str,
+    spare_slot_groups: list[list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Map the SAME base-mod source Units onto a second vanilla armor's slot closure.
+
+    Runs the standard cross-armor planner for the extra armor, then keeps only the source Units
+    that are active in the primary plan (the ones that actually carry the fitted outfit parts),
+    so one merged native `9ba626afa44a3aa3.patch_0` replaces both armors with the identical
+    appearance. Everything else in the extra armor's closure becomes a hidden dummy.
+    """
+    primary_armor = primary_plan["target_armor"]
+    extra_armor = resolve_ias_armor(cfg, extra_armor_code)
+    if extra_armor.code.upper() == primary_armor.code.upper():
+        raise ValueError(f"Extra native armor {extra_armor.code!r} duplicates the primary armor")
+    full_plan = _plan_cross_armor_retarget(cfg, base_mod, extra_armor.code, spare_slot_groups)
+    extra_armor = full_plan["target_armor"]
+
+    primary_src = {str(k).lower() for k in primary_plan["src_to_dst"].keys()}
+    src_to_dst: dict[str, list[str]] = {}
+    used_dst: set[str] = set()
+    for src_h, dst_list in full_plan["src_to_dst"].items():
+        sl = str(src_h).lower()
+        if sl not in primary_src:
+            continue
+        dsts = [str(d).lower() for d in dst_list]
+        if not dsts:
+            continue
+        src_to_dst[sl] = dsts
+        used_dst.update(dsts)
+
+    warnings: list[str] = []
+    missing_src = sorted(primary_src - set(src_to_dst))
+    if missing_src:
+        warnings.append(
+            f"Extra native armor {extra_armor.code}: {len(missing_src)} active source unit(s) have no matching "
+            f"slot (e.g. {missing_src[:3]}); those outfit parts stay un-replaced on this armor."
+        )
+
+    # Hide the whole extra closure except the Units actually replaced for this armor.
+    full_used_dst = {str(d).lower() for dl in full_plan["src_to_dst"].values() for d in dl}
+    closure = list(full_plan["extra_dummy_hexes"]) + sorted(full_used_dst - {h.lower() for h in full_plan["extra_dummy_hexes"]})
+    extra_dummy_hexes = [h for h in closure if h.lower() not in used_dst]
+
+    return {
+        "target_armor": extra_armor,
+        "src_to_dst": src_to_dst,
+        "extra_dummy_hexes": extra_dummy_hexes,
+        "warnings": warnings,
     }
 
 
@@ -2368,6 +2450,14 @@ class _RouteBBuild:
     slot_groups: Any = None
     template_units: Any = None
     retarget_plan: dict[str, Any] | None = None
+    # Extra target armors merged into the SAME native patch_0 (see `hd2.extra_native_armors`).
+    extra_armor_plans: list[dict[str, Any]] = field(default_factory=list)
+    native_all_units_by_hex: dict[str, Any] = field(default_factory=dict)
+    native_all_helmet_hex_set: set[str] = field(default_factory=set)
+    native_all_base_skin_hex_set: set[str] = field(default_factory=set)
+    native_all_roles_map: dict[str, str] = field(default_factory=dict)
+    primary_target_hexes: set[str] = field(default_factory=set)
+    armor_tag: str = ""
     active_slot_groups: Any = None
     bucketed_parts: Any = None
     payload_stage: Any = None
@@ -2632,6 +2722,27 @@ def _pose_and_bucket_route_b_payload(build: _RouteBBuild) -> None:
             f"{len(active_slot_groups)} active outfit slot groups, "
             f"{len(build.retarget_plan['extra_dummy_hexes'])} hidden closure units."
         )
+        extra_codes: list[str] = []
+        seen_armors = {build.effective_armor.upper()}
+        for raw_code in (cfg.hd2.extra_native_armors or []):
+            code = str(raw_code).strip()
+            if not code or code.upper() in seen_armors:
+                continue
+            seen_armors.add(code.upper())
+            extra_codes.append(code)
+        for code in extra_codes:
+            plan = _plan_extra_armor_retarget(cfg, base_mod, build.retarget_plan, code, slot_groups)
+            build.extra_armor_plans.append(plan)
+            build.hd2_logs.append(
+                f"Extra native armor {plan['target_armor'].code}: {len(plan['src_to_dst'])} source units mapped, "
+                f"{len(plan['extra_dummy_hexes'])} hidden closure units."
+            )
+            build.warnings.extend(plan.get("warnings", []))
+    elif cfg.hd2.extra_native_armors:
+        build.warnings.append(
+            "hd2.extra_native_armors is only supported for cross-armor route-B builds "
+            f"(base mod armor {base_mod.detected_armor_code!r} == target {build.effective_armor!r}); ignored."
+        )
 
     bucketed_parts = _bucket_outfit_parts_smart(build.outfit_part_shapes, active_slot_groups)
     # Match active_slot_groups length to non-empty buckets
@@ -2860,11 +2971,19 @@ def _apply_cross_armor_retarget_stage(build: _RouteBBuild) -> None:
             if src_h.lower() in rigid_attach_capsules_map:
                 new_rigid_caps[dl] = rigid_attach_capsules_map[src_h.lower()]
     # Fill remaining target armor closure units with clean hidden dummy units
+    dummy_payload: tuple[bytes, bytes] | None = None
+
+    def _hidden_dummy_payload() -> tuple[bytes, bytes]:
+        nonlocal dummy_payload
+        if dummy_payload is None:
+            vis_seed = next(e for e in new_units.values() if len(e.gpu_data) > 5000)
+            tmp_seed = build.work_dir / "_retarget_dummy_seed.patch_0"
+            write_patch_triad(tmp_seed, hdr_prefix, [vis_seed])
+            dummy_payload = _make_hidden_dummy_unit(cfg, tmp_seed, vis_seed.file_id, ias_point=False)
+        return dummy_payload
+
     if retarget_plan["extra_dummy_hexes"]:
-        vis_seed = next(e for e in new_units.values() if len(e.gpu_data) > 5000)
-        tmp_seed = build.work_dir / "_retarget_dummy_seed.patch_0"
-        write_patch_triad(tmp_seed, hdr_prefix, [vis_seed])
-        d_toc, d_gpu = _make_hidden_dummy_unit(cfg, tmp_seed, vis_seed.file_id, ias_point=False)
+        d_toc, d_gpu = _hidden_dummy_payload()
         for dh in retarget_plan["extra_dummy_hexes"]:
             dl = dh.lower()
             if dl not in new_units:
@@ -2879,6 +2998,104 @@ def _apply_cross_armor_retarget_stage(build: _RouteBBuild) -> None:
     build.base_skin_hex_set = new_skin
     build.unit_roles_map = new_roles
     build.rigid_attach_capsules_map = new_rigid_caps
+    build.primary_target_hexes = set(new_units.keys())
+
+    # Single-patch multi-armor native pack: merge each extra armor's replaced Units + hidden dummies
+    # into a separate native-only map (IAS keeps the primary armor's map untouched).
+    if build.extra_armor_plans:
+        primary_dummy_hexes = {
+            dh.lower() for dh in retarget_plan["extra_dummy_hexes"] if dh.lower() not in new_units
+        }
+        merged_units, merged_helmet, merged_skin, merged_roles = _merge_extra_armor_native_units(
+            new_units=new_units,
+            new_helmet=new_helmet,
+            new_skin=new_skin,
+            new_roles=new_roles,
+            src_units_by_hex=unit_entries_by_hex,
+            src_helmet_hexes=helmet_hex_set,
+            src_skin_hexes=base_skin_hex_set,
+            src_roles_map=unit_roles_map,
+            primary_dummy_hexes=primary_dummy_hexes,
+            extra_plans=build.extra_armor_plans,
+            dummy_payload_fn=_hidden_dummy_payload,
+            warnings=build.warnings,
+        )
+        build.native_all_units_by_hex = merged_units
+        build.native_all_helmet_hex_set = merged_helmet
+        build.native_all_base_skin_hex_set = merged_skin
+        build.native_all_roles_map = merged_roles
+
+
+def _merge_extra_armor_native_units(
+    *,
+    new_units: dict[str, PatchEntryPayload],
+    new_helmet: set[str],
+    new_skin: set[str],
+    new_roles: dict[str, str],
+    src_units_by_hex: dict[str, PatchEntryPayload],
+    src_helmet_hexes: set[str],
+    src_skin_hexes: set[str],
+    src_roles_map: dict[str, str],
+    primary_dummy_hexes: set[str],
+    extra_plans: list[dict[str, Any]],
+    dummy_payload_fn: Any,
+    warnings: list[str],
+) -> tuple[dict[str, PatchEntryPayload], set[str], set[str], dict[str, str]]:
+    """Merge extra-armor retarget plans into the primary armor's native Unit map.
+
+    Each extra armor's vanilla Unit IDs get the SAME re-keyed source payloads (one shared copy per
+    target ID) and its remaining vanilla closure becomes hidden dummies. Vanilla IDs already
+    replaced by the primary armor (or an earlier extra armor) win; primary hidden dummies may be
+    upgraded to real replacements.
+    """
+    merged_units: dict[str, PatchEntryPayload] = dict(new_units)
+    merged_helmet = set(new_helmet)
+    merged_skin = set(new_skin)
+    merged_roles = dict(new_roles)
+    for plan in extra_plans:
+        extra_armor = plan["target_armor"]
+        for src_h, dst_list in plan["src_to_dst"].items():
+            sl = src_h.lower()
+            ent_src = src_units_by_hex.get(sl)
+            if ent_src is None:
+                continue
+            for dst_h in dst_list:
+                dl = dst_h.lower()
+                if dl in merged_units and dl not in primary_dummy_hexes:
+                    warnings.append(
+                        f"Extra native armor {extra_armor.code}: vanilla unit {dl} is already replaced by another "
+                        "armor mapping; kept the existing entry."
+                    )
+                    continue
+                merged_units[dl] = PatchEntryPayload(
+                    file_id=int(dl, 16),
+                    type_id=TYPE_UNIT,
+                    toc_data=ent_src.toc_data,
+                    stream_data=ent_src.stream_data,
+                    gpu_data=ent_src.gpu_data,
+                    unk1=ent_src.unk1,
+                    unk2=ent_src.unk2,
+                    unk3=ent_src.unk3,
+                    unk4=ent_src.unk4,
+                )
+                if sl in src_helmet_hexes:
+                    merged_helmet.add(dl)
+                if sl in src_skin_hexes:
+                    merged_skin.add(dl)
+                if sl in src_roles_map:
+                    merged_roles[dl] = src_roles_map[sl]
+        for dh in plan["extra_dummy_hexes"]:
+            dl = dh.lower()
+            if dl in merged_units:
+                continue
+            d_toc, d_gpu = dummy_payload_fn()
+            merged_units[dl] = PatchEntryPayload(
+                file_id=int(dl, 16),
+                type_id=TYPE_UNIT,
+                toc_data=d_toc,
+                gpu_data=d_gpu,
+            )
+    return merged_units, merged_helmet, merged_skin, merged_roles
 
 
 def _stabilize_and_reweight_stage(build: _RouteBBuild) -> None:
@@ -2887,20 +3104,38 @@ def _stabilize_and_reweight_stage(build: _RouteBBuild) -> None:
     helmet_hex_set = build.helmet_hex_set
     unit_entries_by_hex = build.unit_entries_by_hex
 
+    def _stabilize_map(units: dict[str, Any], helmet_set: set[str]) -> None:
+        for u_k, u_ent in list(units.items()):
+            if len(u_ent.gpu_data) > 2000:
+                units[u_k] = PatchEntryPayload(
+                    file_id=u_ent.file_id,
+                    type_id=u_ent.type_id,
+                    toc_data=stabilize_unit_lod_and_culling_bounds(u_ent.toc_data, prefer_head=(u_k.lower() in helmet_set)),
+                    stream_data=u_ent.stream_data,
+                    gpu_data=u_ent.gpu_data,
+                    unk1=u_ent.unk1,
+                    unk2=u_ent.unk2,
+                    unk3=u_ent.unk3,
+                    unk4=u_ent.unk4,
+                )
+
     # Stabilize LODGroup & MeshInfo culling bounds on all visible Units before writing Native & IAS patches!
-    for u_k, u_ent in list(unit_entries_by_hex.items()):
-        if len(u_ent.gpu_data) > 2000:
-            unit_entries_by_hex[u_k] = PatchEntryPayload(
-                file_id=u_ent.file_id,
-                type_id=u_ent.type_id,
-                toc_data=stabilize_unit_lod_and_culling_bounds(u_ent.toc_data, prefer_head=(u_k.lower() in helmet_hex_set)),
-                stream_data=u_ent.stream_data,
-                gpu_data=u_ent.gpu_data,
-                unk1=u_ent.unk1,
-                unk2=u_ent.unk2,
-                unk3=u_ent.unk3,
-                unk4=u_ent.unk4,
-            )
+    _stabilize_map(unit_entries_by_hex, helmet_hex_set)
+
+    # Multi-armor native map: primary Units are shared with the IAS map, extra-armor Units are
+    # re-keyed duplicates of the same source payloads and need the identical stabilization.
+    native_all_units = build.native_all_units_by_hex
+    if native_all_units:
+        native_map: dict[str, Any] = {}
+        extra_only: dict[str, Any] = {}
+        for u_k, u_ent in native_all_units.items():
+            if u_k in unit_entries_by_hex:
+                native_map[u_k] = unit_entries_by_hex[u_k]
+            else:
+                extra_only[u_k] = u_ent
+        _stabilize_map(extra_only, build.native_all_helmet_hex_set)
+        native_map.update(extra_only)
+        native_all_units = native_map
 
     # PR #35: Measure knee depth on base skin / leg meshes and forward-align legs + boots together
     # so both Native and IAS tracks share zero-clipping anterior knee clearance.
@@ -2912,25 +3147,47 @@ def _stabilize_and_reweight_stage(build: _RouteBBuild) -> None:
             helmet_hexes=helmet_hex_set,
         )
         build.hd2_logs.extend(kd_logs)
+        if native_all_units:
+            native_all_units, _extra_sides, _extra_logs = align_route_b_units_knee_depth(
+                native_all_units,
+                base_skin_hexes=build.native_all_base_skin_hex_set,
+                helmet_hexes=build.native_all_helmet_hex_set,
+            )
     build.adjusted_knee_sides = adjusted_knee_sides
     build.unit_entries_by_hex = unit_entries_by_hex
 
+    loose_tokens = ("jacket", "coat", "cloak", "cape", "mantle", "hoodie", "cardigan", "parka")
     build.loose_jacket_hexes = {
         u_h for u_h, u_r in build.unit_roles_map.items()
-        if any(k in u_r.lower() for k in ("jacket", "coat", "cloak", "cape", "mantle", "hoodie", "cardigan", "parka"))
+        if any(k in u_r.lower() for k in loose_tokens)
     }
 
     # Apply PR #35 Native shoulder/knee weight blending on a separate copy so IAS runs its own
     # weight pass in narrowed IAS feminine bone coordinates without double-blending.
-    native_units_by_hex, nw_logs = apply_native_joint_weights(
-        unit_entries_by_hex,
-        adjusted_knee_sides=adjusted_knee_sides,
-        helmet_hexes=helmet_hex_set,
-        skip_shoulder_hexes=build.loose_jacket_hexes,
-        shoulder_fix=cfg.rig.shoulder_weight_fix,
-        knee_blend=cfg.rig.knee_joint_refit,
-        shoulder_twist=cfg.rig.shoulder_twist_reweight,
-    )
+    if native_all_units:
+        native_loose_jacket = {
+            u_h for u_h, u_r in build.native_all_roles_map.items()
+            if any(k in u_r.lower() for k in loose_tokens)
+        }
+        native_units_by_hex, nw_logs = apply_native_joint_weights(
+            native_all_units,
+            adjusted_knee_sides=adjusted_knee_sides,
+            helmet_hexes=build.native_all_helmet_hex_set,
+            skip_shoulder_hexes=native_loose_jacket,
+            shoulder_fix=cfg.rig.shoulder_weight_fix,
+            knee_blend=cfg.rig.knee_joint_refit,
+            shoulder_twist=cfg.rig.shoulder_twist_reweight,
+        )
+    else:
+        native_units_by_hex, nw_logs = apply_native_joint_weights(
+            unit_entries_by_hex,
+            adjusted_knee_sides=adjusted_knee_sides,
+            helmet_hexes=helmet_hex_set,
+            skip_shoulder_hexes=build.loose_jacket_hexes,
+            shoulder_fix=cfg.rig.shoulder_weight_fix,
+            knee_blend=cfg.rig.knee_joint_refit,
+            shoulder_twist=cfg.rig.shoulder_twist_reweight,
+        )
     build.hd2_logs.extend(nw_logs)
     build.native_units_by_hex = native_units_by_hex
 
@@ -2940,9 +3197,13 @@ def _write_native_patch_stage(build: _RouteBBuild) -> None:
     cfg = build.cfg
     base_mod = build.base_mod
     safe_name = "".join(c if (c.isalnum() or c in "_-") else "_" for c in cfg.name).strip("_") or "skyrim_hd2_mod"
-    safe_armor = "".join(c if (c.isalnum() or c in "_-") else "_" for c in build.effective_armor).strip("_")
+    armor_tag = "+".join(
+        [build.effective_armor] + [p["target_armor"].code for p in build.extra_armor_plans]
+    )
+    safe_armor = "".join(c if (c.isalnum() or c in "_-") else "_" for c in armor_tag).strip("_")
     build.safe_name = safe_name
     build.safe_armor = safe_armor
+    build.armor_tag = armor_tag
 
     mode = cfg.hd2.output_mode.lower().strip()
     if mode not in ("both", "ias", "native"):
@@ -2983,7 +3244,7 @@ def _render_route_b_previews(build: _RouteBBuild) -> None:
             build.source_preview_path = str(sp)
 
     if build.native_units_by_hex:
-        world_units = _extract_lod0_from_unit_entries(list(build.native_units_by_hex.values()))
+        world_units = _extract_lod0_from_unit_entries(_primary_native_entries(build))
         if world_units:
             hp = build.out_dir / f"{build.safe_name}_preview_hd2.png"
             render_hd2_units_preview_sheet(world_units, hp, panel_size=cfg.preview.width)
@@ -2994,6 +3255,14 @@ def _render_route_b_previews(build: _RouteBBuild) -> None:
 def _unit_lookup_keys(entry: PatchEntryPayload) -> set[str]:
     """Both key spellings used across the route-B maps (big-endian hex and zero-padded file id)."""
     return {f"{entry.file_id:016x}", entry.file_id.to_bytes(8, "big").hex()}
+
+
+def _primary_native_entries(build: _RouteBBuild) -> list[PatchEntryPayload]:
+    """Native Units belonging to the PRIMARY armor (multi-armor extras are identical duplicates)."""
+    entries = list(build.native_units_by_hex.values())
+    if build.primary_target_hexes and build.extra_armor_plans:
+        entries = [e for e in entries if _unit_lookup_keys(e) & build.primary_target_hexes]
+    return entries
 
 
 def _unit_role_of(build: _RouteBBuild, entry: PatchEntryPayload) -> str:
@@ -3032,7 +3301,7 @@ def _render_route_b_diagnostics(build: _RouteBBuild) -> None:
         render_diagnostics_sheet,
     )
 
-    entries = list(build.native_units_by_hex.values())
+    entries = _primary_native_entries(build)
     panel = max(360, min(build.cfg.preview.width, 720))
 
     if "normals" in modes:
@@ -3068,12 +3337,17 @@ def _package_native_zip(build: _RouteBBuild) -> tuple[Path | None, list[str]]:
         return None, []
 
     n_zip = build.out_dir / f"{build.safe_name}_{build.safe_armor}_native.zip"
+    armor_tag = build.armor_tag or build.effective_armor
+    multi_note = f" Replaces armors {armor_tag} in one patch." if build.extra_armor_plans else ""
     package_patch_dir_to_zip(
         patch_dir=build.native_staging,
         output_zip=n_zip,
-        mod_name=f"{cfg.name} ({build.effective_armor} Native)",
-        description=f"Base HD2 mod '{build.base_mod.display_name}' body + Blender-fitted Skyrim outfit ({cfg.outfit.mod_dir}).",
-        guid_seed=f"{cfg.name}.{build.effective_armor}.hd2base.native",
+        mod_name=f"{cfg.name} ({armor_tag} Native)",
+        description=(
+            f"Base HD2 mod '{build.base_mod.display_name}' body + Blender-fitted Skyrim outfit "
+            f"({cfg.outfit.mod_dir}).{multi_note}"
+        ),
+        guid_seed=f"{cfg.name}.{armor_tag}.hd2base.native",
         preview_png=build.preview_png_for_zip,
     )
     return n_zip, [f"Packaged Native ZIP: {n_zip}"]
@@ -3155,11 +3429,14 @@ def _export_route_b_tracks(build: _RouteBBuild) -> None:
 
 
 def _build_translucent_prereq_zip(build: _RouteBBuild) -> Path | None:
-    """Build the shared translucent `render_config` prerequisite ZIP when the outfit has native latex."""
+    """Build the shared translucent `render_config` prerequisite ZIP when the outfit routes to translucent prereq queues."""
+    from .native_shader_mat import QUEUE_WORLD_PREREQ, pass_hash32
+
     cfg = build.cfg
+    world_prereq_tag = struct.pack("<I", pass_hash32(QUEUE_WORLD_PREREQ))
     has_native_latex = any(
-        e.type_id == TYPE_MATERIAL and len(e.gpu_data) > 0
-        for e in build.outfit_asset_entries
+        e.type_id == TYPE_MATERIAL and len(e.gpu_data) > 0 and world_prereq_tag in e.gpu_data
+        for e in (build.all_asset_entries or build.outfit_asset_entries)
     )
     if not (
         has_native_latex
@@ -3271,6 +3548,7 @@ def _write_route_b_report(build: _RouteBBuild):
         hd2_patch_path=str(build.native_patch_file),
         translucent_prereq_zip_path=str(translucent_prereq_zip_path) if translucent_prereq_zip_path else None,
         ias_armor=build.effective_armor,
+        native_armors=[build.effective_armor] + [p["target_armor"].code for p in build.extra_armor_plans],
         ias_patch_dir=str(ias_res.ias_patch_dir) if (ias_res and ias_res.ias_patch_dir) else None,
         ias_patch_zip_path=str(ias_res.ias_patch_zip_path) if (ias_res and ias_res.ias_patch_zip_path) else None,
         ias_irpack_path=str(ias_res.irpack_zip_path) if (ias_res and ias_res.irpack_zip_path) else None,

@@ -78,6 +78,7 @@ class NifShader:
     alpha_flags: int | None = None  # NiAlphaProperty flags
     alpha_threshold: int = 128
     emissive_overlays: list[dict[str, Any]] = field(default_factory=list)
+    liltoon_props: dict[str, Any] | None = None
 
     @property
     def is_model_space_normal(self) -> bool:

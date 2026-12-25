@@ -6,6 +6,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -331,60 +332,85 @@ class TestConfigAndCli(unittest.TestCase):
         cfg = ProjectConfig()
         cfg.name = "unit_test_mod"
         cfg.body.preset = "hd2_mod"
-        cfg.body.base_hd2_mod = "milltina"
+        cfg.body.base_hd2_mod = "sample_avatar_mod"
         cfg.rig.ias_posture_strength = 1.25
         with tempfile.TemporaryDirectory() as tmp:
             p = cfg.save(Path(tmp) / "cfg.json")
             loaded = ProjectConfig.load(p)
         self.assertEqual(loaded.name, "unit_test_mod")
         self.assertEqual(loaded.body.preset, "hd2_mod")
-        self.assertEqual(loaded.body.base_hd2_mod, "milltina")
+        self.assertEqual(loaded.body.base_hd2_mod, "sample_avatar_mod")
         self.assertAlmostEqual(loaded.rig.ias_posture_strength, 1.25)
 
     def test_cli_inspect_preserves_config_body_preset_and_accepts_hd2_mod(self) -> None:
         parser = _build_parser()
         with tempfile.TemporaryDirectory() as tmp:
             cfg = ProjectConfig()
-            cfg.body.preset = "erin"
-            cfg_p = cfg.save(Path(tmp) / "erin.json")
+            cfg.body.preset = "vrc_ias_pack"
+            cfg_p = cfg.save(Path(tmp) / "vrc.json")
             args = parser.parse_args(["inspect", "-c", str(cfg_p)])
             loaded = _load_or_make_config(args)
-            self.assertEqual(loaded.body.preset, "erin")
+            self.assertEqual(loaded.body.preset, "vrc_ias_pack")
 
         args_init = parser.parse_args([
-            "init-config", "-o", "dummy.json", "--body", "hd2_mod", "--base-hd2-mod", "milltina",
+            "init-config", "-o", "dummy.json", "--body", "hd2_mod", "--base-hd2-mod", "sample_avatar_mod",
         ])
         cfg_init = _load_or_make_config(args_init)
         self.assertEqual(cfg_init.body.preset, "hd2_mod")
-        self.assertEqual(cfg_init.body.base_hd2_mod, "milltina")
+        self.assertEqual(cfg_init.body.base_hd2_mod, "sample_avatar_mod")
         self.assertEqual(cfg_init.body.weight, "100")
         self.assertEqual(cfg_init.outfit.weight, "100")
 
     def test_default_weight_is_100_and_material_pack_suffixes(self) -> None:
         from skyrim_to_hd2.bodyslide import resolve_preset
         from skyrim_to_hd2.mo2 import Mo2Vfs
+        from skyrim_to_hd2.pipeline import run_pipeline
 
         cfg = ProjectConfig()
         self.assertEqual(cfg.body.preset, "hd2_mod")
-        self.assertEqual(cfg.body.base_hd2_mod, "milltina lune eclipse 替换dp-8 换弹中_AR693388")
-        self.assertEqual(cfg.body.bodyslide_preset, "Milltina Lune Eclipse")
+        self.assertEqual(cfg.body.base_hd2_mod, "")
+        self.assertEqual(cfg.body.bodyslide_preset, "Default Curvy 3BA")
         self.assertEqual(cfg.body.weight, "100")
         self.assertEqual(cfg.outfit.weight, "100")
         self.assertEqual(cfg.preview.width, 720)
         self.assertEqual(cfg.preview.height, 720)
         self.assertEqual(_nif_weight_suffix("100"), "1")
         self.assertAlmostEqual(_parse_weight_fraction("100"), 1.0)
+        # Removed standalone Erin/3BA body route must fail loudly
+        with self.assertRaises(ValueError):
+            run_pipeline(ProjectConfig.from_dict({"body": {"preset": "erin"}}))
+        # Empty base_hd2_mod on Route 2 must fail loudly instead of silently using a third-party mod name
+        with self.assertRaises(ValueError):
+            run_pipeline(ProjectConfig())
         # Repo built-in preset must resolve even with an empty MO2 root
+        from skyrim_to_hd2 import bodyslide as bs_mod
+
         cfg_nomo2 = ProjectConfig()
         cfg_nomo2.paths.mo2_root = ""
-        pr_mill = resolve_preset("Milltina Lune Eclipse", Mo2Vfs(cfg_nomo2))
+        with tempfile.TemporaryDirectory() as tmp_cfg:
+            sample_xml = Path(tmp_cfg) / "Default Curvy 3BA.xml"
+            sample_xml.write_text(
+                '<SliderPresets><Preset name="Default Curvy 3BA" set="CBBE 3BBB">'
+                '<SetSlider name="BreastsFantasy" size="big" value="100"/>'
+                '</Preset></SliderPresets>',
+                encoding="utf-8",
+            )
+            with mock.patch.object(bs_mod, "_repo_configs_dir", return_value=Path(tmp_cfg)):
+                pr_mill = resolve_preset("Default Curvy 3BA", Mo2Vfs(cfg_nomo2))
         self.assertIsNotNone(pr_mill)
+        assert pr_mill is not None
         self.assertIn("BreastsFantasy", pr_mill.big)
 
-        # Loading a non-hd2_mod preset without base_hd2_mod must clear default base_hd2_mod
-        erin_cfg = ProjectConfig.from_dict({"body": {"preset": "erin"}})
-        self.assertEqual(erin_cfg.body.preset, "erin")
-        self.assertEqual(erin_cfg.body.base_hd2_mod, "")
+        if (bs_mod._repo_configs_dir() / "Default Curvy 3BA.xml").is_file():
+            pr_real = resolve_preset("Default Curvy 3BA", Mo2Vfs(cfg_nomo2))
+            self.assertIsNotNone(pr_real)
+            assert pr_real is not None
+            self.assertIn("BreastsFantasy", pr_real.big)
+
+        # Loading a non-hd2_mod preset without base_hd2_mod must keep base_hd2_mod empty
+        vrc_cfg = ProjectConfig.from_dict({"body": {"preset": "vrc_fbx"}})
+        self.assertEqual(vrc_cfg.body.preset, "vrc_fbx")
+        self.assertEqual(vrc_cfg.body.base_hd2_mod, "")
 
         self.assertTrue(_is_material_pack_dir_name("MyMod-材质包", "MyMod"))
         self.assertTrue(_is_material_pack_dir_name("MyMod-material", "MyMod"))
@@ -411,10 +437,10 @@ class TestConfigAndCli(unittest.TestCase):
             self.assertEqual(loaded_min.materials.max_texture_size, 1024)
             self.assertFalse(loaded_min.rig.ias_breast_butt_physics)
 
-        # Explicit step overrides across Steps 1-7
+        # Explicit step overrides across Routes 1/2
         args_full = parser.parse_args([
             "build",
-            "--body", "erin",
+            "--body", "vrc_fbx",
             "--no-hands",
             "--no-feet",
             "--cull-hidden-body",
@@ -432,7 +458,7 @@ class TestConfigAndCli(unittest.TestCase):
             "--preview-size", "640",
         ])
         cfg_full = _load_or_make_config(args_full)
-        self.assertEqual(cfg_full.body.preset, "erin")
+        self.assertEqual(cfg_full.body.preset, "vrc_fbx")
         self.assertEqual(cfg_full.body.base_hd2_mod, "")
         self.assertFalse(cfg_full.body.include_hands)
         self.assertFalse(cfg_full.body.include_feet)
@@ -454,12 +480,53 @@ class TestConfigAndCli(unittest.TestCase):
         # New query & wizard commands parse cleanly
         for cmd_argv in (
             ["list-outfits", "--filter", "dark"],
-            ["list-jslots", "--filter", "erin"],
+            ["list-vrc-meshes", "dummy.zip"],
             ["select", "--full", "-o", "out.json"],
             ["wizard", "-o", "out.json"],
             ["interactive", "-o", "out.json"],
+            ["build", "--accept-disclaimer"],
+            ["refresh-prereq", "--accept-disclaimer"],
+            ["repair-anim-patch", "--patch", "a.patch_0", "--output", "out", "--accept-disclaimer"],
         ):
             self.assertIsNotNone(parser.parse_args(cmd_argv))
+
+        # Removed list-jslots subcommand must no longer parse
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["list-jslots"])
+
+    def test_cli_disclaimer_confirmation_gate(self) -> None:
+        from skyrim_to_hd2.cli import _confirm_disclaimer
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+
+        parser = _build_parser()
+        # Non-interactive without --accept-disclaimer must refuse
+        args_no = parser.parse_args(["build"])
+        with mock.patch("sys.stdin.isatty", return_value=False), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertFalse(_confirm_disclaimer(args_no, "build"))
+
+        # Explicit --accept-disclaimer succeeds even when non-interactive
+        args_ok = parser.parse_args(["build", "--accept-disclaimer"])
+        with mock.patch("sys.stdin.isatty", return_value=False), redirect_stdout(io.StringIO()):
+            self.assertTrue(_confirm_disclaimer(args_ok, "build"))
+
+        # Interactive mode requires exact YES or 同意 (rejects empty / single 'y')
+        for bad_ans in ("", "n", "y", "maybe"):
+            with (
+                mock.patch("sys.stdin.isatty", return_value=True),
+                mock.patch("builtins.input", return_value=bad_ans),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertFalse(_confirm_disclaimer(args_no, "build"))
+
+        for good_ans in ("YES", "yes", "  Yes  ", "同意"):
+            with (
+                mock.patch("sys.stdin.isatty", return_value=True),
+                mock.patch("builtins.input", return_value=good_ans),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertTrue(_confirm_disclaimer(args_no, "build"))
 
     def test_esp_txst_and_subfolder_same_nif_variants(self) -> None:
         from skyrim_to_hd2.mo2 import Mo2Vfs
@@ -2186,6 +2253,270 @@ class TestUnitBinaryRoundTrip(unittest.TestCase):
         # The same Unit with an addressable palette still decodes, so the guard is not blanket.
         ok_ent, _ok_layout = _make_synthetic_unit()
         self.assertIsNotNone(_decode_unit(ok_ent))
+
+
+class TestBootSoleAndHeelFollowRegressions(unittest.TestCase):
+    def test_forefoot_sole_roll_estimation_and_symmetric_leveling(self) -> None:
+        from skyrim_to_hd2.blender_worker import (
+            REG_L_LEG,
+            REG_R_LEG,
+            _align_boot_coaxially_to_hd2_legs,
+            _estimate_forefoot_sole_roll_deg,
+            _rot_y,
+        )
+
+        # Build synthetic mirrored left/right ankle boots tilted inward by 3.6 deg (+3.6 on R, -3.6 on L)
+        xs = np.linspace(-0.04, 0.04, 12)
+        ys = np.linspace(-0.08, 0.14, 14)
+        gx, gy = np.meshgrid(xs, ys)
+        sole_local = np.stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)], axis=1)
+        # Add ankle ring at z=0.14..0.18
+        ang = np.linspace(0.0, 2.0 * np.pi, 32, endpoint=False)
+        ank_ring = np.stack([0.04 * np.cos(ang), 0.04 * np.sin(ang), np.full_like(ang, 0.15)], axis=1)
+        boot_base = np.vstack([sole_local, ank_ring])
+
+        # Tilt right boot (+X) inward (medial edge lower => dz/dx > 0 => roll = +3.6 deg)
+        # and left boot (-X) mirrored (dz/dx < 0 => roll = -3.6 deg), then shift up by +0.03 m
+        R_in_r = _rot_y(np.radians(-3.6))
+        R_in_l = _rot_y(np.radians(+3.6))
+        boot_r = boot_base @ R_in_r.T + np.array([+0.12, 0.0, 0.03])
+        boot_l = boot_base @ R_in_l.T + np.array([-0.12, 0.0, 0.03])
+        boot_v = np.vstack([boot_l, boot_r]).astype(np.float32)
+
+        # Embedded feetShape shifted in Y by -0.02 relative to HD2 leg, plus same +0.03 Z offset
+        rf_r = ank_ring @ R_in_r.T + np.array([+0.12, -0.02, 0.03])
+        rf_l = ank_ring @ R_in_l.T + np.array([-0.12, -0.02, 0.03])
+        rf_v = np.vstack([rf_l, rf_r]).astype(np.float32)
+
+        # Target HD2 legs standing on z_floor = 0.0 at x = +-0.13, y = +0.01
+        zs_leg = np.linspace(0.0, 0.30, 40)
+        leg_l = np.stack([np.full_like(zs_leg, -0.13), np.full_like(zs_leg, 0.01), zs_leg], axis=1)
+        leg_r = np.stack([np.full_like(zs_leg, +0.13), np.full_like(zs_leg, 0.01), zs_leg], axis=1)
+        hd2_v = np.vstack([leg_l, leg_r]).astype(np.float32)
+        hd2_regs = np.array([REG_L_LEG] * len(leg_l) + [REG_R_LEG] * len(leg_r), dtype=np.int32)
+
+        roll_l_before = _estimate_forefoot_sole_roll_deg(boot_l)
+        roll_r_before = _estimate_forefoot_sole_roll_deg(boot_r)
+        self.assertIsNotNone(roll_l_before)
+        self.assertIsNotNone(roll_r_before)
+        self.assertAlmostEqual(roll_l_before, -3.6, delta=0.35)
+        self.assertAlmostEqual(roll_r_before, +3.6, delta=0.35)
+
+        logs: list[str] = []
+        aligned_b, aligned_rf = _align_boot_coaxially_to_hd2_legs(boot_v, rf_v, hd2_v, hd2_regs, logs=logs)
+        self.assertTrue(any("sole-level:" in ln for ln in logs))
+        self.assertIsNotNone(aligned_rf)
+
+        # After leveling, both soles must sit within +-0.4 deg of horizontal on z_floor=0.0
+        roll_l_after = _estimate_forefoot_sole_roll_deg(aligned_b[aligned_b[:, 0] < 0.0])
+        roll_r_after = _estimate_forefoot_sole_roll_deg(aligned_b[aligned_b[:, 0] >= 0.0])
+        self.assertIsNotNone(roll_l_after)
+        self.assertIsNotNone(roll_r_after)
+        self.assertLess(abs(roll_l_after), 0.4)
+        self.assertLess(abs(roll_r_after), 0.4)
+        self.assertAlmostEqual(float(aligned_b[:, 2].min()), 0.0, places=4)
+
+        # Fallback ankle-boot branch MUST also shift feetShape in Z and align feetShape ankle XY onto HD2 leg!
+        rf_l_out = aligned_rf[aligned_rf[:, 0] < 0.0]
+        rf_r_out = aligned_rf[aligned_rf[:, 0] >= 0.0]
+        self.assertAlmostEqual(float(rf_l_out[:, 0].mean()), -0.13, delta=0.005)
+        self.assertAlmostEqual(float(rf_r_out[:, 0].mean()), +0.13, delta=0.005)
+        self.assertAlmostEqual(float(rf_l_out[:, 1].mean()), +0.01, delta=0.005)
+        self.assertAlmostEqual(float(rf_r_out[:, 1].mean()), +0.01, delta=0.005)
+        self.assertAlmostEqual(float(rf_r_out[:, 2].mean()), 0.15, delta=0.010)
+
+        # Flat soles (< 2.0 deg), even with curved upward outer toe sidewalls, must NOT trigger sole leveling
+        flat_l = boot_base + np.array([-0.12, 0.0, 0.0])
+        flat_r = boot_base + np.array([+0.12, 0.0, 0.0])
+        # Add upward-beveled outer lateral toe sidewall (simulating combat boot bevel that previously caused false 6 deg roll)
+        bevel_y = np.linspace(0.06, 0.14, 10)
+        bevel_r = np.stack([np.full_like(bevel_y, +0.12 + 0.042), bevel_y, np.full_like(bevel_y, 0.018)], axis=1)
+        bevel_l = np.stack([np.full_like(bevel_y, -0.12 - 0.042), bevel_y, np.full_like(bevel_y, 0.018)], axis=1)
+        logs_flat: list[str] = []
+        _align_boot_coaxially_to_hd2_legs(
+            np.vstack([flat_l, bevel_l, flat_r, bevel_r]).astype(np.float32),
+            None,
+            hd2_v,
+            hd2_regs,
+            logs=logs_flat,
+        )
+        self.assertTrue(any("sole-probe:" in ln for ln in logs_flat))
+        self.assertFalse(any("sole-level:" in ln for ln in logs_flat))
+
+        # Mirrored out-toeing yaw (+-8 deg) relative to straight HD2 bare feet must align onto HD2 foot axis
+        from skyrim_to_hd2.blender_worker import _estimate_foot_yaw_deg, _rot_z
+
+        R_yaw_r = _rot_z(np.radians(-8.0))  # toe (+Y) points +X outward (yaw = +8 deg)
+        R_yaw_l = _rot_z(np.radians(+8.0))  # toe (+Y) points -X outward (yaw = -8 deg)
+        yaw_boot_r = boot_base @ R_yaw_r.T + np.array([+0.12, 0.0, 0.0])
+        yaw_boot_l = boot_base @ R_yaw_l.T + np.array([-0.12, 0.0, 0.0])
+        # Build HD2 legs with straight forward-pointing feet (0 deg yaw)
+        ys_foot = np.linspace(-0.04, 0.14, 30)
+        foot_l = np.stack([np.full_like(ys_foot, -0.13), ys_foot, np.full_like(ys_foot, 0.01)], axis=1)
+        foot_r = np.stack([np.full_like(ys_foot, +0.13), ys_foot, np.full_like(ys_foot, 0.01)], axis=1)
+        hd2_v_yaw = np.vstack([leg_l, foot_l, leg_r, foot_r]).astype(np.float32)
+        hd2_regs_yaw = np.array(
+            [REG_L_LEG] * (len(leg_l) + len(foot_l)) + [REG_R_LEG] * (len(leg_r) + len(foot_r)),
+            dtype=np.int32,
+        )
+        logs_yaw: list[str] = []
+        aligned_yaw, _ = _align_boot_coaxially_to_hd2_legs(
+            np.vstack([yaw_boot_l, yaw_boot_r]).astype(np.float32),
+            None,
+            hd2_v_yaw,
+            hd2_regs_yaw,
+            logs=logs_yaw,
+        )
+        self.assertTrue(any("yaw-level:" in ln for ln in logs_yaw))
+        yaw_l_after = _estimate_foot_yaw_deg(aligned_yaw[aligned_yaw[:, 0] < 0.0], z_band_m=0.10)
+        yaw_r_after = _estimate_foot_yaw_deg(aligned_yaw[aligned_yaw[:, 0] >= 0.0], z_band_m=0.10)
+        self.assertIsNotNone(yaw_l_after)
+        self.assertIsNotNone(yaw_r_after)
+        self.assertLess(abs(yaw_l_after), 0.6)
+        self.assertLess(abs(yaw_r_after), 0.6)
+
+    def test_back_wing_detection_and_rigid_surface_seating(self) -> None:
+        from types import SimpleNamespace
+        from skyrim_to_hd2.blender_worker import _seat_back_wing_attachments
+        from skyrim_to_hd2.hd2_base_mod import _extract_shape_head_and_phys_hints
+
+        empty_skel = SimpleNamespace(world_mats={}, parent_names={})
+        dummy_v = np.zeros((4, 3), dtype=np.float32)
+
+        wing_sh = SimpleNamespace(name="wing.me", vertices=dummy_v, bone_names=[], bone_indices=None, bone_weights=None)
+        _, _, pt_wing = _extract_shape_head_and_phys_hints(wing_sh, empty_skel, {})
+        self.assertTrue(np.all(pt_wing == 8))
+
+        # Word boundary prevents false matches on "flowing" / "swing"
+        false_sh = SimpleNamespace(
+            name="flowing_swing_dress", vertices=dummy_v, bone_names=[], bone_indices=None, bone_weights=None
+        )
+        _, _, pt_false = _extract_shape_head_and_phys_hints(false_sh, empty_skel, {})
+        self.assertTrue(np.all(pt_false == 0))
+
+        # Build synthetic HD2 rear buttocks surface at y = -0.10, x in [-0.16, +0.16], z in [0.85, 1.08]
+        bx, bz = np.meshgrid(np.linspace(-0.16, 0.16, 17), np.linspace(0.85, 1.08, 13))
+        hd2_v = np.stack([bx.ravel(), np.full(bx.size, -0.10), bz.ravel()], axis=1).astype(np.float32)
+        hd2_n = np.tile(np.array([[0.0, -1.0, 0.0]], dtype=np.float32), (len(hd2_v), 1))
+
+        # Build symmetric L/R mechanical wings floating 90 mm behind the butt (front mount at y = -0.19)
+        wx, wz = np.meshgrid(np.linspace(0.08, 0.36, 10), np.linspace(0.90, 1.12, 8))
+        wy_r = -0.19 - 0.35 * (wx - 0.08)
+        wing_r = np.stack([wx.ravel(), wy_r.ravel(), wz.ravel()], axis=1)
+        wing_l = np.stack([-wx.ravel(), wy_r.ravel(), wz.ravel()], axis=1)
+        wings_v = np.vstack([wing_l, wing_r]).astype(np.float32)
+        pt = np.full(len(wings_v), 8, dtype=np.int32)
+
+        logs: list[str] = []
+        seated_v = _seat_back_wing_attachments(wings_v, pt, hd2_v, hd2_n, logs=logs)
+        self.assertTrue(any("wing-seat:" in ln for ln in logs))
+        # Rigid translation only: X and Z unchanged, uniform +Y shift across all wing vertices
+        np.testing.assert_allclose(seated_v[:, [0, 2]], wings_v[:, [0, 2]], atol=1e-6)
+        dy_all = seated_v[:, 1] - wings_v[:, 1]
+        self.assertLess(float(dy_all.max() - dy_all.min()), 1e-5)
+        # Front-inner mount sits flush against y=-0.10 (around y=-0.101, zero 90 mm air gap!)
+        self.assertAlmostEqual(float(seated_v[:, 1].max()), -0.101, delta=0.005)
+
+    def test_eval_foot_pose_field_keeps_ankle_welded_and_tapers_collar(self) -> None:
+        from skyrim_to_hd2.blender_worker import _classify_closed_toe_ratios, _eval_foot_pose_field, _rot_x
+
+        A_cur = np.array([-0.12, 0.0, 0.115], dtype=np.float64)
+        B_cur = np.array([-0.12, 0.10, 0.025], dtype=np.float64)
+        R_p = _rot_x(-0.45)
+        R_d = _rot_x(+0.405)
+        B_arch = (B_cur - A_cur) @ R_p.T + A_cur
+        params = {
+            "A_cur": A_cur,
+            "B_cur": B_cur,
+            "B_arch": B_arch,
+            "R_plantar": R_p,
+            "R_dorsi": R_d,
+            "delta_foot": np.array([0.002, 0.032, 0.025], dtype=np.float64),
+            "delta_calf": np.array([0.001, 0.003, 0.012], dtype=np.float64),
+            "calf_lo": 0.11,
+            "calf_hi": 0.22,
+            "collar_taper_z0": float(A_cur[2]) + 0.008,
+            "collar_taper_span": 0.055,
+        }
+
+        # Skin and tights vertices at ankle collar (z=0.19) with residual wf_s=0.6 must NOT inherit
+        # toe-box delta_foot[1]=+32 mm, and tights offset by 3.2 mm in Y must preserve that exact offset!
+        skin_pts = np.array([[-0.12, 0.030, 0.190], [-0.12, 0.110, 0.030]], dtype=np.float64)
+        tights_pts = skin_pts + np.array([[0.0, 0.0032, 0.0], [0.0, 0.0032, 0.0]], dtype=np.float64)
+        wf = np.array([0.60, 1.00], dtype=np.float64)
+        wb = np.array([0.00, 0.90], dtype=np.float64)
+
+        skin_out = _eval_foot_pose_field(skin_pts, wf, wb, params)
+        tights_out = _eval_foot_pose_field(tights_pts, wf, wb, params)
+
+        # At boot collar (row 0, z=0.19): toe-box +32 mm shift is fully tapered out (< 4 mm shift!)
+        self.assertLess(abs(float(skin_out[0, 1] - skin_pts[0, 1])), 0.004)
+        # Skin and tights keep exact 3.2 mm clearance (0.00 mm relative drift!)
+        self.assertAlmostEqual(float(tights_out[0, 1] - skin_out[0, 1]), 0.0032, places=6)
+        # At forefoot toe box (row 1, z=0.03): full dual-hinge + delta_foot pose applies
+        # (plantarflexion _rot_x(-0.45) pitches forefoot down & arcs Y back before +delta_foot shifts it)
+        skin_no_delta = _eval_foot_pose_field(
+            skin_pts, wf, wb, {**params, "delta_foot": np.zeros(3, dtype=np.float64)}
+        )
+        np.testing.assert_allclose(skin_out[1] - skin_no_delta[1], params["delta_foot"], atol=1e-6)
+        self.assertLess(float(skin_no_delta[1, 2] - skin_pts[1, 2]), -0.030)
+
+        # Closed-toe raycast classifier cleanly separates closed boots from open peep-toes
+        self.assertTrue(_classify_closed_toe_ratios(1.0, 0.8, 1.0))
+        self.assertTrue(_classify_closed_toe_ratios(0.6, 0.6, 0.2))
+        self.assertFalse(_classify_closed_toe_ratios(0.2, 0.8, 0.8))  # peep-toe open front
+        self.assertFalse(_classify_closed_toe_ratios(0.0, 0.0, 0.4))  # open sandal
+
+        # _build_side_floor_profile must NEVER let a forefoot overhang/ceiling hit at z=0.09 m flood-fill
+        # the forefoot floor grid (which would otherwise lift tights/feet out through the vamp!)
+        from types import SimpleNamespace
+        from skyrim_to_hd2 import blender_worker as bw
+
+        class _FakeBootBvh:
+            def ray_cast(self, origin, _direction, _dist):
+                y = float(origin.y)
+                # Arch underside at y in [0.00, 0.05] -> z=0.055; forefoot sole at y in [0.06, 0.14] -> z=0.004;
+                # decorative downward-facing buckle/overhang near front toe tip y > 0.145 -> z=0.090!
+                if y < 0.05:
+                    return SimpleNamespace(z=0.055), None, 0, 0.105
+                if y <= 0.14:
+                    return SimpleNamespace(z=0.004), None, 0, 0.054
+                return SimpleNamespace(z=0.090), None, 0, 0.140
+
+        fake_fn = np.array([[0.0, 0.0, -1.0]], dtype=np.float64)
+        fake_pts = np.array([[0.12, 0.00, 0.0], [0.12, 0.16, 0.0]], dtype=np.float64)
+        orig_mu = bw.mathutils
+        try:
+            if bw.mathutils is None:
+                bw.mathutils = SimpleNamespace(Vector=lambda t: SimpleNamespace(x=t[0], y=t[1], z=t[2]))
+            yg, zg = bw._build_side_floor_profile(_FakeBootBvh(), fake_fn, fake_pts, 0.0, 0.12, 0.0)
+        finally:
+            bw.mathutils = orig_mu
+        fore_mask = yg >= 0.095
+        self.assertLess(float(zg[fore_mask].max()), 0.030)
+        rear_mask = yg <= 0.04
+        self.assertGreater(float(zg[rear_mask].min()), 0.055)
+
+        # Curved combat-boot rocker sole (toe lifts +38 mm above heel lug) MUST be tracked cleanly
+        # so bare toes never sink below the rocker sole!
+        class _FakeRockerBootBvh:
+            def ray_cast(self, origin, _direction, _dist):
+                y = float(origin.y)
+                if y < 0.08:
+                    return SimpleNamespace(z=0.004), None, 0, 0.054
+                if y <= 0.16:
+                    return SimpleNamespace(z=0.038), None, 0, 0.088
+                return None, None, None, None
+
+        orig_mu2 = bw.mathutils
+        try:
+            if bw.mathutils is None:
+                bw.mathutils = SimpleNamespace(Vector=lambda t: SimpleNamespace(x=t[0], y=t[1], z=t[2]))
+            yg_r, zg_r = bw._build_side_floor_profile(_FakeRockerBootBvh(), fake_fn, fake_pts, 0.0, 0.12, 0.0)
+        finally:
+            bw.mathutils = orig_mu2
+        rocker_tip = yg_r >= 0.11
+        self.assertGreater(float(zg_r[rocker_tip].min()), 0.040)
 
 
 if __name__ == "__main__":

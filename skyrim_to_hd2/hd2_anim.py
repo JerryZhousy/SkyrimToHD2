@@ -61,9 +61,9 @@ def _compress_position(values: list[float]) -> list[int]:
 def _compress_rotation(quat: list[float]) -> int:
     """Quantize a quaternion; the largest component is implicit (decompress assumes it is positive)."""
     q = list(quat)
-    if max(range(4), key=lambda i: abs(q[i])) and q[max(range(4), key=lambda i: abs(q[i]))] < 0:
-        q = [-x for x in q]
     index = max(range(4), key=lambda i: abs(q[i]))
+    if q[index] < 0:
+        q = [-x for x in q]
     packed = index & 0x3
     for slot, shift in ((1, 2), (2, 12), (3, 22)):
         value = q[(index + slot) % 4]
@@ -340,7 +340,10 @@ def animation_mask_is_uniform(buf: bytes) -> bool:
 def validate_animation(data: bytes, expect_bones: int | None = None) -> list[str]:
     """Structural checks a clip must pass before it is packed into a patch. Returns problem strings."""
     problems: list[str] = []
-    bone_count = animation_bone_count(data)
+    try:
+        bone_count = animation_bone_count(data)
+    except Exception as exc:  # noqa: BLE001 - report, never raise from a validator
+        return [f"decode failed: {type(exc).__name__}: {exc}"]
     if expect_bones is not None and bone_count != expect_bones:
         problems.append(f"bone_count {bone_count} != skeleton {expect_bones}")
     try:
@@ -378,25 +381,41 @@ def remap_animation(
 
     Two invariants keep the result loadable by the engine, both learned from shipping content:
 
-    * **Every state must use the same compression flags as the clip it came from.** Donor states
-      are decompressed and re-emitted raw, because no shipped asset (vanilla or mod) ever mixes
-      compressed and raw states — the flag bitmask is only ever all-zero or all-ones. A single
-      compressed bone among raw ones produces a mixed mask whose bit order the engine has never
-      been observed to accept; the resource then fails to load and the emote plays nothing.
+    * **Every state must use one uniform compression flag triple.** No shipped asset
+      (vanilla or mod) ever mixes compressed and raw states — the flag bitmask is only ever
+      all-zero or all-ones. The remapped clip keeps the source clip's triple (or falls back to
+      all-raw when the source itself is mixed); donor and default states are emitted under that
+      same triple. A single compressed bone among raw ones produces a mixed mask whose bit order
+      the engine has never been observed to accept; the resource then fails to load and the emote
+      plays nothing.
     * **Entry order is preserved verbatim.** The engine accepts the game's own type-grouped layout
       and the 30 fps time-sorted layout the Blender exporter writes, so there is nothing to gain
       from re-sorting and everything to lose: re-ordering is a deviation from a file that is known
       to load.
     """
+    flags: tuple[bool, bool, bool] | None = None
+    if anim.states:
+        first = (
+            anim.states[0].compress_position,
+            anim.states[0].compress_rotation,
+            anim.states[0].compress_scale,
+        )
+        if all(
+            (s.compress_position, s.compress_rotation, s.compress_scale) == first
+            for s in anim.states
+        ):
+            flags = first
+    if flags is None:
+        flags = (False, False, False)
+    cp, cr, cs = flags
+
     states: list[BoneState | None] = [None] * target_bone_count
     for old_index, state in enumerate(anim.states):
         new_index = mapping.get(old_index)
         if new_index is None or not 0 <= new_index < target_bone_count:
             continue
         states[new_index] = BoneState(
-            state.compress_position,
-            state.compress_rotation,
-            state.compress_scale,
+            cp, cr, cs,
             list(state.position),
             list(state.rotation),
             list(state.scale),
@@ -406,19 +425,17 @@ def remap_animation(
             continue
         if donor is not None and index < len(donor.states):
             src = donor.states[index]
-            # Always raw: mixing compressed and raw states inside one clip creates a mixed
-            # compression bitmask, which no shipped asset uses (see docstring).
             states[index] = BoneState(
-                False, False, False,
+                cp, cr, cs,
                 list(src.position), list(src.rotation), list(src.scale),
             )
         else:
-            states[index] = BoneState(False, False, False, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0])
+            states[index] = BoneState(cp, cr, cs, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0])
 
     entries: list[AnimationEntry] = []
     for entry in anim.entries:
         new_index = mapping.get(entry.bone)
-        if new_index is None:
+        if new_index is None or not 0 <= new_index < target_bone_count:
             continue
         entries.append(AnimationEntry(entry.type, entry.subtype, new_index, entry.time_ms,
                                       list(entry.values) if entry.values else None))

@@ -23,10 +23,27 @@ from .hd2_anim import (
 )
 from .hd2_base_mod import discover_hd2_base_mods
 from .ias_exporter import list_ias_armors
-from .mo2 import Mo2Vfs, discover_jslot_presets, discover_outfit_mods
+from .material_advisor import (
+    apply_material_recommendations_to_config,
+    format_material_recommendations,
+    inspect_config_materials,
+)
+from .material_presets import (
+    list_material_presets,
+    list_outfit_material_profiles,
+    parse_material_preset_cli_args,
+    resolve_profile_name,
+)
+from .mo2 import Mo2Vfs, discover_outfit_mods
 from .native_shader_mat import build_translucent_prerequisite_zip, game_build_fingerprint
 from .pipeline import inspect_project, run_pipeline
 from .selector import run_interactive_selector, scan_outfit_catalog
+from .vrc_worker import (
+    load_vrc_import,
+    match_texture_for_material,
+    resolve_vrc_source,
+    run_vrc_import,
+)
 from .wizard import run_interactive_wizard
 
 
@@ -35,9 +52,9 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
     # Step 1: Body & Base HD2 Mod
     p.add_argument(
         "--body",
-        choices=["3ba", "erin", "hd2_mod", "none"],
+        choices=["hd2_mod", "vrc_ias_pack", "vrc_fbx"],
         default="hd2_mod" if is_init else "",
-        help="Base body mesh preset (hd2_mod / 3ba / erin / none)",
+        help="Pipeline route / body preset: Route 1 (vrc_ias_pack / vrc_fbx) or Route 2 (hd2_mod, default)",
     )
     p.add_argument("--base-hd2-mod", default="", help="Existing HD2 character mod name/substring/path for hd2_mod route")
     p.add_argument("--base-hd2-material-mod", default="", help="Optional explicit -材质包 / -material pack path or name")
@@ -52,8 +69,8 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
     # Step 2: BodySlide & Weight
     p.add_argument(
         "--bodyslide-preset",
-        default="Milltina Lune Eclipse" if is_init else "",
-        help="BodySlide shape preset name or .xml path (default: 'Milltina Lune Eclipse'; 'none' to disable)",
+        default="Default Curvy 3BA" if is_init else "",
+        help="BodySlide shape preset name or .xml path (default: 'Default Curvy 3BA'; 'none' to disable)",
     )
     p.add_argument("--outfit-bodyslide-preset", default="", help="Optional separate BodySlide preset for outfit only")
     p.add_argument(
@@ -116,16 +133,67 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
     p.add_argument("--alpha-test-threshold", type=float, default=None, help="Alpha test threshold (default: 0.45)")
     p.add_argument("--no-native-latex", dest="native_translucent_latex", action="store_const", const=False, default=None, help="Fallback to legacy WBOIT translucent.material instead of native DXBC latex")
     p.add_argument("--no-anim-emissive", dest="native_animated_emissive", action="store_const", const=False, default=None, help="Fallback to static emissive instead of native animated emissive shaders")
+    p.add_argument(
+        "--emissive-anim-mode",
+        choices=["none", "pulse", "wave", "pulse_wave", "scanline", "flicker", "rainbow"],
+        default=None,
+        help="GPU animated emissive waveform mode",
+    )
     p.add_argument("--emissive-gain", type=float, default=None, help="Global multiplier on computed emissive intensity (default 1.0; lower it when the game brightens emissive)")
     p.add_argument("--emissive-gain-uniform", type=float, default=None, help="Extra multiplier for whole-surface self-illum (no glow mask); 0 keeps the surface unlit")
-    p.add_argument("--emissive-toc-intensity", type=float, default=None, help="Value written into the material TOC emissive variable (default 1.0 = neutral)")
+    p.add_argument("--emissive-toc-intensity", type=float, default=None, help="Value written into the material TOC emissive variable (default 0.0)")
     p.add_argument("--latex-shapes", nargs="+", default=None, help="Explicit shape/material substrings to render as semi-transparent native latex")
     p.add_argument("--latex-alpha-scale", type=float, default=None, help="Base alpha multiplier for translucent latex [0..1] (default: 1.0)")
-    p.add_argument("--latex-edge-alpha", type=float, default=None, help="Grazing-angle Fresnel edge opacity ceiling [0..1] (default: 0.85)")
+    p.add_argument("--latex-edge-alpha", type=float, default=None, help="Grazing-angle Fresnel edge opacity ceiling [0..1] (default: 0.90)")
     p.add_argument("--no-translucent-prereq", dest="latex_translucent_prereq_zip", action="store_const", const=False, default=None, help="Skip exporting shared render_config prerequisite ZIP")
+    p.add_argument(
+        "--material-profile",
+        default="",
+        metavar="NAME",
+        help="Apply a curated outfit material upgrade profile (e.g. cat_walker, dark_rebel, nightveil_trancer, evilfall_re, evilfall_re_cyber; see list-material-profiles)",
+    )
+    p.add_argument(
+        "--zero-prereq-presets",
+        dest="zero_prereq_presets",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Force material presets to stay zero-prereq opaque PBR (never promote shapes to translucent render_config prereq)",
+    )
+    p.add_argument(
+        "--no-zero-prereq-presets",
+        dest="zero_prereq_presets",
+        action="store_const",
+        const=False,
+        default=None,
+        help="Allow translucent presets to use the shared render_config prerequisite when applicable",
+    )
+    p.add_argument(
+        "--material-preset",
+        action="append",
+        default=None,
+        metavar="PART=PRESET",
+        help="Assign a curated HD2 material preset to matching shapes (repeatable; e.g. stocking=stocking, jacket=iridescent_pvc, armor=chrome_metal; see list-material-presets)",
+    )
+    p.add_argument(
+        "--auto-material-presets",
+        dest="auto_material_presets",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Automatically infer curated HD2 material finishes from Skyrim NIF shader flags, masks & names",
+    )
+    p.add_argument(
+        "--no-auto-material-presets",
+        dest="auto_material_presets",
+        action="store_const",
+        const=False,
+        default=None,
+        help="Disable automatic material preset classification",
+    )
 
     # Step 7: Export, Paths & Preview
-    p.add_argument("--name", default="skyrim_erin_outfit" if is_init else "", help="Output mod name")
+    p.add_argument("--name", default="skyrim_to_hd2_outfit" if is_init else "", help="Output mod name")
     p.add_argument("--out-dir", default="", help="Build output directory")
     p.add_argument("--blender-exe", default="", help="Override Blender executable path")
     p.add_argument(
@@ -138,6 +206,13 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
         "--ias-armor",
         default="DP-8" if is_init else "",
         help="Target vanilla armor code for IAS/native output (e.g. DP-8, AC-1, B-08)",
+    )
+    p.add_argument(
+        "--extra-native-armors",
+        nargs="+",
+        default=None,
+        help="Extra vanilla armor codes also replaced inside the SAME native patch_0 (e.g. O-3 DS-191); "
+        "the IAS track and package naming still follow --ias-armor",
     )
     p.add_argument(
         "--ias-format",
@@ -161,7 +236,7 @@ def _add_pipeline_args(p: argparse.ArgumentParser, *, is_init: bool = False) -> 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="skyrim-to-hd2",
-        description="Convert Skyrim clothing/armor MO2 mods + Erin/3BA/HD2-mod base body + BodySlide + RaceMenu head into HD2 IAS dual-packages and/or native-skeleton mods.",
+        description="Convert VRChat avatars/outfits (Route 1: vrc_ias_pack / vrc_fbx) or Skyrim SE MO2 outfits onto existing HD2 character mod bodies (Route 2: hd2_mod) into HD2 IAS 2.0 and/or native-skeleton packages.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -169,6 +244,35 @@ def _build_parser() -> argparse.ArgumentParser:
     p_lp = sub.add_parser("list-presets", help="List all BodySlide SliderPresets discovered in MO2")
     p_lp.add_argument("--config", "-c", help="Optional config for custom MO2 paths")
     p_lp.add_argument("--filter", default="", help="Case-insensitive substring filter")
+
+    # list-material-presets
+    p_lmp = sub.add_parser("list-material-presets", help="List all curated HD2 material presets (translucent workshop, PBR, animated emissive)")
+    p_lmp.add_argument("--category", choices=["translucent", "pbr", "emissive"], default="", help="Filter by material category")
+    p_lmp.add_argument("--filter", default="", help="Case-insensitive substring filter")
+
+    # list-material-profiles
+    p_lmpr = sub.add_parser("list-material-profiles", help="List built-in curated outfit-level material upgrade profiles")
+    p_lmpr.add_argument("--filter", default="", help="Case-insensitive substring filter")
+
+    # recommend-materials
+    p_rm = sub.add_parser(
+        "recommend-materials",
+        help="Inspect a local config's MO2 outfit NIFs and preview (or optionally write) curated HD2 material upgrades",
+    )
+    p_rm.add_argument("--config", "-c", required=True, help="Path to local project config JSON")
+    p_rm.add_argument("--profile", default="", help="Curated material profile to evaluate (auto-suggested if omitted)")
+    p_rm.add_argument("--zero-prereq", dest="zero_prereq", action="store_const", const=True, default=None, help="Enforce zero-prereq opaque-only recommendations")
+    p_rm.add_argument("--allow-prereq", dest="zero_prereq", action="store_const", const=False, default=None, help="Allow translucent presets requiring the shared render_config prereq")
+    p_rm.add_argument("--no-auto", action="store_true", help="Only evaluate profile & explicit mappings (disable NIF heuristic fallback)")
+    p_rm.add_argument("--auto", dest="force_auto", action="store_true", help="Force the NIF heuristic fallback even when the config leaves `auto_material_presets` off")
+    p_rm.add_argument("--write", action="store_true", help="Write the recommended upgrade back into the local config JSON (read-only by default)")
+    p_rm.add_argument(
+        "--write-mode",
+        choices=["profile", "presets"],
+        default="profile",
+        help="When --write is passed, write `material_profile` (default) or expanded per-shape `material_presets`",
+    )
+    p_rm.add_argument("--json", action="store_true", help="Output machine-readable JSON recommendation report")
 
     # list-ias-armors
     p_la = sub.add_parser("list-ias-armors", help="List supported Helldivers 2 vanilla armors for IAS dual-package output")
@@ -178,32 +282,41 @@ def _build_parser() -> argparse.ArgumentParser:
     # list-hd2-mods
     p_lm = sub.add_parser("list-hd2-mods", help="List existing HD2 character mods in HD2ModManager\\mods usable as base bodies")
     p_lm.add_argument("--config", "-c", help="Optional config for custom hd2_mods_library path")
-    p_lm.add_argument("--filter", default="", help="Case-insensitive substring filter (e.g. milltina, shinano, dp-8)")
+    p_lm.add_argument("--filter", default="", help="Case-insensitive substring filter (e.g. avatar name or armor code like dp-8)")
+
+    # list-vrc-meshes
+    p_lv = sub.add_parser("list-vrc-meshes", help="Inspect a VRChat FBX / zip (Route 1): meshes, bones, shape keys, materials")
+    p_lv.add_argument("source", help="Path to a .fbx, a .zip containing FBX+PNG, or a folder")
+    p_lv.add_argument("--config", "-c", help="Optional config for custom Blender path")
+    p_lv.add_argument("--work-dir", default="_work/vrc_probe", help="Scratch dir for extraction/import output")
+    p_lv.add_argument("--fbx-hint", default="", help="Substring to disambiguate which FBX to pick from a zip")
+    p_lv.add_argument("--json", action="store_true", help="Print machine-readable JSON instead of a table")
 
     # list-outfits
     p_lo = sub.add_parser("list-outfits", help="List candidate Skyrim outfit mods discovered in MO2/mods")
     p_lo.add_argument("--config", "-c", help="Optional config for custom MO2 paths")
     p_lo.add_argument("--filter", default="", help="Case-insensitive substring filter")
 
-    # list-jslots
-    p_lj = sub.add_parser("list-jslots", help="List RaceMenu .jslot presets discovered in configs/, MO2 overwrite, and MO2 mods")
-    p_lj.add_argument("--config", "-c", help="Optional config for custom MO2 paths")
-    p_lj.add_argument("--filter", default="", help="Case-insensitive substring filter")
-
-    # select (outfit parts & color variants selector, or --full 7-step wizard)
-    p_sel = sub.add_parser("select", help="Interactively select outfit parts, conflicts, and color/ESP variants (or --full for 7-step wizard)")
+    # select (outfit parts & color variants selector, or --full interactive wizard)
+    p_sel = sub.add_parser("select", help="Interactively select outfit parts, conflicts, and color/ESP variants (or --full for interactive wizard)")
     p_sel.add_argument("--config", "-c", help="Optional existing config to refine")
     p_sel.add_argument("--output", "-o", default="", help="Save updated config JSON path (required unless --list-only)")
     p_sel.add_argument("--list-only", action="store_true", help="Print JSON catalog of parts, conflicts, and color/ESP variants without prompting")
-    p_sel.add_argument("--full", action="store_true", help="Run the full 7-step interactive wizard instead of outfit-only selector")
+    p_sel.add_argument("--full", action="store_true", help="Run the full interactive wizard instead of outfit-only selector")
     p_sel.add_argument("--build", action="store_true", help="Immediately run build after saving selection")
+    p_sel.add_argument("--accept-disclaimer", action="store_true", help="Acknowledge the permission/liability disclaimer non-interactively when building")
     _add_pipeline_args(p_sel)
 
-    # wizard / interactive (full 7-step interactive configurator)
-    p_wiz = sub.add_parser("wizard", aliases=["interactive"], help="Run full 7-step interactive configuration wizard (body, BodySlide, head, outfit, rig, materials, export)")
+    # gui (desktop graphical interface)
+    p_gui = sub.add_parser("gui", help="Launch the desktop GUI (includes mandatory popup disclaimer before building)")
+    p_gui.add_argument("--config", "-c", help="Optional JSON/YAML config file to load on startup")
+
+    # wizard / interactive (full interactive configurator)
+    p_wiz = sub.add_parser("wizard", aliases=["interactive"], help="Run full interactive configuration wizard (route, BodySlide, outfit, rig, materials, export)")
     p_wiz.add_argument("--config", "-c", help="Optional existing config to use as starting defaults")
     p_wiz.add_argument("--output", "-o", default="", help="Save generated config JSON path (prompted if omitted)")
     p_wiz.add_argument("--build", action="store_true", help="Immediately run build after completing the wizard")
+    p_wiz.add_argument("--accept-disclaimer", action="store_true", help="Acknowledge the permission/liability disclaimer non-interactively when building")
     _add_pipeline_args(p_wiz)
 
     # init-config
@@ -245,6 +358,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --compress lzma2/both: delete the *.zip once the verified *.7z exists (auto-import keeps it)",
     )
+    p_build.add_argument(
+        "--accept-disclaimer",
+        action="store_true",
+        help="Explicitly accept the original-author permission and liability disclaimer (required for non-interactive runs)",
+    )
 
     # compress (standalone post-build recompression of existing packages)
     p_cmp = sub.add_parser(
@@ -272,6 +390,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_rp.add_argument("--config", "-c", help="Path to JSON/YAML config (supplies paths and output name)")
     p_rp.add_argument("--out-dir", default="", help="Override output directory for the prerequisite ZIP")
+    p_rp.add_argument("--accept-disclaimer", action="store_true", help="Acknowledge the permission/liability disclaimer non-interactively")
 
     # scan-anim-mods
     p_scan = sub.add_parser(
@@ -303,6 +422,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fix.add_argument("--expect-bones", type=int, default=0, help="Target bone count (defaults to the map's)")
     p_fix.add_argument("--game-data", default="", help="Game data dir, used to borrow rest states from vanilla clips")
     p_fix.add_argument("--hd2mod-exe", default="", help="hd2mod.exe path (needed with --game-data)")
+    p_fix.add_argument("--accept-disclaimer", action="store_true", help="Acknowledge the permission/liability disclaimer non-interactively")
 
     return p
 
@@ -436,6 +556,8 @@ def _load_or_make_config(args: argparse.Namespace) -> ProjectConfig:
         cfg.materials.native_translucent_latex = args.native_translucent_latex
     if getattr(args, "native_animated_emissive", None) is not None:
         cfg.materials.native_animated_emissive = args.native_animated_emissive
+    if getattr(args, "emissive_anim_mode", None) is not None:
+        cfg.materials.emissive_anim_mode = str(args.emissive_anim_mode)
     if getattr(args, "emissive_gain", None) is not None:
         cfg.materials.emissive_gain = float(args.emissive_gain)
     if getattr(args, "emissive_gain_uniform", None) is not None:
@@ -450,6 +572,23 @@ def _load_or_make_config(args: argparse.Namespace) -> ProjectConfig:
         cfg.materials.latex_edge_alpha = float(args.latex_edge_alpha)
     if getattr(args, "latex_translucent_prereq_zip", None) is not None:
         cfg.materials.latex_translucent_prereq_zip = args.latex_translucent_prereq_zip
+    if getattr(args, "material_profile", ""):
+        raw_mp_prof = str(args.material_profile).strip()
+        if raw_mp_prof.lower() in ("none", "off", "clear"):
+            cfg.materials.material_profile = ""
+        else:
+            canon_prof = resolve_profile_name(raw_mp_prof)
+            if canon_prof is None:
+                valid_profs = ", ".join(p.name for p in list_outfit_material_profiles())
+                raise ValueError(f"Unknown material profile '{raw_mp_prof}'. Available: {valid_profs}")
+            cfg.materials.material_profile = canon_prof
+    if getattr(args, "zero_prereq_presets", None) is not None:
+        cfg.materials.zero_prereq_presets = bool(args.zero_prereq_presets)
+    if getattr(args, "auto_material_presets", None) is not None:
+        cfg.materials.auto_material_presets = bool(args.auto_material_presets)
+    if getattr(args, "material_preset", None):
+        parsed_mp = parse_material_preset_cli_args(args.material_preset)
+        cfg.materials.material_presets = {**cfg.materials.material_presets, **parsed_mp}
 
     # Step 7: Export & Paths
     if getattr(args, "name", ""):
@@ -460,6 +599,8 @@ def _load_or_make_config(args: argparse.Namespace) -> ProjectConfig:
         cfg.hd2.output_mode = args.mode
     if getattr(args, "ias_armor", ""):
         cfg.hd2.ias_armor = args.ias_armor
+    if getattr(args, "extra_native_armors", None):
+        cfg.hd2.extra_native_armors = [str(a).strip() for a in args.extra_native_armors if str(a).strip()]
     if getattr(args, "ias_format", ""):
         cfg.hd2.ias_format = args.ias_format
     if getattr(args, "author", ""):
@@ -517,7 +658,8 @@ def _print_build_report(report) -> None:
             f"custom_skyrim_rig={report.ias_custom_skeleton}, live_frame_ok={val_live})"
         )
     if report.native_zip_path:
-        print(f"     [Native ZIP] HD2ModManager importable native: {report.native_zip_path}")
+        armors_note = f" [armors={'+'.join(report.native_armors)}]" if len(report.native_armors) > 1 else ""
+        print(f"     [Native ZIP] HD2ModManager importable native{armors_note}: {report.native_zip_path}")
     elif report.native_patch_dir:
         print(f"     [Native DIR] HD2ModManager patch dir: {report.native_patch_dir}")
     if getattr(report, "translucent_prereq_zip_path", None):
@@ -531,6 +673,46 @@ def _print_build_report(report) -> None:
     if report.warnings:
         for w in report.warnings:
             print(f"[WARN] {w}")
+
+
+def _confirm_disclaimer(args: argparse.Namespace, action: str = "build") -> bool:
+    """Display the permission & liability disclaimer and require explicit confirmation before emitting mods."""
+    print(
+        "\n============================================================\n"
+        f"[免责声明 / Disclaimer] 即将产出 Mod 文件 ({action})\n"
+        "说明：本工具强依赖其他作者的 Mod 与资产（天际服装/HD2 角色/VRChat 模型等），\n"
+        "      为避免版权与授权纠纷，产出前需手动确认以下声明。\n"
+        "Note: Because this tool heavily relies on third-party mods and assets,\n"
+        "      confirmation is required before building to help prevent disputes.\n"
+        "1. 使用他人制作的 Skyrim / HD2 / VRChat Mod 或模型素材制作\n"
+        "   （尤其是分享或公开发布）前，必须事先征得原作者明确同意并遵守原协议。\n"
+        "   Obtain explicit permission from original authors before converting\n"
+        "   or redistributing third-party mods/assets.\n"
+        "2. 公开发布由本工具生成的成品时，必须署名 SkyrimToHD2 并附带仓库链接：\n"
+        "   https://github.com/JerryZhousy/SkyrimToHD2\n"
+        "3. 未授权使用、版权纠纷、平台下架及反作弊处罚风险均由使用者自行承担。\n"
+        "   All legal, platform, and anti-cheat risks rest solely with the user.\n"
+        "============================================================"
+    )
+    if getattr(args, "accept_disclaimer", False):
+        print("[Disclaimer] Confirmed via --accept-disclaimer.\n")
+        return True
+    if not sys.stdin.isatty():
+        print(
+            "Error: manual disclaimer confirmation is required before producing mod files. "
+            "Run in an interactive terminal or pass --accept-disclaimer to confirm explicitly.",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        answer = input("请输入 YES（或 同意）确认已阅读并遵守上述声明以继续 / Type YES to continue: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\n[Cancelled] 未确认免责声明，已中止操作。", file=sys.stderr)
+        return False
+    if answer.lower() == "yes" or answer == "同意":
+        return True
+    print("[Cancelled] 未输入 YES 或 同意，已中止操作。", file=sys.stderr)
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -549,6 +731,84 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {pr.name:36s} (big={len(pr.big):3d}, small={len(pr.small):3d})  {pr.source_xml}")
         return 0
 
+    if args.cmd == "list-material-presets":
+        flt = (args.filter or "").strip().lower()
+        presets = list_material_presets(args.category or None)
+        if flt:
+            presets = [
+                pr
+                for pr in presets
+                if flt in pr.name.lower()
+                or flt in pr.label_zh.lower()
+                or flt in pr.description_zh.lower()
+                or any(flt in al.lower() for al in pr.aliases)
+            ]
+        print(f"Found {len(presets)} HD2 material presets:")
+        for pr in presets:
+            prereq_tag = "prereq" if pr.requires_prereq else "0-prereq"
+            alias_str = f" (aliases: {', '.join(pr.aliases)})" if pr.aliases else ""
+            print(f"  - {pr.name:16s} [{pr.category:11s} | {prereq_tag:8s}] {pr.label_zh} — {pr.description_zh}{alias_str}")
+        return 0
+
+    if args.cmd == "list-material-profiles":
+        flt = (args.filter or "").strip().lower()
+        profiles = list_outfit_material_profiles()
+        if flt:
+            profiles = [
+                pr
+                for pr in profiles
+                if flt in pr.name.lower()
+                or flt in pr.label_zh.lower()
+                or flt in pr.description_zh.lower()
+                or any(flt in h.lower() for h in pr.outfit_hints)
+                or any(flt in al.lower() for al in pr.aliases)
+            ]
+        print(f"Found {len(profiles)} curated outfit material profiles:")
+        for pr in profiles:
+            prereq_tag = "0-prereq" if pr.zero_prereq else "prereq"
+            used_presets = sorted(set(pr.preset_map.values()))
+            alias_str = f" (aliases: {', '.join(pr.aliases)})" if pr.aliases else ""
+            em_str = f" | emissive={pr.emissive_anim_mode}" if pr.emissive_anim_mode else ""
+            print(f"  - {pr.name:18s} [{prereq_tag:8s}{em_str}] {pr.label_zh}{alias_str}")
+            print(f"      {pr.description_zh}")
+            print(f"      Presets used ({len(pr.preset_map)} rules): {', '.join(used_presets)}")
+        return 0
+
+    if args.cmd == "recommend-materials":
+        cfg = ProjectConfig.load(args.config)
+        # Preview exactly what `build` would apply: the heuristic tier only runs when the config
+        # enables `auto_material_presets` (off by default), unless the user forces it with `--auto`.
+        eff_auto = bool(getattr(args, "force_auto", False)) or bool(cfg.materials.auto_material_presets)
+        if args.no_auto:
+            eff_auto = False
+        report = inspect_config_materials(
+            cfg,
+            profile_override=args.profile,
+            zero_prereq_override=args.zero_prereq,
+            auto_presets=eff_auto,
+        )
+        if args.write:
+            saved = apply_material_recommendations_to_config(
+                args.config,
+                report,
+                write_mode=args.write_mode,
+            )
+            report["written_config"] = str(saved)
+            report["write_mode"] = args.write_mode
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(format_material_recommendations(report))
+            if args.write:
+                print(f"\n[OK] Updated local config ({args.write_mode}): {args.config}")
+            elif report.get("upgraded_count", 0) > 0:
+                prof_hint = f" --profile {report['profile']}" if report.get("profile") else ""
+                print(
+                    f"\n[TIP] Dry-run only. To apply to this config run:\n"
+                    f"      python -m skyrim_to_hd2 recommend-materials -c \"{args.config}\"{prof_hint} --write"
+                )
+        return 0
+
     if args.cmd == "list-ias-armors":
         cfg = ProjectConfig.load(args.config) if args.config else ProjectConfig()
         armors = list_ias_armors(cfg)
@@ -557,6 +817,41 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Found {len(items)} IAS-compatible vanilla armors:")
         for a in items:
             print(f"  - {a['code']:8s} | {a['body_label']:22s} | body={a['body_archive']} ({a['body_units']:2d}u) | helmet={a['helmet_archive']} ({a['helmet_units']}u)")
+        return 0
+
+    if args.cmd == "list-vrc-meshes":
+        cfg = ProjectConfig.load(args.config) if args.config else ProjectConfig()
+        work = Path(args.work_dir)
+        res = resolve_vrc_source(args.source, work_dir=work, fbx_hint=args.fbx_hint)
+        man = run_vrc_import(
+            res["fbx_path"],
+            work,
+            blender_exe=cfg.paths.blender_exe,
+        )
+        tex_map = {
+            m: match_texture_for_material(m, res["textures"].values())
+            for mesh in man["meshes"]
+            for m in mesh["materials"]
+            if m
+        }
+        if args.json:
+            print(json.dumps({"source": res, "manifest": man, "texture_map": tex_map}, ensure_ascii=False, indent=2))
+            return 0
+        print(f"VRC source: {res['fbx_path']}  (bones={man['bone_count']}, armature={man['armature']})")
+        print(f"Textures: {len(res['textures'])} PNG in {res['texture_dir'] or '(none)'}")
+        print(f"Meshes ({len(man['meshes'])}):")
+        for m in man["meshes"]:
+            sk = ""
+            if m["shape_keys"]:
+                names = m.get("shape_key_names") or []
+                shown = ", ".join(names[:8]) + (f" …(+{len(names) - 8})" if len(names) > 8 else "")
+                sk = f" shape_keys={m['shape_keys']}" + (f"[{shown}]" if shown else "")
+            wt = f" weights={m['weight_bone_count']}" if m["has_weights"] else " weights=0"
+            print(f"  - {m['name']:28s} {m['n_verts']:6d}v / {m['n_tris']:6d}t{sk}{wt}  mats={m['materials']}")
+        if tex_map:
+            print("Material -> texture:")
+            for mat_name, tex in sorted(tex_map.items()):
+                print(f"  - {mat_name:24s} -> {Path(tex).name if tex else '(unmatched)'}")
         return 0
 
     if args.cmd == "list-hd2-mods":
@@ -586,13 +881,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {m['name']:44s} [{', '.join(flags) or 'NIF'}]  {m['path']}")
         return 0
 
-    if args.cmd == "list-jslots":
-        cfg = ProjectConfig.load(args.config) if args.config else ProjectConfig()
-        jslots = discover_jslot_presets(cfg, args.filter)
-        print(f"Found {len(jslots)} RaceMenu .jslot presets:")
-        for j in jslots:
-            print(f"  - {j['filename']:28s} [{j['source']}]  {j['path']}")
-        return 0
+    if args.cmd == "gui":
+        from .gui import launch_gui
+        return launch_gui(args.config)
 
     if args.cmd == "select":
         cfg = _load_or_make_config(args)
@@ -608,6 +899,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             saved = run_interactive_selector(cfg, out_cfg)
         if args.build:
+            if not _confirm_disclaimer(args, "select --build"):
+                return 2
             cfg2 = ProjectConfig.load(saved)
             report = run_pipeline(cfg2)
             _print_build_report(report)
@@ -618,6 +911,8 @@ def main(argv: list[str] | None = None) -> int:
         out_cfg = args.output or args.config or ""
         saved = run_interactive_wizard(cfg, out_cfg)
         if args.build:
+            if not _confirm_disclaimer(args, "wizard --build"):
+                return 2
             cfg2 = ProjectConfig.load(saved)
             report = run_pipeline(cfg2)
             _print_build_report(report)
@@ -630,6 +925,8 @@ def main(argv: list[str] | None = None) -> int:
                 cfg2 = ProjectConfig.load(saved)
                 print(json.dumps(inspect_project(cfg2), ensure_ascii=False, indent=2))
             elif next_act == "b":
+                if not _confirm_disclaimer(args, "wizard build"):
+                    return 2
                 cfg2 = ProjectConfig.load(saved)
                 report = run_pipeline(cfg2)
                 _print_build_report(report)
@@ -655,6 +952,8 @@ def main(argv: list[str] | None = None) -> int:
         patch = Path(args.patch)
         if not patch.is_file():
             print(f"Error: patch not found: {patch}", file=sys.stderr)
+            return 2
+        if not _confirm_disclaimer(args, "repair-anim-patch"):
             return 2
         map_path = Path(args.mapping) if args.mapping else (
             Path(__file__).resolve().parent / "data" / "bone_map_hd2_90_to_91_20261208.json"
@@ -750,6 +1049,8 @@ def main(argv: list[str] | None = None) -> int:
         if not cfg.paths.hd2_game_data:
             print("Error: paths.hd2_game_data is required to rebuild the render_config prerequisite.", file=sys.stderr)
             return 2
+        if not _confirm_disclaimer(args, "refresh-prereq"):
+            return 2
         game_data = Path(cfg.paths.hd2_game_data)
         out_dir = Path(cfg.output_dir)
         fingerprint = game_build_fingerprint(game_data)
@@ -792,6 +1093,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.compress_remove_zip:
             cfg.hd2.package_compression_keep_zip = False
 
+        if not _confirm_disclaimer(args, "build"):
+            return 2
         report = run_pipeline(cfg)
         _print_build_report(report)
         return 0

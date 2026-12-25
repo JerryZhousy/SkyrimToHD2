@@ -1,18 +1,27 @@
 # SkyrimToHD2
 
-将天际 SE（MO2 环境）的服装 Mod 自动转换为 Helldivers 2 可直接导入的成品 ZIP 包。默认一次构建同时输出 **IAS 2.0 自定义女性骨骼单包**（`*_ias2.zip`，自动兼容或按需保留 1.x 双包 `*_patch.zip` + `*.hd2irpack.zip`）与不依赖 IAS 的 **原生骨架直装包**（`*_native.zip`）。
+将 **VRChat 角色/服装** 或 **天际 SE（MO2 环境）服装 Mod** 自动转换为 Helldivers 2 可直接导入的成品 ZIP 包。默认一次构建同时输出 **IAS 2.0 自定义女性骨骼单包**（`*_ias2.zip`，自动兼容或按需保留 1.x 双包 `*_patch.zip` + `*.hd2irpack.zip`）与不依赖 IAS 的 **原生骨架直装包**（`*_native.zip`）。
 
 ---
 
 ## 重要声明（使用必读）
 
 > [!IMPORTANT]
-> **成品发布必须署名**：使用本工具生成的任何 Mod 成品（包括但不限于 `*_ias2.zip`、`*_patch.zip`、`*.hd2irpack.zip`、`*_native.zip` 及基于其二次修改的衍生发布包），在 Nexus Mods、Discord、贴吧、群组或任何平台公开发布时，**必须明确声明本成品使用 `SkyrimToHD2` 生成**，并附带本仓库地址：`https://github.com/JerryZhousy/SkyrimToHD2`。此外，您仍需自行遵守所转换的天际服装 Mod 及基底 HD2 角色 Mod 原作者的授权协议。
+> **成品发布必须署名**：使用本工具生成的任何 Mod 成品（包括但不限于 `*_ias2.zip`、`*_patch.zip`、`*.hd2irpack.zip`、`*_native.zip` 及基于其二次修改的衍生发布包），在 Nexus Mods、AyakaMods、Discord、贴吧、群组或任何平台公开发布时，**必须明确声明本成品使用 `SkyrimToHD2` 生成**，并附带本仓库地址：`https://github.com/JerryZhousy/SkyrimToHD2`。
 
-> [!WARNING]
-> **素体路线成熟度说明**：
-> - **`hd2_mod`（现成 HD2 角色 Mod 基底路线）**：**当前唯一推荐且完整可用的主力路线**。
-> - **`erin` / `3ba`（纯 Python 天际自建素体路线）**：**目前仍为半成品 / 实验性功能（WIP）**，仅用于技术验证与后续开发，不保证实际游戏内表现与稳定性。
+> [!CAUTION]
+> **免责声明与原作者授权要求（Disclaimer & Original Author Permissions）**：
+> - **为什么每次构建前都需要确认声明**：本工具本身不含任何模型或贴图，强依赖其他作者制作的 Mod 与资产才能完成转换；为尊重原作者劳动成果并避免版权与授权纠纷，CLI 与 GUI 在每次产出 Mod 文件前都会弹出/打印本声明并要求手动确认。
+> - **使用他人资产前必须征得同意**：本工具仅提供本地格式转换与骨骼/材质适配技术能力，**不授予任何第三方资源的转换或再分发许可**。若您使用他人制作的天际 SE 服装 Mod、HD2 角色 Mod、VRChat 模型/服装、贴图或预设来制作 Mod（尤其是公开发布、分享或二改上传时），**必须事先查阅原协议并征得原作者明确同意**，同时按原作者要求署名。
+> - **禁止未经授权的搬运与侵权分发**：严禁利用本工具对未获授权的付费、私密或禁止移植/禁止再分发的资源进行转制与公开发布。任何因未经授权使用、侵权、违反原 Mod 许可协议或违反平台规则所引发的纠纷、下架、封号或法律责任，**均由使用者本人自行承担，与 `SkyrimToHD2` 工具作者及贡献者无关**。
+> - **不含游戏与 Mod 资产**：本仓库及发布包不包含任何 Helldivers 2、Skyrim SE、VRChat 或第三方 Mod 的模型、贴图或其他版权资源；所有输入素材均需由使用者自行合法获取。
+> - **反作弊与使用风险**：Helldivers 2 为包含反作弊机制的多人游戏。尽管客户端外观 Mod 在社区广泛使用，但使用任何 Mod 或第三方工具的风险（包括但不限于崩溃、存档异常或账号处罚）均由使用者自行承担。
+
+> [!NOTE]
+> **两条现行路线说明**：
+> - **路线 1 — VRChat（`vrc_ias_pack` / `vrc_fbx`）**：以 VRChat FBX 角色/服装为源，支持 `hd2mod ias pack source` 打包成体后接路线 2 拟合天际服装（`vrc_ias_pack`），或直接转换 VRC 角色与 lilToon 服装（`vrc_fbx`）。
+> - **路线 2 — HD2 Mod 素体（`hd2_mod`，默认）**：以现成 HD2 角色 Mod 为基底，用无头 Blender + `third_party/hd2sdk_ce` 拟合天际服装，**目前最稳定推荐**。
+> - 原先的纯 Python 天际自建素体/捏脸路线（`erin` / `3ba`）已移除。
 
 ---
 
@@ -20,8 +29,9 @@
 
 | 路线 (`body.preset`) | 当前状态 | 依赖工具 | 原理与特点 |
 | --- | --- | --- | --- |
-| **`hd2_mod`**（默认） | **稳定推荐** | 无头 Blender + 内置 `third_party/hd2sdk_ce` | 从 `HD2ModManager\mods` 提取现成角色 Mod（如 Milltina、VRC Shinano）的 LOD0 身体与骨架，完整保留基底头模、发型、眼睛、皮肤着色器与关联 `-材质包` 贴图；天际服装经 DQS、RBF 姿态对齐、平滑笼式拟合与 `BVHTree` 防穿模推离贴合到基底身体，高跟靴自动以靴内 `feetShape` 为鞋楦重摆基底裸脚而不裁删脚部；并通过 $C^\infty$ 空间微分同胚场为全部 Unit 同步生成零接缝 IAS 女性骨架与物理链。 |
-| **`erin` / `3ba`** | **半成品（WIP）** | 纯 Python（零 Blender） | 直接从 MO2 读取天际服装、Erin/3BA 素体（套用 BodySlide 预设）与 RaceMenu `.jslot` / CharGen `.nif` 头模，完成颈环焊接、贴图烘焙、63 骨 `.rigbin` 与 `.hd2phys` 打包。目前面部/材质与复杂服装兼容仍在完善中。 |
+| **路线 1A：`vrc_ias_pack`** | **正式化** | 无头 Blender + `hd2mod ias pack` + `third_party/hd2sdk_ce` | 从 VRChat FBX/归档打包生成可复用 HD2 角色素体（支持 `vrc_base_only` 建库与 shape key 烘焙），再交由路线 2 后端拟合天际服装。 |
+| **路线 1B：`vrc_fbx`** | **实验轨** | 无头 Blender + `third_party/hd2sdk_ce` | VRChat FBX 角色直出，支持 VRC 服装归档（`vrc_outfit_fbx`）与 Unity **lilToon** 原生着色器移植。 |
+| **路线 2：`hd2_mod`**（默认） | **稳定推荐** | 无头 Blender + 内置 `third_party/hd2sdk_ce` | 从 `HD2ModManager\mods` 提取现成角色 Mod 的 LOD0 身体与骨架，完整保留基底头模、发型、眼睛、皮肤着色器与关联 `-材质包` 贴图；天际服装经 DQS、RBF 姿态对齐、平滑笼式拟合与 `BVHTree` 防穿模推离贴合到基底身体，高跟靴自动以靴内 `feetShape` 为鞋楦重摆基底裸脚而不裁删脚部；并通过 $C^\infty$ 空间微分同胚场为全部 Unit 同步生成零接缝 IAS 女性骨架与物理链。 |
 
 ### 双轨输出机制（`--mode both`）
 
@@ -31,6 +41,8 @@
 ---
 
 ## 环境依赖与快速安装
+
+> **平台分包**：**Windows** 包发布在 Nexus Mods / AyakaMods 与 GitHub Releases（`SkyrimToHD2-v*-windows.zip`，仅含 Windows `lz4` `.pyd`）；**Linux** 用户请前往 [GitHub Releases](https://github.com/JerryZhousy/SkyrimToHD2/releases) 下载 `SkyrimToHD2-v*-linux.tar.gz`（含 Linux `.so` 与 `setup.sh` / `run_gui.sh`）。
 
 需要 **Python 3.10+**（推荐 3.12+），安装依赖：
 
@@ -57,20 +69,32 @@ pip install -e ".[fast]"
 
 ## 快速上手
 
+### 0. 图形界面（GUI，零额外依赖）
+
+```powershell
+python -m skyrim_to_hd2 gui
+# 或直接载入指定配置
+python -m skyrim_to_hd2 gui -c configs\my_outfit.json
+```
+
+基于标准库 `tkinter`，支持可视化选择路线 1 / 路线 2、扫描本地 Mod/预设/护甲、保存 `.env` 路径与实时日志；点击「开始构建」或「刷新半透前提包」时会弹出模态免责声明窗口，必须手动勾选同意后才能继续。
+
 ### 1. 查询可用资源
 
 ```powershell
-python -m skyrim_to_hd2 list-presets --filter milltina
-python -m skyrim_to_hd2 list-ias-armors --filter DP-8
-python -m skyrim_to_hd2 list-hd2-mods --filter milltina
-python -m skyrim_to_hd2 list-outfits --filter cat
-python -m skyrim_to_hd2 list-jslots --filter erin
+python -m skyrim_to_hd2 list-presets --filter curvy
+python -m skyrim_to_hd2 list-ias-armors --filter UF-16
+python -m skyrim_to_hd2 list-hd2-mods --filter <keyword>
+python -m skyrim_to_hd2 list-outfits --filter <keyword>
+python -m skyrim_to_hd2 list-vrc-meshes "<PATH_TO_VRC_AVATAR.zip>"
+python -m skyrim_to_hd2 list-material-presets
+python -m skyrim_to_hd2 list-material-profiles
 ```
 
 ### 2. 生成配置（交互向导 / 部件筛选）
 
 ```powershell
-# 7 步交互式配置向导
+# 6 步交互式配置向导
 python -m skyrim_to_hd2 wizard -o configs\my_outfit.json
 
 # 仅列出服装部件、同槽位冲突及同 NIF 配色（同目录贴图 / ESP ARMA/TXST）
@@ -93,11 +117,14 @@ python -m skyrim_to_hd2 inspect -c configs\my_template.json
 
 ### 3. 构建成品
 
-可参考模板 [configs/example_hd2mod.example.json](configs/example_hd2mod.example.json)（主力路线）或 [configs/example_erin.example.json](configs/example_erin.example.json)（半成品 WIP）：
+可参考模板 [configs/example_hd2mod.example.json](configs/example_hd2mod.example.json)（路线 2 主力）或 `configs/example_vrc_*.example.json`（路线 1 VRChat）：
 
 ```powershell
-# 标准构建（同时产出 IAS 双包与原生直装包）
+# 标准构建（同时产出 IAS 双包与原生直装包；执行时会打印免责声明并要求输入 YES 或 同意）
 python -m skyrim_to_hd2 build -c configs\my_outfit.json
+
+# 非交互/脚本调用时需显式附加 --accept-disclaimer
+python -m skyrim_to_hd2 build -c configs\my_outfit.json --accept-disclaimer
 
 # 切换基底角色 / 目标护甲 / 配色 / 女性体态强度
 python -m skyrim_to_hd2 build `
@@ -112,6 +139,20 @@ python -m skyrim_to_hd2 build -c configs\my_outfit.json --mode ias
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --mode native
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --ias-format both --author "YourName"
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --keep-unpacked --no-jiggle
+
+# 材质多样性：按需套用内置服装材质升级方案（完整列表见 list-material-profiles）
+python -m skyrim_to_hd2 build -c configs\my_outfit.json --material-profile <profile_name>
+
+# 材质顾问：只读扫描本地配置的真实 MO2 NIF 部件并预览升级表，确认后加 --write 写入本地配置
+python -m skyrim_to_hd2 recommend-materials -c configs\my_outfit.json
+python -m skyrim_to_hd2 recommend-materials -c configs\my_outfit.json --profile <profile_name> --write
+
+# 按部件手工覆盖单个材质预设或开启自动推断
+python -m skyrim_to_hd2 build -c configs\my_outfit.json `
+  --material-preset Stocking=stocking `
+  --material-preset Jacket=iridescent_pvc `
+  --material-preset Belt=leather `
+  --auto-material-presets
 
 # 离线单元测试
 python -m unittest discover -s tests -v
@@ -151,12 +192,12 @@ python -m skyrim_to_hd2 repair-anim-patch `
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `body.preset` | `"hd2_mod"` | 素体路线：`"hd2_mod"`（推荐稳定），`"erin"` / `"3ba"`（半成品 WIP），或 `"none"` |
-| `body.base_hd2_mod` | `"milltina lune eclipse ..."` | `hd2_mod` 路线基底角色 Mod 名称、子串或目录路径 |
+| `body.preset` | `"hd2_mod"` | 转换路线：路线 1 `"vrc_ias_pack"` / `"vrc_fbx"`，路线 2 `"hd2_mod"`（默认） |
+| `body.base_hd2_mod` | `""` | 路线 2 基底角色 Mod 名称、子串或目录路径（必填，可用 `list-hd2-mods` 查询） |
 | `body.base_hd2_material_mod` | `""` | 显式指定 `-材质包` / `-material` 目录，留空自动按家族前缀匹配 |
 | `body.surface_fit_strength` | `1.0` | Blender 跨体型笼式拟合强度（`0.0` ~ `1.5`） |
 | `body.clearance_mm` | `3.2` | 衣物相对基底皮肤的最小防穿模法线间隙（mm） |
-| `body.bodyslide_preset` | `"Milltina Lune Eclipse"` | BodySlide 预设名或 `.xml` 路径（`"none"` 关闭变形） |
+| `body.bodyslide_preset` | `"Default Curvy 3BA"` | BodySlide 预设名或 `.xml` 路径（`"none"` 关闭变形） |
 | `body.weight` | `"100"` | 体重（`"100"` / `"0"` 或 `"0"`..`"100"` 连续插值） |
 | `body.cull_hidden_triangles` | `false` | 默认关闭，避免 `alpha_test` 蕾丝/半指手套裁空底层皮肤 |
 | `outfit.mod_dir` | `""` | MO2 天际服装 Mod 目录路径 |
@@ -179,10 +220,17 @@ python -m skyrim_to_hd2 repair-anim-patch `
 | `rig.breast_attach_protrusion_mm` | `8.0` | 刚性胸饰贴合面相对乳房皮肤的前凸距离（mm）；胸饰较长/被乳肉埋住时调大即可露出杯体 |
 | `materials.native_translucent_latex` | `true` | 自动将连续 `alpha_blend` 半透服装/乳胶编译为原生 DXBC 预乘 Alpha 着色器（含 Fresnel 轮廓实化与清漆高光）；加 `--no-native-latex` 可退回旧 WBOIT |
 | `materials.latex_shapes` | `[]` | 显式强制走 `native_latex` 的部件/材质名子串（可用 `--latex-shapes Suit Stockings`）；配合 `latex_base_alpha_scale` / `latex_edge_alpha` 调透光度 |
+| `materials.material_profile` | `""` | 内置整套服装材质升级方案（见 `list-material-profiles`；可用 `--material-profile` 临时切换，默认留空不改动旧基线） |
+| `materials.zero_prereq_presets` | `false` | 强制材质预设保持零前置包（将任何半透预设自动降级为不透明等价 PBR，绝不生成 `prereq_ee6b1ba7e22d71ed.zip`） |
+| `materials.auto_material_presets` | `false` | 开启后按天际 NIF 着色器标志、高光遮罩与部件名自动匹配 20 种内置材质预设（皮肤/头/发自动跳过，可用 `--auto-material-presets`） |
+| `materials.material_presets` | `{}` | 按部件/网格子串（或 `*`）显式指定材质预设（优先级高于 `material_profile` 与自动推断，可用 `--material-preset PART=PRESET`），完整列表见 `list-material-presets` |
+| `materials.material_preset_params` | `{}` | 按部件或预设名微调单个材质预设的物理/着色参数（覆盖 `material_profile` 默认参数，如 `iridescence_strength`、`velvet_scatter`、`roughness`、`clearcoat_intensity`） |
+| `materials.emissive_anim_mode` | `"pulse_wave"` | 自发光 GPU 动画模式：`none` / `pulse` / `wave` / `pulse_wave` / `scanline` / `flicker` / `rainbow`（三通道幻彩流光） |
 | `hd2.output_mode` | `"both"` | `"both"` / `"ias"` / `"native"` |
 | `hd2.ias_format` | `"auto"` | IAS 输出格式：`"auto"`（检测到 IAS 2.0 时产出 `*_ias2.zip`，否则回退 1.x 双包）、`"v2"`、`"v1"`、`"both"` |
 | `hd2.author` | `"SkyrimToHD2"` | 写入 IAS 2.0 `mod_info.json` 与 F4 外观面板的作者署名（`--author`） |
 | `hd2.ias_armor` | `"DP-8"` | 目标替换原版护甲代号（`hd2_mod` 路线会自动对齐基底原护甲） |
+| `hd2.extra_native_armors` | `[]` | 额外目标护甲代号列表（如 `["O-3"]`，CLI `--extra-native-armors O-3 DS-191`）：把这些护甲的替换 Unit 与隐藏层并入**同一个** `*_native.zip` 的单组 `9ba626afa44a3aa3.patch_0`，共用一份材质/贴图；IAS 轨与命名仍以 `hd2.ias_armor` 为主护甲（产物名 `<name>_<主护甲>_<额外护甲>_native.zip`）。仅支持跨护甲路线 B |
 | `outfit.toggleable_parts` | `[]` | 局内可脱穿部件名子串（如 `["jacket","dress"]`）：IAS 伴随包会额外生成 `hd2free_*.difference.ini`，在 IAS 面板出现「开启/关闭」开关 |
 | `preview.diagnostics` | `[]` | 额外诊断预览图：`"fit"`（服装/皮肤贴合距离热力图，红=穿模）、`"normals"`（法线绕序检查，品红=翻面） |
 | `hd2.package_compression` | `"off"` | 构建后重压成品包：`"off"` / `"zip9"`（原地 zlib 9，同 ZIP 容器）/ `"lzma2"`（另出 `*.7z`）/ `"both"`，详见「产物压缩」 |
@@ -291,7 +339,7 @@ hd2mod import apply    --plan "out\<name>\hd2_import_plan.json" --manager-root "
 
 `*_ias2.zip` / `*_native.zip` 里绝大部分是 `.gpu_resources`，默认为了速度只用了 **deflate level 1**。两种压法，都在打包之后跑，不影响包内布局与 `manifest.json`：
 
-| 方式 | 容器 | 实测（`Cat Walker` DP-8，`cat_walker_milltina_ias2.zip` 320.9 MB 原始负载） | 能否直接导入管理器 |
+| 方式 | 容器 | 实测（典型 `*_ias2.zip`，320.9 MB 原始负载） | 能否直接导入管理器 |
 | --- | --- | --- | --- |
 | `zip9` | ZIP / deflate 9 | 80.0 MB → **75.7 MB**（−5.4%，约 13 s） | 能，容器与成员完全不变 |
 | `lzma2` | 7z / LZMA2 solid | 80.0 MB → **45.6 MB**（−43%，约 7 s，默认 `-mx=5` + 8 MB 字典） | 能，管理器自带 `7z.exe` 且导入器支持 `.zip` / `.rar` / `.7z`（`ias inspect2` = `ready`） |
@@ -331,6 +379,12 @@ python -m skyrim_to_hd2 compress "out\my_outfit\*_ias2.zip" --method lzma2 --rem
 
 ## 开源协议与第三方致谢
 
-- 本项目主仓库采用 **GNU General Public License v3.0 (GPL-3.0)** 开源协议，详见 [LICENSE](LICENSE)。
+- 本项目主仓库采用 **GNU Affero General Public License v3.0 (AGPL-3.0-only)** 开源协议，详见 [LICENSE](LICENSE)。
 - 再次提醒：使用本工具产出的任何公开成品 Mod **必须标明来自 `SkyrimToHD2`**。
-- 第三方组件（包括 vendored 的 `third_party/hd2sdk_ce`）与外部工具的来源及许可说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 第三方组件（包括 vendored 的 `third_party/hd2sdk_ce`、参考及适配自 `hd2-material-workshop` 的着色器实现）与外部工具的来源及许可说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+### 致谢（Acknowledgments）
+
+- **[天才の材质工坊 (`hd2-material-workshop`)](https://github.com/MCBlackWhite/hd2-material-workshop)**（**MCBlackWhite** 等，AGPL-3.0-only）：感谢该开源项目率先将 Unity **lilToon** 着色器系统性移植到 Helldivers 2。本项目切换为 AGPL-3.0 并参考、适配了其 lilToon 原生材质提取、Shader 特性管线（Shadow Ramp、RimShade、Backlight、RimLight、MatCap、AsUnlit、Opaque/Cutout 深度状态、双面半透明面序整理等）与渲染经验；同时也感谢其致谢的 **煌坂**（后续开发与改进）与 **AQ_Ex**（HD2SDK）。
+- **[lilToon](https://github.com/lilxyzw/lilToon)**（lilxyzw，MIT）：VRChat 生态广泛使用的 Unity 卡通着色器规范与数学模型。
+- **[HD2SDK-CommunityEdition](https://github.com/Boxofbiscuits97/HD2SDK-CommunityEdition)**（Boxofbiscuits97、kboykboy2 与 Toasted Mod 团队）：为 Helldivers 2 `.unit` / `.material` / `.texture` 解析与导出提供核心底层支持。

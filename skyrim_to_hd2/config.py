@@ -105,12 +105,12 @@ class PathsConfig:
 
 @dataclass
 class BodyConfig:
-    preset: str = "hd2_mod"  # "hd2_mod" | "3ba" | "erin" | "none"
-    base_hd2_mod: str = "milltina lune eclipse 替换dp-8 换弹中_AR693388"  # Existing HD2 mod name/substring/path in hd2_mods_library (extracts body via Blender + HD2SDK-CE!)
+    preset: str = "hd2_mod"  # Route 1: "vrc_ias_pack" | "vrc_fbx"  |  Route 2: "hd2_mod" (default)
+    base_hd2_mod: str = ""  # Route 2: existing HD2 character mod name/substring/path in hd2_mods_library (empty = must be specified)
     base_hd2_material_mod: str = ""  # Optional explicit `-材质包` path (auto-detected when empty)
     surface_fit_strength: float = 1.0  # Cross-body smooth cage fitting strength in Blender (0.0..1.5)
     clearance_mm: float = 3.2  # Minimum skin anti-clipping clearance in millimeters during Blender fit
-    bodyslide_preset: str = "Milltina Lune Eclipse"  # BodySlide SliderPreset name or .xml path; "" / "none" disables morphing
+    bodyslide_preset: str = "Default Curvy 3BA"  # BodySlide SliderPreset name or .xml path; "" / "none" disables morphing
     weight: str = "100"  # "100" (="1", big) | "0" (small) | or "0".."100" continuous weight
     include_hands: bool = True
     include_feet: bool = True
@@ -122,6 +122,32 @@ class BodyConfig:
     custom_hands_nif: str = ""
     custom_feet_nif: str = ""
     custom_skeleton_nif: str = ""
+    # Route 1B (body.preset = "vrc_fbx"): VRChat FBX / zip as standalone base-body source.
+    vrc_fbx: str = ""  # Path to a .fbx, a .zip containing FBX+PNG, or a folder
+    vrc_texture_dir: str = ""  # Optional PNG folder override (auto: zip PNG/, else FBX sibling)
+    vrc_mesh_map: dict = field(default_factory=dict)  # {"body": [...], "head": [...], "hair": [...]}
+    vrc_shape_keys: dict = field(default_factory=dict)  # {shape_key_name: value} baked before export; e.g. {"Breasts_Big": 1.0}
+    vrc_physbones: str = "basic"  # "none" | "basic" | "full"
+    vrc_texture_scale: int = 2048  # Max texture edge length when compiling HD2 materials
+    vrc_fit_body: bool = True  # Shrink-wrap VRC body onto a 3BA reference body (outfit's intended shape)
+    vrc_fit_clearance_mm: float = 2.5  # Inward clearance below the reference body surface (mm)
+    vrc_fit_smooth_iters: int = 12  # Laplacian smoothing iterations on the fit displacement field
+    vrc_hide_feet_in_boots: bool = True  # Drop VRC bare-foot triangles when the outfit ships closed boots
+    # Route 1A (body.preset = "vrc_ias_pack"): VRC FBX -> `hd2mod ias pack source` body -> Route 2 outfit fitting.
+    vrc_ias_generator_dir: str = ""  # Optional extracted Generator.zip dir (--ias); auto-extracted when empty
+    vrc_ias_rig_gender: str = "female"  # --rig-gender for `hd2mod ias pack source`
+    vrc_base_only: bool = False  # Base-only mode: stop after staging the `-本体/-头/-材质包` base mod (no outfit build)
+    vrc_base_out_dir: str = ""  # Destination library dir for base-only mode (e.g. <repo>/source/vrc_bases); empty = output_dir/vrc_ias_base
+    vrc_archive_password: str = ""  # Optional password for encrypted .7z VRC archives
+    vrc_bone_rename: dict = field(default_factory=dict)  # {old_bone_name: new_bone_name} applied when stripping the FBX for ias pack (e.g. "Left elbow" -> "ValveBiped.Bip01_L_Forearm")
+    # Route 1B VRC outfit (body.preset = "vrc_fbx" + vrc_outfit_fbx): use a VRChat outfit instead of a Skyrim outfit.
+    vrc_outfit_fbx: str = ""  # .rar / .zip / .7z / folder / .unitypackage / .fbx
+    vrc_outfit_avatar: str = ""  # Avatar variant inside multi-avatar outfit archives
+    vrc_outfit_color: str = "White"  # Color / prefab / material variant inside the outfit package
+    vrc_outfit_meshes: list[str] = field(default_factory=list)  # Optional mesh whitelist (empty = every FBX mesh)
+    vrc_outfit_exclude_meshes: list[str] = field(default_factory=list)  # Mesh names to skip
+    vrc_outfit_materials: dict = field(default_factory=dict)  # Optional {material_slot: png_path} override
+    vrc_liltoon_shaders: bool = True  # Compile VRC .mat lilToon shader properties (toon/rim/backlight/matcap/cutout) natively in HD2
 
 
 @dataclass
@@ -143,7 +169,7 @@ class HeadConfig:
 @dataclass
 class OutfitConfig:
     mod_dir: str = ""  # Path to MO2 outfit mod directory
-    bodyslide_preset: str = ""  # Empty = inherit body.bodyslide_preset; e.g. "Vanta Luxe (Clothes)" or "none"
+    bodyslide_preset: str = ""  # Empty = inherit body.bodyslide_preset; e.g. "Default Curvy 3BA" or "none"
     weight: str = "100"  # "100" (="1", big) | "0" (small) | or "0".."100"
     color_variant: str = ""  # Optional color variant suffix/name (e.g. "BrownBlackRed", "BlackLatex", "ScifiBlack")
     texture_overrides: dict[str, str] = field(default_factory=dict)  # Optional per-part/shape diffuse DDS override
@@ -229,10 +255,10 @@ class MaterialConfig:
     latex_rim_boost: float = 0.05  # Grazing rim sheen intensity
     latex_rim_power: float = 3.2  # Grazing rim sheen exponent
     latex_double_sided: bool = True  # Disable backface culling for semi-transparent latex shells
-    # Native GPU realtime emissive animation (breathing pulse + flowing wave) evaluated inside the
-    # DXBC pixel shaders, so world / armory-UI / thumbnail all read live `global_viewport.time`.
+    # Native GPU realtime emissive animation (breathing pulse + flowing wave + scanline/flicker/rainbow)
+    # evaluated inside the DXBC pixel shaders, so world / armory-UI / thumbnail all read live `global_viewport.time`.
     native_animated_emissive: bool = True  # Upgrade emissive decals & tech patterns to animated native shaders
-    emissive_anim_mode: str = "pulse_wave"  # "none" | "pulse" | "wave" | "pulse_wave"
+    emissive_anim_mode: str = "pulse_wave"  # "none" | "pulse" | "wave" | "pulse_wave" | "scanline" | "flicker" | "rainbow"
     emissive_pulse_speed: float = 2.2  # rad/s breathing frequency
     emissive_pulse_min: float = 0.28  # Breathing floor as a fraction of full emissive [0..1]
     emissive_wave_speed: float = 0.75  # cycles/s flowing wave speed
@@ -242,12 +268,35 @@ class MaterialConfig:
     emissive_gain: float = 1.0  # Global multiplier on computed emissive intensity (tune down when the game brightens emissive)
     emissive_gain_uniform: float = 1.0  # Extra multiplier for whole-surface self-illum (no glow mask); 0 keeps the surface unlit
     emissive_toc_intensity: float = 0.0  # Value written into the material TOC emissive variable (0.0 matches vanilla carrier; animated PS writes r7 directly)
+    # Material diversity preset system:
+    # - `material_profile`: optional curated outfit-level profile name (see `list-material-profiles`),
+    #   e.g. `cat_walker`, `dark_rebel`, `nightveil_trancer`, `evilfall_re`, `evilfall_re_cyber`.
+    #   Empty string keeps existing builds 100% unchanged.
+    # - `zero_prereq_presets`: enforce opaque-only resolution (never promote shapes to `native_latex` /
+    #   `prereq_ee6b1ba7e22d71ed.zip`). Automatically enabled by zero-prereq profiles like `cat_walker` / `dark_rebel`.
+    # - `material_presets`: explicit substring/shape (or "*") -> preset name (see `list-material-presets`),
+    #   spanning translucent workshop shaders (`latex`, `black_latex`, `stocking`, `silk_sheer`, `lace_sheer`,
+    #   `iridescent_pvc`, `crystal_glass`, `hologram`), zero-prereq opaque PBR (`patent_leather`, `leather`,
+    #   `velvet`, `satin`, `chrome_metal`, `brushed_metal`, `porcelain`, `cyber_glitch`), and GPU-animated
+    #   emissive (`neon_pulse`, `neon_wave`, `neon_rainbow`, `neon_flicker`).
+    # - `material_preset_params`: optional per-part / per-preset parameter fine-tuning dict.
+    # - `auto_material_presets`: automatically infer surface finishes from Skyrim NIF shader flags, masks & names.
+    material_profile: str = ""
+    zero_prereq_presets: bool = False
+    auto_material_presets: bool = False
+    material_presets: dict[str, str] = field(default_factory=dict)
+    material_preset_params: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
 class Hd2Config:
     output_mode: str = "both"  # "both" (IAS dual-package + native) | "ias" (IAS patch + .hd2irpack.zip) | "native" (native skeleton only)
     ias_armor: str = "DP-8"  # Target vanilla armor code for IAS dual-package (e.g. DP-8, AC-1, B-08, CE-101, TG-8)
+    # Extra target vanilla armor codes (e.g. ["O-3"]) whose vanilla Units are ALSO replaced inside the
+    # SAME single native `9ba626afa44a3aa3.patch_0` (multi-armor native pack). `ias_armor` stays the
+    # primary armor for the IAS track, previews, naming and report; these only widen the `native` track.
+    # Only supported on cross-armor route-B builds; duplicate/primary codes are ignored.
+    extra_native_armors: list[str] = field(default_factory=list)
     package_as_zip: bool = True  # Default: package outputs as directly importable .zip archives (with HD2ModManager manifest.json)
     keep_unpacked: bool = False  # If False (default), keep intermediate unpacked files neatly under _work/
     lift_sole_to_ground: bool = True  # Feather-lift legs/feet after vpk2patch so heels stand on Z=0 instead of sinking -9cm underground
@@ -288,7 +337,7 @@ class Hd2Config:
     package_compression: str = "off"  # "off" | "zip9" | "lzma2" | "both"
     package_compression_level: int = 9  # zlib level for "zip9"
     # LZMA2 preset for the "lzma2" sibling. Defaults sit on the knee of the curve measured on
-    # cat_walker_milltina_ias2 (320.9 MB payload): -mx=5 + 8 MB dict = 6.6 s / 45.6 MB, versus
+    # Sample 320.9 MB payload: -mx=5 + 8 MB dict = 6.6 s / 45.6 MB, versus
     # -mx=9 (128 MB dict) = 30.6 s / 42.8 MB. -mx=3 is 4.8 s / 50.7 MB if even that is too slow.
     package_compression_7z_level: int = 5
     package_compression_7z_dict: str = "8m"
@@ -310,8 +359,8 @@ class PreviewConfig:
 
 @dataclass
 class ProjectConfig:
-    name: str = "skyrim_erin_outfit"
-    output_dir: str = field(default_factory=lambda: _env_str("SKYRIM_TO_HD2_OUTPUT_DIR", "out/skyrim_erin_outfit"))
+    name: str = "skyrim_to_hd2_outfit"
+    output_dir: str = field(default_factory=lambda: _env_str("SKYRIM_TO_HD2_OUTPUT_DIR", "out/skyrim_to_hd2_outfit"))
     paths: PathsConfig = field(default_factory=PathsConfig)
     body: BodyConfig = field(default_factory=BodyConfig)
     head: HeadConfig = field(default_factory=HeadConfig)
@@ -334,7 +383,7 @@ class ProjectConfig:
     @classmethod
     def load(cls, path: str | Path) -> ProjectConfig:
         p = Path(path)
-        raw_text = p.read_text(encoding="utf-8")
+        raw_text = p.read_text(encoding="utf-8-sig")
         if p.suffix.lower() in (".yaml", ".yml"):
             try:
                 import yaml  # type: ignore
@@ -370,5 +419,10 @@ class ProjectConfig:
         _merge(cfg.rig, data.get("rig"))
         _merge(cfg.materials, data.get("materials"))
         _merge(cfg.hd2, data.get("hd2"))
+        extra_armors = (data.get("hd2") or {}).get("extra_native_armors")
+        if isinstance(extra_armors, str):
+            cfg.hd2.extra_native_armors = [a.strip() for a in extra_armors.split(",") if a.strip()]
+        elif isinstance(extra_armors, list):
+            cfg.hd2.extra_native_armors = [str(a).strip() for a in extra_armors if str(a).strip()]
         _merge(cfg.preview, data.get("preview"))
         return cfg

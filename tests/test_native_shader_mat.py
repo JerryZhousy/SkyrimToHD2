@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -104,6 +105,22 @@ def _build_synthetic_render_config() -> bytes:
 
 
 class TestNativeShaderMaterial(unittest.TestCase):
+    def test_dxbc_checksum_and_chunk_roundtrip_both_branches(self) -> None:
+        # Pure-Python coverage of both modified-MD5 tail branches (`rem < 56` and `rem >= 56`)
+        for payload in (b"\x11\x22\x33\x44" * 3, b"\xAA\xBB\xCC\xDD" * 9):
+            dxbc = rebuild_dxbc_chunks([(b"SHDR", payload)])
+            rem = (len(dxbc) - 20) & 63
+            self.assertEqual(dxbc[:4], b"DXBC")
+            self.assertEqual(dxbc_checksum(dxbc), dxbc[4:20])
+            chunks = parse_dxbc_chunks(dxbc)
+            self.assertEqual(chunks, [(b"SHDR", payload)])
+            self.assertEqual(rebuild_dxbc_chunks(chunks), dxbc)
+            if len(payload) == 12:
+                self.assertLess(rem, 56)
+            else:
+                self.assertGreaterEqual(rem, 56)
+
+    @unittest.skipUnless(sys.platform == "win32", "d3dcompiler_47.dll and D3D11 WARP are Windows-only")
     def test_dxbc_checksum_and_warp_validation_both_branches(self) -> None:
         # Short shader (<56 mod 64 tail) and longer shader (>=56 mod 64 or multi-block)
         for src in (
@@ -114,11 +131,18 @@ class TestNativeShaderMaterial(unittest.TestCase):
                 "float4 c = t0.Sample(s0, uv); return float4(c.rgb * c.a, c.a * 0.5 + 0.123); }"
             ),
         ):
-            dxbc = compile_hlsl(src, target="ps_5_0")
+            try:
+                dxbc = compile_hlsl(src, target="ps_5_0")
+            except RuntimeError as exc:
+                if "unavailable" in str(exc):
+                    self.skipTest(str(exc))
+                raise
             self.assertEqual(dxbc_checksum(dxbc), dxbc[4:20])
             rebuilt = rebuild_dxbc_chunks(parse_dxbc_chunks(dxbc))
             self.assertEqual(dxbc_checksum(rebuilt), rebuilt[4:20])
             ok, msg = validate_pixel_shader_dxbc(rebuilt)
+            if not ok and ("D3D11CreateDevice(WARP) failed" in msg or "unavailable" in msg):
+                self.skipTest(msg)
             self.assertTrue(ok, msg)
             asm = disassemble_dxbc(rebuilt)
             self.assertIn("ps_5_0", asm)
@@ -636,6 +660,331 @@ class TestNativeShaderMaterial(unittest.TestCase):
             l_anim = cm_l.translucent_spec["params"]
             assert isinstance(l_anim, EmissiveAnimParams)
             self.assertGreaterEqual(l_anim.emissive_intensity, 1.8)
+
+    def test_expanded_hlsl_optical_modes_and_emissive_animations(self) -> None:
+        from skyrim_to_hd2.native_shader_mat import (
+            _build_anim_rgb_hlsl_expr,
+            _build_latex_exit_hlsl,
+            _build_opaque_anim_emissive_hlsl,
+        )
+
+        # Default LatexShaderParams keeps generated HLSL clean (inert optical hooks omitted)
+        base_hlsl = _build_latex_exit_hlsl(LatexShaderParams(), has_ndv_direct=False)
+        self.assertNotIn("irid_phase", base_hlsl)
+        self.assertNotIn("velvet_col", base_hlsl)
+        self.assertNotIn("sl_wave", base_hlsl)
+
+        # Iridescence, velvet sheen, colored transmission, scanlines, and alpha bounds
+        p_irid = LatexShaderParams(iridescence_strength=0.85, iridescence_thickness=2.2, iridescence_shift=0.5)
+        hlsl_irid = _build_latex_exit_hlsl(p_irid, has_ndv_direct=False)
+        self.assertIn("irid_phase", hlsl_irid)
+
+        p_velvet = LatexShaderParams(velvet_scatter=0.45, sheen_color=(0.7, 0.8, 1.0))
+        hlsl_velvet = _build_latex_exit_hlsl(p_velvet, has_ndv_direct=True)
+        self.assertIn("velvet_col", hlsl_velvet)
+
+        p_holo = LatexShaderParams(
+            transmission_tint=(0.35, 0.9, 1.0),
+            scanline_density=110.0,
+            scanline_speed=2.4,
+            scanline_contrast=0.65,
+            alpha_min=0.08,
+            alpha_max=0.92,
+            emissive_anim=EmissiveAnimParams(mode="scanline"),
+        )
+        self.assertTrue(p_holo.wants_anim_inputs())
+        hlsl_holo = _build_latex_exit_hlsl(p_holo, has_ndv_direct=False)
+        self.assertIn("sl_wave", hlsl_holo)
+        self.assertIn("clamp(alpha_eff,", hlsl_holo)
+
+        # New scalar & RGB emissive animation modes
+        for mode in ("scanline", "flicker"):
+            expr, is_vec3 = _build_anim_rgb_hlsl_expr(EmissiveAnimParams(mode=mode), t_expr="atime", uv_expr="auv")
+            self.assertFalse(is_vec3)
+            self.assertTrue(expr)
+
+        rb_expr, rb_vec3 = _build_anim_rgb_hlsl_expr(EmissiveAnimParams(mode="rainbow"), t_expr="atime", uv_expr="auv")
+        self.assertTrue(rb_vec3)
+        self.assertIn("float3(0.0, 2.094395, 4.188790)", rb_expr)
+        op_rb_hlsl = _build_opaque_anim_emissive_hlsl(
+            EmissiveAnimParams(mode="rainbow", emissive_intensity=2.2)
+        )
+        self.assertIn("float3 anim_mod =", op_rb_hlsl)
+
+        # On Windows with d3dcompiler_47.dll, prove all generated SM5.0 HLSL variants actually compile!
+        if sys.platform == "win32":
+            for label, src in (
+                ("iridescent_pvc", hlsl_irid),
+                ("velvet_stocking", hlsl_velvet),
+                ("hologram_scanline", hlsl_holo),
+                ("latex_rainbow", _build_latex_exit_hlsl(
+                    LatexShaderParams(emissive_anim=EmissiveAnimParams(mode="rainbow")), has_ndv_direct=False
+                )),
+                ("opaque_rainbow", op_rb_hlsl),
+                ("opaque_flicker", _build_opaque_anim_emissive_hlsl(EmissiveAnimParams(mode="flicker"))),
+            ):
+                try:
+                    dxbc = compile_hlsl(src, target="ps_5_0")
+                except RuntimeError as exc:
+                    if "unavailable" in str(exc):
+                        break
+                    raise
+                self.assertEqual(dxbc[:4], b"DXBC", f"Failed compiling {label}")
+
+    def test_material_compiler_presets_advanced_pbr_and_spec_mask(self) -> None:
+        from skyrim_to_hd2.materials import (
+            _HD2_VAR_CLEARCOAT_INTENSITY,
+            _HD2_VAR_DETAIL_NORM_INTENSITY_LEATHER,
+            _HD2_VAR_GLITCH_AMOUNT,
+            _HD2_VAR_SUBSURFACE_WRAP,
+            build_hd2_custom_material_with_gpu,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # Base diffuse, normal, and specular mask (left half dark=rough/dielectric, right half bright=shiny/metal)
+            diff_rgba = np.full((64, 64, 4), [140, 120, 110, 200], dtype=np.uint8)
+            nrm_rgba = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
+            mask_rgba = np.zeros((64, 64, 4), dtype=np.uint8)
+            mask_rgba[:, :32, :3] = 20
+            mask_rgba[:, 32:, :3] = 240
+            mask_rgba[:, :, 3] = 255
+
+            for fname, arr in [("diff.png", diff_rgba), ("diff_n.png", nrm_rgba), ("diff_m.png", mask_rgba)]:
+                Image.fromarray(arr, mode="RGBA").save(td_p / fname)
+
+            class _VfsPreset:
+                def resolve(self, rel: str):
+                    p = td_p / Path(rel).name
+                    return p if p.is_file() else None
+
+            cfg = ProjectConfig.from_dict({
+                "materials": {
+                    "include_normal_maps": True,
+                    "material_presets": {
+                        "Stockings": "stocking",
+                        "JacketPVC": "iridescent_pvc",
+                        "HoloShield": "hologram",
+                        "ArmorChrome": "chrome_metal",
+                        "BeltLeather": "leather",
+                        "CapeVelvet": "velvet",
+                        "CyberTrim": "cyber_glitch",
+                        "NeonStrip": "neon_rainbow",
+                    },
+                    "material_preset_params": {
+                        "JacketPVC": {"iridescence_strength": 0.95},
+                    },
+                }
+            })
+            comp = MaterialCompiler(cfg, _VfsPreset(), "test_presets", td_p / "cache")
+
+            verts = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32)
+            norms = np.tile([0, 0, 1], (4, 1)).astype(np.float32)
+            uvs = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)
+            tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+
+            def _mk_shape(name: str, alpha_flags: int = 0) -> NifShape:
+                return NifShape(
+                    name=name,
+                    source_nif="outfit.nif",
+                    vertices=verts,
+                    normals=norms,
+                    uvs=uvs,
+                    colors=None,
+                    triangles=tris,
+                    bone_names=[],
+                    bone_indices=None,
+                    bone_weights=None,
+                    shader=NifShader(
+                        textures=["diff.png", "diff_n.png", "", "", "", "diff_m.png"],
+                        alpha_flags=alpha_flags,
+                    ),
+                )
+
+            # 1) Translucent presets (`native_latex`)
+            cm_st = comp.compile_shape_material(_mk_shape("Stockings", 0x10ED), "outfit_legs")
+            assert cm_st.translucent_spec is not None
+            self.assertEqual(cm_st.translucent_spec["kind"], "native_latex")
+            self.assertGreater(cm_st.translucent_spec["params"].velvet_scatter, 0.0)  # type: ignore[union-attr]
+
+            cm_irid = comp.compile_shape_material(_mk_shape("JacketPVC", 0x10ED), "outfit_torso")
+            assert cm_irid.translucent_spec is not None
+            self.assertEqual(cm_irid.translucent_spec["kind"], "native_latex")
+            self.assertAlmostEqual(cm_irid.translucent_spec["params"].iridescence_strength, 0.95, places=3)  # type: ignore[union-attr]
+
+            cm_holo = comp.compile_shape_material(_mk_shape("HoloShield", 0x10ED), "outfit_torso")
+            assert cm_holo.translucent_spec is not None
+            self.assertTrue(cm_holo.translucent_spec["params"].wants_anim_inputs())  # type: ignore[union-attr]
+
+            # 2) Opaque PBR presets (`advanced_pbr`, zero prereq, real _m mask modulation)
+            cm_chr = comp.compile_shape_material(_mk_shape("ArmorChrome"), "outfit_torso")
+            assert cm_chr.translucent_spec is not None
+            self.assertEqual(cm_chr.translucent_spec["kind"], "advanced_pbr")
+            met_arr = cm_chr.translucent_spec["met_rgba"]
+            nar_arr = cm_chr.translucent_spec["nar_rgba"]
+            # Right half (bright mask=240) must have higher metallic and lower roughness than left half (mask=20)
+            # For chrome_metal (base_rough=0.12, base_metal=0.94): met ~232 vs ~118; rough ~23 vs ~38
+            self.assertGreater(int(met_arr[:, 48, 0].mean()), int(met_arr[:, 16, 0].mean()) + 80)  # type: ignore[index]
+            self.assertLess(int(nar_arr[:, 48, 3].mean()), int(nar_arr[:, 16, 3].mean()) - 10)  # type: ignore[index]
+
+            # Build real HD2 `advanced.material` TOC binary for leather, velvet, cyber_glitch
+            for shape_name, expect_var_id, min_val in (
+                ("BeltLeather", _HD2_VAR_DETAIL_NORM_INTENSITY_LEATHER, 0.4),
+                ("CapeVelvet", _HD2_VAR_SUBSURFACE_WRAP, 0.5),
+                ("CyberTrim", _HD2_VAR_GLITCH_AMOUNT, 0.3),
+                ("ArmorChrome", _HD2_VAR_CLEARCOAT_INTENSITY, 0.2),
+            ):
+                cm = comp.compile_shape_material(_mk_shape(shape_name), "outfit_torso")
+                assert cm.translucent_spec is not None
+                mat_toc, mat_gpu, tex_entries = build_hd2_custom_material_with_gpu(
+                    0x123456789ABCDEF0, cm.translucent_spec, cache_dir=td_p / "texcache"
+                )
+                self.assertEqual(mat_gpu, b"")
+                self.assertEqual(len(tex_entries), 3)
+                t_cnt = struct.unpack_from("<I", mat_toc, 64)[0]
+                v_cnt = struct.unpack_from("<I", mat_toc, 104)[0]
+                vt = 136 + 12 * t_cnt
+                va = vt + 20 * v_cnt
+                found_val = None
+                for i in range(v_cnt):
+                    _cls, _el, vid, off, _st = struct.unpack_from("<5I", mat_toc, vt + 20 * i)
+                    if vid == expect_var_id:
+                        found_val = struct.unpack_from("<f", mat_toc, va + off)[0]
+                        break
+                self.assertIsNotNone(found_val)
+                assert found_val is not None
+                self.assertGreaterEqual(found_val, min_val, f"{shape_name} var 0x{expect_var_id:08X}")
+
+            # 3) Opaque animated emissive preset (`neon_rainbow`)
+            cm_neon = comp.compile_shape_material(_mk_shape("NeonStrip"), "outfit_torso")
+            assert cm_neon.translucent_spec is not None
+            self.assertEqual(cm_neon.translucent_spec["kind"], "native_anim_emissive")
+            neon_params = cm_neon.translucent_spec["params"]
+            assert isinstance(neon_params, EmissiveAnimParams)
+            self.assertEqual(neon_params.normalized_mode(), "rainbow")
+            self.assertEqual(neon_params.toc_intensity, 0.0)
+
+    def test_outfit_material_profiles_compiler_precedence_and_zero_prereq(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            diff_opaque = np.full((64, 64, 4), [90, 95, 100, 255], dtype=np.uint8)
+            diff_trans = np.full((64, 64, 4), [30, 45, 55, 140], dtype=np.uint8)
+            nrm_rgba = np.full((64, 64, 4), [128, 128, 255, 255], dtype=np.uint8)
+            for fname, arr in [
+                ("opaque.png", diff_opaque),
+                ("trans.png", diff_trans),
+                ("norm.png", nrm_rgba),
+            ]:
+                Image.fromarray(arr, mode="RGBA").save(td_p / fname)
+
+            class _VfsProf:
+                def resolve(self, rel: str):
+                    p = td_p / Path(rel).name
+                    return p if p.is_file() else None
+
+            verts = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32)
+            norms = np.tile([0, 0, 1], (4, 1)).astype(np.float32)
+            uvs = np.array([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]], dtype=np.float32)
+            tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+
+            def _mk(name: str, tex: str = "opaque.png", alpha_flags: int = 0, em_mult: float = 0.0) -> NifShape:
+                return NifShape(
+                    name=name,
+                    source_nif="outfit.nif",
+                    vertices=verts,
+                    normals=norms,
+                    uvs=uvs,
+                    colors=None,
+                    triangles=tris,
+                    bone_names=[],
+                    bone_indices=None,
+                    bone_weights=None,
+                    shader=NifShader(
+                        textures=[tex, "norm.png"],
+                        alpha_flags=alpha_flags,
+                        emissive_color=(0.3, 0.9, 1.0) if em_mult > 0 else (0.0, 0.0, 0.0),
+                        emissive_mult=em_mult,
+                    ),
+                )
+
+            # 1) Cat Walker profile: zero-prereq guardrail + atlas dedup isolation
+            cfg_cw = ProjectConfig.from_dict({"materials": {"material_profile": "cat_walker"}})
+            comp_cw = MaterialCompiler(cfg_cw, _VfsProf(), "test_cw", td_p / "cache_cw")
+            cm_boots = comp_cw.compile_shape_material(_mk("CatWalker_Boots"), "outfit_legs")
+            cm_buckle = comp_cw.compile_shape_material(_mk("CatWalker_Buckle"), "outfit_torso")
+            cm_tights = comp_cw.compile_shape_material(_mk("CatWalker_Tights", "trans.png", 0x10ED), "outfit_legs")
+            assert cm_boots.translucent_spec is not None
+            assert cm_buckle.translucent_spec is not None
+            assert cm_tights.translucent_spec is not None
+            # Same texture atlas MUST NOT collide in dedup cache when profile resolves different presets
+            self.assertNotEqual(cm_boots.name, cm_buckle.name)
+            self.assertEqual(cm_boots.translucent_spec["preset"], "leather")
+            self.assertEqual(cm_buckle.translucent_spec["preset"], "brushed_metal")
+            # Zero-prereq profile must NEVER emit native_latex even on alpha-blended tights
+            self.assertEqual(cm_tights.translucent_spec["kind"], "advanced_pbr")
+            self.assertEqual(cm_tights.translucent_spec["preset"], "satin")
+
+            # 2) EvilFall Re Cyber profile: glove iridescent PVC + jacket translucent latex + rainbow neon
+            #    + explicit override wins + __net preserved
+            cfg_efr = ProjectConfig.from_dict({
+                "materials": {
+                    "material_profile": "evilfall_re_cyber",
+                    "material_presets": {"EFR_Boots.m": "chrome_metal"},
+                }
+            })
+            comp_efr = MaterialCompiler(cfg_efr, _VfsProf(), "test_efr", td_p / "cache_efr")
+            cm_j = comp_efr.compile_shape_material(_mk("EFR_Jacket.j", "trans.png", 0x10ED), "outfit_torso")
+            cm_g = comp_efr.compile_shape_material(_mk("EFR_Glove.t", "trans.png", 0x10ED), "outfit_torso")
+            cm_net = comp_efr.compile_shape_material(_mk("EFR_Jacket.j__net", "trans.png", 0x10ED), "outfit_torso")
+            cm_l = comp_efr.compile_shape_material(_mk("EFR_HipDress.l", "opaque.png", 0, em_mult=1.5), "outfit_torso")
+            cm_bm = comp_efr.compile_shape_material(_mk("EFR_Boots.m"), "outfit_legs")
+            assert cm_j.translucent_spec is not None
+            assert cm_g.translucent_spec is not None
+            assert cm_net.translucent_spec is not None
+            assert cm_l.translucent_spec is not None
+            assert cm_bm.translucent_spec is not None
+            self.assertEqual(cm_j.translucent_spec["kind"], "native_latex")
+            self.assertEqual(cm_j.translucent_spec["preset"], "latex")
+            self.assertAlmostEqual(cm_j.translucent_spec["params"].edge_alpha, 0.90, places=3)  # type: ignore[union-attr]
+            self.assertEqual(cm_g.translucent_spec["preset"], "iridescent_pvc")
+            self.assertAlmostEqual(cm_g.translucent_spec["params"].iridescence_strength, 0.90, places=3)  # type: ignore[union-attr]
+            self.assertEqual(cm_net.translucent_spec["kind"], "alphaclip")
+            self.assertEqual(cm_l.translucent_spec["kind"], "native_anim_emissive")
+            self.assertEqual(cm_l.translucent_spec["params"].normalized_mode(), "rainbow")  # type: ignore[union-attr]
+            self.assertEqual(cm_bm.translucent_spec["preset"], "chrome_metal")
+
+    def test_opaque_mode_and_liltoon_hlsl_states(self) -> None:
+        from skyrim_to_hd2.native_shader_mat import _build_latex_exit_hlsl
+
+        p_toon = LatexShaderParams(
+            opaque_mode=True,
+            double_sided=True,
+            toon_strength=0.90,
+            toon_shadow2_strength=0.4,
+            toon_rim_strength=0.3,
+            toon_matcap_strength=0.25,
+            emissive_anim=EmissiveAnimParams(mode="none", emissive_intensity=1.2, has_emissive_tex=False),
+        )
+        self.assertFalse(p_toon.wants_anim_inputs())
+        src = _build_latex_exit_hlsl(p_toon)
+        self.assertIn("alpha_eff = 1.0;", src)
+        self.assertIn("lit_toon", src)
+
+        cfg = ProjectConfig()
+        gd_str = cfg.paths.hd2_game_data or os.environ.get("SKYRIM_TO_HD2_HD2_GAME_DATA", "")
+        if not gd_str or not Path(gd_str).is_dir():
+            self.skipTest("Helldivers 2 game data directory not configured on this host")
+        c_toc, c_gpu = load_carrier_material(Path(gd_str))
+        _t_op, g_op = patch_carrier_toc_and_gpu(c_toc, c_gpu, {0: 1, 1: 2, 2: 3, 3: 4, 5: 5}, p_toon)
+        _, _, blocks, _ = _parse_and_verify_gpu_blocks(g_op)
+        st_b5 = {
+            struct.unpack_from("<q", blocks[5][0].states, i * 16)[0]: struct.unpack_from("<q", blocks[5][0].states, i * 16 + 8)[0]
+            for i in range(struct.unpack_from("<I", blocks[5][0].header, 8)[0])
+        }
+        self.assertEqual(st_b5[1], 1)   # CullMode = NONE (double_sided=True)
+        self.assertEqual(st_b5[10], 1)  # DepthEnable = TRUE
+        self.assertEqual(st_b5[11], 1)  # DepthWrite = TRUE in opaque_mode
+        self.assertEqual(st_b5[30], 0)  # RT0.BlendEnable = FALSE in opaque_mode
 
 
 if __name__ == "__main__":

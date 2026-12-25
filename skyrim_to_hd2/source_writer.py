@@ -153,7 +153,7 @@ def _pack_jiggle_block(bone: SourceBoneSpec) -> bytes:
 
 def compile_source_model(
     model_internal_name: str,  # e.g. "survivors/survivor_namvet.mdl"
-    material_folder: str,      # e.g. "models/skyrim_erin_outfit"
+    material_folder: str,      # e.g. "models/skyrim_to_hd2_outfit"
     bones: list[SourceBoneSpec],
     parts: list[RetargetedPart],
     materials: list[CompiledMaterial],

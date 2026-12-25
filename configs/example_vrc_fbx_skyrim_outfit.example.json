@@ -1,0 +1,46 @@
+{
+  "name": "vrc_fbx_skyrim_outfit",
+  "output_dir": "out/vrc_fbx_skyrim_outfit",
+  "paths": {
+    "mo2_root": "<PATH_TO_MO2>",
+    "hd2_manager_root": "<PATH_TO_HD2_MANAGER>",
+    "hd2_game_data": "<PATH_TO_HD2_DATA>",
+    "blender_exe": "<PATH_TO_BLENDER_EXE>"
+  },
+  "body": {
+    "preset": "vrc_fbx",
+    "vrc_fbx": "<PATH_TO_VRC_SOURCE>/MyAvatar.zip",
+    "vrc_mesh_map": {
+      "body": ["<BODY_MESH_NAME>"],
+      "head": ["<HEAD_MESH_NAME>"]
+    },
+    "vrc_physbones": "none",
+    "vrc_texture_scale": 2048,
+    "vrc_fit_body": true,
+    "vrc_fit_clearance_mm": 2.5,
+    "vrc_fit_smooth_iters": 12,
+    "vrc_hide_feet_in_boots": true,
+    "bodyslide_preset": "Default Curvy 3BA",
+    "weight": "100"
+  },
+  "outfit": {
+    "mod_dir": "<PATH_TO_MO2>/mods/MyOutfitMod",
+    "bodyslide_preset": "Default Curvy 3BA",
+    "weight": "100",
+    "zap_sliders": [],
+    "toggleable_parts": ["jacket", "belt"]
+  },
+  "materials": {
+    "auto_material_presets": true
+  },
+  "hd2": {
+    "output_mode": "native",
+    "ias_armor": "UF-16",
+    "import_target": "none"
+  },
+  "preview": {
+    "enabled": true,
+    "width": 720,
+    "height": 720
+  }
+}

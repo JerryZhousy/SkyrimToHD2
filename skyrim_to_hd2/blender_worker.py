@@ -25,10 +25,16 @@ import sys
 import time
 from typing import Any
 
-import bpy
-import mathutils
-from mathutils.bvhtree import BVHTree
-from mathutils.kdtree import KDTree
+try:
+    import bpy
+    import mathutils
+    from mathutils.bvhtree import BVHTree
+    from mathutils.kdtree import KDTree
+except ImportError:  # Allow offline unit tests of pure-numpy helpers without Blender
+    bpy = None  # type: ignore[assignment]
+    mathutils = None  # type: ignore[assignment]
+    BVHTree = None  # type: ignore[assignment]
+    KDTree = None  # type: ignore[assignment]
 import numpy as np
 
 # Region constants shared with hd2_base_mod.py
@@ -444,6 +450,7 @@ def _fit_outfit_mesh_to_hd2_body(
     breast_attach_out_deg: float = 0.0,
     breast_attach_down_deg: float = 0.0,
     breast_attach_protrusion_mm: float = 8.0,
+    logs: list[str] | None = None,
 ) -> tuple[np.ndarray, int, list[dict[str, Any]]]:
     """Deform a posed Skyrim outfit mesh onto the HD2 base body while preserving multi-layer garment
     spacing, loose jacket/sleeve drape volume, and rigid head-accessory geometry.
@@ -455,9 +462,23 @@ def _fit_outfit_mesh_to_hd2_body(
     out_v = verts.copy().astype(np.float32)
     n_v = len(out_v)
 
-    # Measure original signed height & outward body normal relative to Sky_Ref_Body so Jacket > Belt > Dress > Bodysuit
-    # order never collapses, loose jackets/puffy sleeves retain drape clearance, and intentionally embedded
-    # internal parts (orig_signed_h < -6 mm, e.g. breast-device rear pistons/rings) are NEVER ejected outward!
+    # Short ankle boots (`height <= 0.28 m`) are already leveled and coaxially centered onto the HD2
+    # ankle by `_align_boot_coaxially_to_hd2_legs`; keeping them rigid through Pass 1/2A/2B avoids
+    # shearing sculpted collars/buckles relative to the sole (Step 5A/5B handles inner containment).
+    if is_boot:
+        bv_mask_all = is_boot_v.astype(bool) if is_boot_v is not None else np.ones(n_v, dtype=bool)
+        if np.any(bv_mask_all):
+            boot_z_vals = out_v[bv_mask_all, 2]
+            boot_height = float(boot_z_vals.max() - boot_z_vals.min())
+            is_short_boot = boot_height <= 0.28
+        else:
+            is_short_boot = False
+    else:
+        bv_mask_all = np.zeros(n_v, dtype=bool)
+        is_short_boot = False
+    boot_rigid_mask = bv_mask_all if is_short_boot else np.zeros(n_v, dtype=bool)
+
+    # Measure original signed height & outward body normal relative to Sky_Ref_Body
     orig_layer_h = np.zeros(n_v, dtype=np.float32)
     orig_signed_h = np.zeros(n_v, dtype=np.float32)
     sky_surf_n = np.zeros((n_v, 3), dtype=np.float32)
@@ -489,9 +510,9 @@ def _fit_outfit_mesh_to_hd2_body(
             if h > 0.0:
                 orig_layer_h[i] = 0.100 if h > 0.100 else h
 
-    is_rigid_attach = (phys_tag == 6) | (phys_tag == 7) if phys_tag is not None else np.zeros(n_v, dtype=bool)
+    is_rigid_attach = (phys_tag == 6) | (phys_tag == 7) | (phys_tag == 8) if phys_tag is not None else np.zeros(n_v, dtype=bool)
     is_embedded_v = (orig_signed_h < -0.006) & is_rigid_attach
-    skip_anticlip_v = is_embedded_v | is_rigid_attach
+    skip_anticlip_v = is_embedded_v | is_rigid_attach | boot_rigid_mask
     if phys_tag is not None:
         skip_anticlip_v = skip_anticlip_v | (phys_tag == 4)
 
@@ -510,12 +531,12 @@ def _fit_outfit_mesh_to_hd2_body(
         for i in range(n_v):
             if hw_list is not None and hw_list[i] >= 0.85:
                 continue
-            if pt_list is not None and pt_list[i] in (3, 4, 6, 7):
+            if pt_list is not None and pt_list[i] in (3, 4, 6, 7, 8):
                 continue
             ptag = pt_list[i] if pt_list is not None else 0
             px, py, pz = out_v_list[i]
             v_is_boot = bool(bv_list[i]) if bv_list is not None else is_boot
-            if v_is_boot and pz < boot_trim_z:
+            if v_is_boot and (is_short_boot or pz < boot_trim_z):
                 continue
             # Near armpit/shoulder transition (0.14 < |X| < 0.30, Z > 1.24), query unified body KDTree
             if (0.13 < abs(px) < 0.32) and (1.22 < pz < 1.54):
@@ -546,6 +567,7 @@ def _fit_outfit_mesh_to_hd2_body(
                 w_sum += w
             if w_sum > 1e-9:
                 atten = 1.0 if d_min <= 0.075 else exp_fn(-0.5 * ((d_min - 0.075) / 0.065) ** 2)
+                mean_dx, mean_dy, mean_dz = ax / w_sum, ay / w_sum, az / w_sum
                 if v_is_boot:
                     t_boot = (pz - boot_trim_z) / 0.05
                     if t_boot < 0.0:
@@ -553,8 +575,8 @@ def _fit_outfit_mesh_to_hd2_body(
                     elif t_boot > 1.0:
                         t_boot = 1.0
                     atten *= t_boot
-                gain = (fit_strength * atten) / w_sum
-                dx, dy, dz = ax * gain, ay * gain, az * gain
+                gain = fit_strength * atten
+                dx, dy, dz = mean_dx * gain, mean_dy * gain, mean_dz * gain
                 snx, sny, snz = surf_n_list[i]
                 if snx * snx + sny * sny + snz * snz > 0.5:
                     n_comp = dx * snx + dy * sny + dz * snz
@@ -587,8 +609,10 @@ def _fit_outfit_mesh_to_hd2_body(
                 disp[shrink_m] -= n_comp_all[shrink_m, None] * sky_surf_n[shrink_m]
         if head_w is not None:
             disp[head_w >= 0.85] = 0.0
+        if np.any(boot_rigid_mask):
+            disp[boot_rigid_mask] = 0.0
         if phys_tag is not None:
-            disp[(phys_tag == 3) | (phys_tag == 4) | (phys_tag == 6) | (phys_tag == 7)] = 0.0
+            disp[(phys_tag == 3) | (phys_tag == 4) | (phys_tag == 6) | (phys_tag == 7) | (phys_tag == 8)] = 0.0
             # Keep free-hanging front jacket straps/tapes (tag 3) clearing any fuller HD2 bust
             if is_loose_garment and np.any(phys_tag == 3):
                 s_ch = sky_verts[(np.abs(sky_verts[:, 0]) < 0.18) & (sky_verts[:, 2] >= 1.22) & (sky_verts[:, 2] <= 1.44)]
@@ -886,6 +910,20 @@ def _fit_outfit_mesh_to_hd2_body(
                     "verts": int(len(seated)),
                 })
 
+    # Pass 3B: Rigid back/pelvis-mounted wing seating (`phys_tag == 8`).
+    # Wings sit behind the torso/glutes where Pass 1's `inward_keep` and RBF falloff leave them
+    # floating behind a slimmer/more-forward HD2 body; seat the wing mount rigidly onto the rear body.
+    if phys_tag is not None and np.any(phys_tag == 8):
+        gp_w = region_bvhs.get(-1)
+        out_v = _seat_back_wing_attachments(
+            out_v,
+            phys_tag,
+            hd2_verts,
+            hd2_normals,
+            bvh_pack=gp_w,
+            logs=logs,
+        )
+
     # Pass 4: Face-level rigid head accessory alignment (masks/respirators/lower-face visors).
     # Anime/VRC HD2 base mods often place the chin/mouth 2-4 cm higher than Skyrim's standard head bone;
     # lift lower-face masks cleanly to cup the actual extracted HD2 chin/mouth/nose while leaving
@@ -924,6 +962,218 @@ def _fit_outfit_mesh_to_hd2_body(
 def _rot_x(angle_rad: float) -> np.ndarray:
     c, s = math.cos(angle_rad), math.sin(angle_rad)
     return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+
+
+def _rot_y(angle_rad: float) -> np.ndarray:
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+
+
+def _rot_z(angle_rad: float) -> np.ndarray:
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def _seat_back_wing_attachments(
+    verts: np.ndarray,
+    phys_tag: np.ndarray,
+    hd2_verts: np.ndarray,
+    hd2_normals: np.ndarray,
+    *,
+    bvh_pack: tuple[Any, np.ndarray, np.ndarray, np.ndarray] | None = None,
+    surface_inset_m: float = 0.001,
+    logs: list[str] | None = None,
+) -> np.ndarray:
+    """Rigidly translate back/pelvis-mounted wing accessories (`phys_tag == 8`) forward along `+Y`
+    so their front-inner mounting brackets sit flush against the HD2 rear body/butt surface.
+
+    Preserves 100% rigid wing geometry and left/right mirror symmetry.
+    """
+    m8 = phys_tag == 8
+    if not np.any(m8) or len(hd2_verts) < 20:
+        return verts
+    out_v = verts.copy().astype(np.float32)
+    pts8 = out_v[m8].astype(np.float64)
+
+    has_lr = int(np.count_nonzero(pts8[:, 0] < -0.01)) >= 20 and int(np.count_nonzero(pts8[:, 0] > 0.01)) >= 20
+    side_masks = [m8 & (out_v[:, 0] < 0.0), m8 & (out_v[:, 0] >= 0.0)] if has_lr else [m8]
+
+    rear_body_m = hd2_normals[:, 1] < -0.25 if (hd2_normals is not None and len(hd2_normals) == len(hd2_verts)) else np.ones(len(hd2_verts), dtype=bool)
+    rear_body_v = hd2_verts[rear_body_m].astype(np.float64)
+
+    bvh_g = bvh_pack[0] if bvh_pack is not None else None
+    bv_g_l = bvh_pack[1].tolist() if bvh_pack is not None else None
+    bf_g_l = bvh_pack[2].tolist() if bvh_pack is not None else None
+    bn_g_l = bvh_pack[3].tolist() if bvh_pack is not None else None
+
+    side_dys: list[float] = []
+    side_hits: list[int] = []
+    for sm in side_masks:
+        sp = out_v[sm].astype(np.float64)
+        if len(sp) < 12:
+            continue
+        abs_x = np.abs(sp[:, 0])
+        x_cut = max(float(np.percentile(abs_x, 35)), float(abs_x.min()) + 0.030)
+        inner = sp[abs_x <= x_cut]
+        if len(inner) < 8:
+            inner = sp
+        y_cut = float(np.percentile(inner[:, 1], 88))
+        mount = inner[inner[:, 1] >= y_cut]
+        if len(mount) < 6:
+            mount = inner
+        if len(mount) > 160:
+            step = max(1, len(mount) // 160)
+            mount = mount[::step]
+
+        gaps: list[float] = []
+        if bvh_g is not None and bv_g_l is not None and bf_g_l is not None and bn_g_l is not None and mathutils is not None:
+            Vec = mathutils.Vector
+            fwd = Vec((0.0, 1.0, 0.0))
+            for p in mount:
+                px, py, pz = float(p[0]), float(p[1]), float(p[2])
+                hit_loc, _hn, hit_idx, _hd = bvh_g.ray_cast(Vec((px, py - 0.04, pz)), fwd, 0.36)
+                if hit_loc is not None and hit_idx is not None:
+                    t0, t1, t2 = bf_g_l[hit_idx]
+                    _hnx, hny, _hnz = _barycentric_normal_xyz(
+                        hit_loc.x, hit_loc.y, hit_loc.z,
+                        bv_g_l[t0], bv_g_l[t1], bv_g_l[t2],
+                        bn_g_l[t0], bn_g_l[t1], bn_g_l[t2],
+                    )
+                    if hny < -0.25:
+                        gaps.append(float(hit_loc.y) - py)
+
+        if len(gaps) < 5 and len(rear_body_v) >= 10:
+            # Nearest rear-surface fallback (also used by non-Blender regression tests)
+            z_lo = float(mount[:, 2].min()) - 0.015
+            z_hi = float(mount[:, 2].max()) + 0.015
+            side_sign = -1.0 if float(sp[:, 0].mean()) < 0.0 else 1.0
+            band = rear_body_v[(rear_body_v[:, 2] >= z_lo) & (rear_body_v[:, 2] <= z_hi)]
+            if has_lr:
+                same_s = band[(band[:, 0] * side_sign) >= -0.01]
+                if len(same_s) >= 8:
+                    band = same_s
+            if len(band) >= 6:
+                for p in mount:
+                    d_xz = np.hypot(band[:, 0] - p[0], band[:, 2] - p[2])
+                    near = band[d_xz <= 0.045]
+                    if len(near) == 0:
+                        k_idx = int(np.argmin(d_xz))
+                        if float(d_xz[k_idx]) <= 0.10:
+                            gaps.append(float(band[k_idx, 1] - p[1]))
+                    else:
+                        gaps.append(float(np.percentile(near[:, 1], 20)) - float(p[1]))
+
+        side_hits.append(len(gaps))
+        if gaps:
+            # Seat the closest 15% of the front-inner mount flush onto (1 mm behind) bare rear skin
+            # so it nests cleanly into the bodysuit outer surface with zero visible air gap.
+            side_dys.append(float(np.percentile(gaps, 15)) - float(surface_inset_m))
+
+    if not side_dys:
+        return out_v
+
+    dy_seat = float(np.clip(float(np.mean(side_dys)), -0.04, 0.18))
+    if abs(dy_seat) > 1e-4:
+        out_v[m8, 1] += dy_seat
+    if logs is not None:
+        h_str = ",".join(str(h) for h in side_hits)
+        logs.append(f"wing-seat: rigid dY={dy_seat * 1000.0:+.1f}mm (hits=[{h_str}])")
+    return out_v
+
+
+def _estimate_forefoot_sole_roll_deg(b_pts: np.ndarray) -> float | None:
+    """Estimate medial-to-lateral forefoot sole roll angle (degrees) via strip-wise bottom Z fit.
+
+    Samples only the widest ball-of-foot ground-contact strip (`y ∈ [55%, 80%]`, `z <= z_min + 16 mm`,
+    inner contact width `p15..p85`, bottom `p2` per X-bin) so curved toe-cap sidewalls on flat combat
+    boots never produce false roll readings.
+
+    Returns ``atan(dz/dx)`` in degrees. For a boot tilted inward (medial edge lower than lateral edge),
+    the right boot (X > 0) returns positive degrees and the left boot (X < 0) returns negative degrees.
+    Rotating by ``_rot_y(math.radians(roll_deg))`` levels ``dz'/dx == 0``.
+    Returns ``None`` when there are too few forefoot points or the sole profile is not planar.
+    """
+    if len(b_pts) < 40:
+        return None
+    pts = b_pts.astype(np.float64)
+    y_min = float(pts[:, 1].min())
+    y_max = float(pts[:, 1].max())
+    y_span = y_max - y_min
+    if y_span < 0.06:
+        return None
+    # Isolate forefoot Y slice FIRST so a deeper stiletto heel tip never biases z_fore_min!
+    fore_zone = pts[pts[:, 1] >= y_min + 0.45 * y_span]
+    if len(fore_zone) < 12:
+        return None
+    if len(fore_zone) >= 24:
+        y_hi_f = float(np.percentile(fore_zone[:, 1], 90))
+        fz_trim = fore_zone[fore_zone[:, 1] <= y_hi_f]
+        if len(fz_trim) >= 12:
+            fore_zone = fz_trim
+    z_fore_min = float(fore_zone[:, 2].min())
+    fore = fore_zone[fore_zone[:, 2] <= z_fore_min + 0.025]
+    if len(fore) < 12:
+        return None
+    x_lo = float(np.percentile(fore[:, 0], 10))
+    x_hi = float(np.percentile(fore[:, 0], 90))
+    if x_hi - x_lo < 0.026:
+        return None
+    edges = np.linspace(x_lo, x_hi, 6)
+    xs_l: list[float] = []
+    zs_l: list[float] = []
+    for k in range(5):
+        lo_e, hi_e = float(edges[k]), float(edges[k + 1])
+        m = (fore[:, 0] >= lo_e) & (fore[:, 0] <= hi_e)
+        if int(np.count_nonzero(m)) >= 2:
+            sub = fore[m]
+            xs_l.append(float(np.median(sub[:, 0])))
+            zs_l.append(float(np.percentile(sub[:, 2], 2)))
+    if len(xs_l) < 3:
+        return None
+    xs = np.array(xs_l, dtype=np.float64)
+    zs = np.array(zs_l, dtype=np.float64)
+    xm = float(xs.mean())
+    zm = float(zs.mean())
+    denom = float(np.sum((xs - xm) ** 2))
+    if denom < 1e-8:
+        return None
+    slope = float(np.sum((xs - xm) * (zs - zm)) / denom)
+    pred = slope * (xs - xm) + zm
+    ss_tot = float(np.sum((zs - zm) ** 2))
+    ss_res = float(np.sum((zs - pred) ** 2))
+    if abs(slope) > 0.02 and ss_tot > 1e-10 and (1.0 - ss_res / ss_tot) < 0.65:
+        return None
+    return math.degrees(math.atan(slope))
+
+
+def _estimate_foot_yaw_deg(pts: np.ndarray | None, z_band_m: float | None = None) -> float | None:
+    """Estimate foot pointing yaw angle (degrees from +Y toward +X) from heel-to-forefoot axis.
+
+    Right foot pointing outward (out-toeing) returns positive degrees; left foot pointing outward
+    returns negative degrees. Rotating by ``_rot_z(math.radians(yaw_boot - yaw_target))`` aligns
+    the boot axis onto the target HD2 bare foot direction.
+    """
+    if pts is None or len(pts) < 20:
+        return None
+    p = pts.astype(np.float64)
+    if z_band_m is not None:
+        z_min = float(p[:, 2].min())
+        p = p[p[:, 2] <= z_min + z_band_m]
+        if len(p) < 20:
+            return None
+    y_lo = float(np.percentile(p[:, 1], 20))
+    y_hi = float(np.percentile(p[:, 1], 80))
+    if y_hi - y_lo < 0.05:
+        return None
+    rear = p[p[:, 1] <= y_lo]
+    fore = p[p[:, 1] >= y_hi]
+    if len(rear) < 5 or len(fore) < 5:
+        return None
+    dx = float(np.median(fore[:, 0]) - np.median(rear[:, 0]))
+    dy = float(np.median(fore[:, 1]) - np.median(rear[:, 1]))
+    if dy < 0.05:
+        return None
+    return math.degrees(math.atan2(dx, dy))
 
 
 def _swing_rot_clamped(u_from: np.ndarray, u_to: np.ndarray, max_deg: float = 8.0) -> np.ndarray:
@@ -985,11 +1235,82 @@ def _align_boot_coaxially_to_hd2_legs(
     hd2_verts: np.ndarray,
     hd2_regs: np.ndarray,
     boot_vert_mask: np.ndarray | None = None,
+    logs: list[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Coaxially center & align Left/Right boots (+ embedded `feetShape` reference) onto HD2 legs."""
+    """Coaxially center & align Left/Right boots (+ embedded `feetShape` reference) onto HD2 legs.
+
+    Also levels symmetric mirrored forefoot sole roll (e.g. ±3.4° inward roll on some Skyrim heels)
+    synchronously on both boots and `feetShape` before Step 4/5 fitting so soles sit flat on the floor.
+    """
     bv_out = boot_verts.copy().astype(np.float32)
     rf_out = ref_foot_verts.copy().astype(np.float32) if (ref_foot_verts is not None and len(ref_foot_verts) > 0) else None
     base_bm = boot_vert_mask if boot_vert_mask is not None else np.ones(len(bv_out), dtype=bool)
+
+    # Pre-check both boots for symmetric mirrored forefoot sole roll (never triggers on flat soles)
+    b_mask_l = base_bm & (bv_out[:, 0] < 0.0)
+    b_mask_r = base_bm & (bv_out[:, 0] >= 0.0)
+    roll_l = _estimate_forefoot_sole_roll_deg(bv_out[b_mask_l]) if np.any(b_mask_l) else None
+    roll_r = _estimate_forefoot_sole_roll_deg(bv_out[b_mask_r]) if np.any(b_mask_r) else None
+    if logs is not None:
+        rl_s = f"{roll_l:+.2f}deg" if roll_l is not None else "n/a"
+        rr_s = f"{roll_r:+.2f}deg" if roll_r is not None else "n/a"
+        logs.append(f"sole-probe: raw forefoot roll L={rl_s} R={rr_s}")
+    apply_sole_roll: dict[bool, float] = {}
+    if (
+        roll_l is not None
+        and roll_r is not None
+        and (roll_l * roll_r < 0.0)
+        and 2.0 <= abs(roll_l) <= 11.5
+        and 2.0 <= abs(roll_r) <= 11.5
+        and abs(abs(roll_l) - abs(roll_r)) <= 2.5
+    ):
+        apply_sole_roll[True] = float(np.clip(roll_l, -9.5, 9.5))
+        apply_sole_roll[False] = float(np.clip(roll_r, -9.5, 9.5))
+        if logs is not None:
+            logs.append(
+                f"sole-level: detected mirrored forefoot roll L={roll_l:+.2f}deg R={roll_r:+.2f}deg -> leveling (applied L={apply_sole_roll[True]:+.2f}deg R={apply_sole_roll[False]:+.2f}deg)"
+            )
+
+    # Pre-check symmetric mirrored out-toeing yaw relative to HD2 bare feet (prefer clean `feetShape` axis)
+    def _side_boot_yaw(is_left_s: bool) -> float | None:
+        if rf_out is not None:
+            rf_m = (rf_out[:, 0] < 0.0) if is_left_s else (rf_out[:, 0] >= 0.0)
+            y_rf = _estimate_foot_yaw_deg(rf_out[rf_m], z_band_m=0.12) if np.any(rf_m) else None
+            if y_rf is not None:
+                return y_rf
+        bm_s = base_bm & ((bv_out[:, 0] < 0.0) if is_left_s else (bv_out[:, 0] >= 0.0))
+        return _estimate_foot_yaw_deg(bv_out[bm_s], z_band_m=0.10) if np.any(bm_s) else None
+
+    boot_yaw_l = _side_boot_yaw(True)
+    boot_yaw_r = _side_boot_yaw(False)
+    hd2_yaw_l = _estimate_foot_yaw_deg(hd2_verts[hd2_regs == REG_L_LEG], z_band_m=0.10)
+    hd2_yaw_r = _estimate_foot_yaw_deg(hd2_verts[hd2_regs == REG_R_LEG], z_band_m=0.10)
+    if logs is not None:
+        _fmt = lambda v: f"{v:+.2f}deg" if v is not None else "n/a"
+        logs.append(
+            f"yaw-probe: boot(L={_fmt(boot_yaw_l)}, R={_fmt(boot_yaw_r)}) hd2(L={_fmt(hd2_yaw_l)}, R={_fmt(hd2_yaw_r)})"
+        )
+    apply_foot_yaw: dict[bool, float] = {}
+    if (
+        boot_yaw_l is not None
+        and boot_yaw_r is not None
+        and hd2_yaw_l is not None
+        and hd2_yaw_r is not None
+    ):
+        dyaw_l = boot_yaw_l - hd2_yaw_l
+        dyaw_r = boot_yaw_r - hd2_yaw_r
+        if (
+            (dyaw_l * dyaw_r < 0.0)
+            and 4.5 <= abs(dyaw_l) <= 18.0
+            and 4.5 <= abs(dyaw_r) <= 18.0
+            and abs(abs(dyaw_l) - abs(dyaw_r)) <= 3.5
+        ):
+            apply_foot_yaw[True] = float(np.clip(dyaw_l, -12.0, 12.0))
+            apply_foot_yaw[False] = float(np.clip(dyaw_r, -12.0, 12.0))
+            if logs is not None:
+                logs.append(
+                    f"yaw-level: detected mirrored foot yaw delta L={dyaw_l:+.2f}deg R={dyaw_r:+.2f}deg -> aligning (applied L={apply_foot_yaw[True]:+.2f}deg R={apply_foot_yaw[False]:+.2f}deg)"
+                )
 
     for is_left, reg_id in ((True, REG_L_LEG), (False, REG_R_LEG)):
         b_mask = base_bm & ((bv_out[:, 0] < 0.0) if is_left else (bv_out[:, 0] >= 0.0))
@@ -998,11 +1319,43 @@ def _align_boot_coaxially_to_hd2_legs(
             continue
         b_pts = bv_out[b_mask].astype(np.float64)
         z_floor = float(leg_pts[:, 2].min())
+        dz_floor0 = z_floor - float(b_pts[:, 2].min())
+
+        rf_mask: np.ndarray | None = None
+        rf_pts: np.ndarray | None = None
+        if rf_out is not None:
+            rf_mask = (rf_out[:, 0] < 0.0) if is_left else (rf_out[:, 0] >= 0.0)
+            if np.any(rf_mask):
+                rf_pts = rf_out[rf_mask].astype(np.float64)
+            else:
+                rf_mask = None
+
+        # First put sole on z_floor (and move feetShape by the exact same Z delta!)
+        b_pts[:, 2] += dz_floor0
+        if rf_pts is not None:
+            rf_pts[:, 2] += dz_floor0
+
+        # Apply symmetric forefoot sole roll leveling (first) and foot yaw alignment around ankle pivot
+        if (is_left in apply_sole_roll) or (is_left in apply_foot_yaw):
+            z_ank_r = min(0.15, float(b_pts[:, 2].max()) - 0.02)
+            piv_src = rf_pts if (rf_pts is not None and len(rf_pts) >= 10) else b_pts
+            piv_band = piv_src[(piv_src[:, 2] >= z_ank_r - 0.03) & (piv_src[:, 2] <= z_ank_r + 0.03)]
+            piv_roll = piv_band.mean(axis=0) if len(piv_band) >= 5 else np.array(
+                [float(b_pts[:, 0].mean()), float(b_pts[:, 1].mean()), z_ank_r], dtype=np.float64
+            )
+            R_comb = np.eye(3, dtype=np.float64)
+            if is_left in apply_sole_roll:
+                R_comb = _rot_y(math.radians(apply_sole_roll[is_left])) @ R_comb
+            if is_left in apply_foot_yaw:
+                R_comb = _rot_z(math.radians(apply_foot_yaw[is_left])) @ R_comb
+            b_pts = (b_pts - piv_roll) @ R_comb.T + piv_roll
+            dz_roll = z_floor - float(b_pts[:, 2].min())
+            b_pts[:, 2] += dz_roll
+            if rf_pts is not None:
+                rf_pts = (rf_pts - piv_roll) @ R_comb.T + piv_roll
+                rf_pts[:, 2] += dz_roll
+
         z_top = float(b_pts[:, 2].max())
-
-        # First put sole on z_floor
-        b_pts[:, 2] += (z_floor - float(b_pts[:, 2].min()))
-
         if z_top - z_floor > 0.26:
             z_lo0, z_lo1 = 0.20, 0.26
             z_hi1 = min(0.45, z_top - 0.025)
@@ -1030,86 +1383,235 @@ def _align_boot_coaxially_to_hd2_legs(
                 b_pts[:, 2] += z_re
                 bv_out[b_mask] = b_pts.astype(np.float32)
 
-                if rf_out is not None:
-                    rf_mask = (rf_out[:, 0] < 0.0) if is_left else (rf_out[:, 0] >= 0.0)
-                    if np.any(rf_mask):
-                        rf_pts = rf_out[rf_mask].astype(np.float64)
-                        rf_pts[:, 2] += (z_floor - float(boot_verts[b_mask, 2].min()))
-                        rf_pts = (rf_pts - piv) @ R_tilt.T + piv + xy_shift
-                        rf_pts[:, 2] += z_re
-                        rf_out[rf_mask] = rf_pts.astype(np.float32)
+                if rf_pts is not None and rf_mask is not None:
+                    rf_pts = (rf_pts - piv) @ R_tilt.T + piv + xy_shift
+                    rf_pts[:, 2] += z_re
+                    rf_out[rf_mask] = rf_pts.astype(np.float32)
                 continue
 
-        # Fallback for low heels/pumps: align ankle ring XY
+        # Fallback for ankle boots / low heels / pumps: align interior ankle ring XY
+        # Prefer `feetShape` ankle slice when available so chunky heel ornaments/buckles never bias Y!
         z_ank = min(0.16, z_top - 0.02)
-        b_ak = b_pts[(b_pts[:, 2] >= z_ank - 0.03) & (b_pts[:, 2] <= z_ank + 0.03)]
-        l_ak = leg_pts[(leg_pts[:, 2] >= z_ank - 0.03) & (leg_pts[:, 2] <= z_ank + 0.03)]
+        ank_src = b_pts
+        if rf_pts is not None:
+            rf_ak_cand = rf_pts[(rf_pts[:, 2] >= z_ank - 0.035) & (rf_pts[:, 2] <= z_ank + 0.035)]
+            if len(rf_ak_cand) >= 5:
+                ank_src = rf_pts
+        b_ak = ank_src[(ank_src[:, 2] >= z_ank - 0.035) & (ank_src[:, 2] <= z_ank + 0.035)]
+        l_ak = leg_pts[(leg_pts[:, 2] >= z_ank - 0.035) & (leg_pts[:, 2] <= z_ank + 0.035)]
         if len(b_ak) >= 5 and len(l_ak) >= 5:
             dx = float(l_ak[:, 0].mean() - b_ak[:, 0].mean())
             dy = float(l_ak[:, 1].mean() - b_ak[:, 1].mean())
             b_pts[:, 0] += dx
             b_pts[:, 1] += dy
-            bv_out[b_mask] = b_pts.astype(np.float32)
-            if rf_out is not None:
-                rf_mask = (rf_out[:, 0] < 0.0) if is_left else (rf_out[:, 0] >= 0.0)
-                if np.any(rf_mask):
-                    rf_out[rf_mask, 0] += dx
-                    rf_out[rf_mask, 1] += dy
+            if rf_pts is not None:
+                rf_pts[:, 0] += dx
+                rf_pts[:, 1] += dy
+        bv_out[b_mask] = b_pts.astype(np.float32)
+        if rf_pts is not None and rf_mask is not None:
+            rf_out[rf_mask] = rf_pts.astype(np.float32)
 
     return bv_out, rf_out
 
 
-def _pose_hd2_bare_feet_into_boots(
+def _eval_foot_pose_field(
+    p_side: np.ndarray,
+    wf_s: np.ndarray,
+    wb_s: np.ndarray,
+    params: dict[str, Any],
+) -> np.ndarray:
+    """Evaluate the dual-hinge foot pose + smooth calf transition field on one leg side.
+
+    Shared identically by both native bare-foot skin units and leg-covering garments
+    (tights/stockings) so they never separate at the boot collar or leave un-posed socks
+    dangling beneath the boot arch.
+    """
+    A_cur = params["A_cur"]
+    B_cur = params["B_cur"]
+    B_arch = params["B_arch"]
+    R_plantar = params["R_plantar"]
+    R_dorsi = params["R_dorsi"]
+    delta_foot = params["delta_foot"]
+    delta_calf = params["delta_calf"]
+    calf_lo = float(params["calf_lo"])
+    calf_hi = float(params["calf_hi"])
+    collar_taper_z0 = params.get("collar_taper_z0")
+    collar_taper_span = float(params.get("collar_taper_span", 0.055))
+
+    p_arch = (p_side - A_cur) @ R_plantar.T + A_cur
+    y_rel_ball = (p_side[:, 1] - B_cur[1]) / 0.035 + 0.35
+    w_toe_hinge = np.clip(wb_s * _smoothstep01(y_rel_ball), 0.0, 1.0)
+    p_toes_leveled = (p_arch - B_arch) @ R_dorsi.T + B_arch
+    p_foot_posed = (1.0 - w_toe_hinge[:, None]) * p_arch + w_toe_hinge[:, None] * p_toes_leveled + delta_foot
+
+    span = max(calf_hi - calf_lo, 0.03)
+    calf_fade = 1.0 - _smoothstep01((p_side[:, 2] - calf_lo) / span)
+    p_calf_lifted = p_side + calf_fade[:, None] * delta_calf
+
+    if collar_taper_z0 is not None:
+        wf_cap = 1.0 - _smoothstep01((p_side[:, 2] - float(collar_taper_z0)) / max(collar_taper_span, 0.02))
+        wf_eff = wf_s * wf_cap
+    else:
+        wf_eff = wf_s
+
+    return wf_eff[:, None] * p_foot_posed + (1.0 - wf_eff[:, None]) * p_calf_lifted
+
+
+def _classify_closed_toe_ratios(fwd_ratio: float, diag_ratio: float, top_ratio: float) -> bool:
+    """Classify whether a boot has a closed toe box from forward/diagonal/top ray hit ratios."""
+    return bool(fwd_ratio >= 0.60 and (diag_ratio >= 0.60 or top_ratio >= 0.60))
+
+
+def _detect_closed_toe_box(boot_bvh: Any, ref_sv: np.ndarray) -> tuple[bool, float, float, float]:
+    """Detect whether a boot shipping `feetShape` has a closed leather toe box vs an open peep-toe.
+
+    Uses forward (+Y), forward-up (+Y/+Z), and downward-from-above (-Z) raycasts from the forefoot
+    toe cavity against `boot_bvh` so fragmented UV seams / open boundary edges never fool it.
+    """
+    if len(ref_sv) < 12:
+        return False, 0.0, 0.0, 0.0
+    y75 = float(np.percentile(ref_sv[:, 1], 75))
+    front = ref_sv[ref_sv[:, 1] >= y75]
+    if len(front) < 8:
+        return False, 0.0, 0.0, 0.0
+    x_lo = float(np.percentile(front[:, 0], 18))
+    x_hi = float(np.percentile(front[:, 0], 82))
+    y_start = float(np.percentile(front[:, 1], 35))
+    y_max_ref = float(np.percentile(front[:, 1], 99))
+    z_mid = float(np.percentile(front[:, 2], 45))
+    ray_len = max((y_max_ref - y_start) + 0.045, 0.065)
+
+    dir_fwd = mathutils.Vector((0.0, 1.0, 0.0))
+    dir_diag = mathutils.Vector((0.0, 0.75, 0.66)).normalized()
+    dir_down = mathutils.Vector((0.0, 0.0, -1.0))
+
+    xs = np.linspace(x_lo, x_hi, 5)
+    fwd_hits = 0
+    diag_hits = 0
+    top_hits = 0
+    for xp in xs:
+        orig = mathutils.Vector((float(xp), y_start, z_mid))
+        h_f, _hn, _hi, _hd = boot_bvh.ray_cast(orig, dir_fwd, ray_len)
+        if h_f is not None and float(h_f.y) >= y_max_ref - 0.015:
+            fwd_hits += 1
+        h_d, _hn, _hi, _hd = boot_bvh.ray_cast(orig, dir_diag, ray_len)
+        if h_d is not None:
+            diag_hits += 1
+        orig_top = mathutils.Vector((float(xp), 0.5 * (y_start + y_max_ref), z_mid + 0.075))
+        h_t, _hn, _hi, _hd = boot_bvh.ray_cast(orig_top, dir_down, 0.095)
+        if h_t is not None and float(h_t.z) > z_mid:
+            top_hits += 1
+
+    fwd_r = fwd_hits / 5.0
+    diag_r = diag_hits / 5.0
+    top_r = top_hits / 5.0
+    return _classify_closed_toe_ratios(fwd_r, diag_r, top_r), fwd_r, diag_r, top_r
+
+
+def _build_side_floor_profile(
+    boot_bvh: Any,
+    boot_fn: np.ndarray,
+    b_low_pts: np.ndarray,
+    boot_sole_z: float,
+    shoe_cx: float,
+    y_rear_shoe: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample per-Y boot underside & elevated high-heel arch floor profile via upward raycasts."""
+    y_front_max = float(b_low_pts[:, 1].max())
+    y_len = max(y_front_max - y_rear_shoe, 0.08)
+    y_arch_cutoff = y_rear_shoe + 0.55 * y_len
+    y_floor_grid = np.linspace(y_rear_shoe - 0.02, y_front_max + 0.02, 48)
+    z_floor_grid = np.full(len(y_floor_grid), boot_sole_z + 0.008, dtype=np.float64)
+    last_fore_z: float | None = None
+    for gi, yg in enumerate(y_floor_grid):
+        is_forefoot = float(yg) > y_arch_cutoff
+        band_x = b_low_pts[np.abs(b_low_pts[:, 1] - float(yg)) <= 0.025, 0]
+        x_c = float(np.median(band_x)) if len(band_x) >= 4 else shoe_cx
+        hits_z: list[float] = []
+        z_ray_cap = boot_sole_z + (0.065 if is_forefoot else 0.095)
+        for dx_p in (-0.015, -0.007, 0.0, 0.007, 0.015):
+            h_loc, _hn, h_fidx, _hd = boot_bvh.ray_cast(
+                mathutils.Vector((x_c + dx_p, float(yg), boot_sole_z - 0.05)),
+                mathutils.Vector((0.0, 0.0, 1.0)),
+                0.22,
+            )
+            if (
+                h_loc is not None
+                and h_fidx is not None
+                and float(boot_fn[h_fidx, 2]) < -0.15
+                and float(h_loc.z) <= z_ray_cap
+            ):
+                hits_z.append(float(h_loc.z))
+        if hits_z:
+            if is_forefoot:
+                # Track flat or curved rocker/platform combat soles (up to +60 mm) while rejecting high
+                # vamp/buckle overhangs (> +65 mm).
+                zf = min(boot_sole_z + 0.060, max(boot_sole_z + 0.008, float(np.percentile(hits_z, 75)) + 0.008))
+                z_floor_grid[gi] = zf
+                last_fore_z = zf
+            else:
+                # Rear/arch zone: 75th percentile ignores narrow central stiletto post under the heel seat
+                z_floor_grid[gi] = max(boot_sole_z + 0.008, float(np.percentile(hits_z, 75)) + 0.006)
+        elif is_forefoot and last_fore_z is not None:
+            # Avoid cliff-diving back to boot_sole_z+8mm past the curved front toe tip
+            z_floor_grid[gi] = last_fore_z
+    # Monotonic smoothing ONLY across the rear/arch zone (<= 55% of shoe length) so a forefoot
+    # hit can NEVER flood-fill an elevated floor across the toe box!
+    rear_indices = np.nonzero(y_floor_grid <= y_arch_cutoff)[0]
+    if len(rear_indices) > 1:
+        arch_peak_idx = int(rear_indices[int(np.argmax(z_floor_grid[rear_indices]))])
+        if arch_peak_idx > 0 and z_floor_grid[arch_peak_idx] > boot_sole_z + 0.035:
+            for gi in range(0, arch_peak_idx):
+                z_floor_grid[gi] = max(z_floor_grid[gi], z_floor_grid[arch_peak_idx])
+    return y_floor_grid, z_floor_grid
+
+
+def _vg_weights_for_obj(obj: bpy.types.Object, names: set[str]) -> np.ndarray:
+    mesh = obj.data
+    n_v = len(mesh.vertices)
+    g_idxs = {g.index for g in obj.vertex_groups if g.name.lower() in names}
+    out = np.zeros(n_v, dtype=np.float64)
+    if not g_idxs:
+        return out
+    for vi, v in enumerate(mesh.vertices):
+        for grp in v.groups:
+            if grp.group in g_idxs:
+                out[vi] += grp.weight
+    return out
+
+
+def _compute_side_foot_pose_params(
     obj: bpy.types.Object,
     boot_verts: np.ndarray,
     boot_faces: np.ndarray,
     ref_foot_verts: np.ndarray | None,
     ref_foot_faces: np.ndarray | None,
-    leg_cover_verts: np.ndarray | None = None,
-    leg_cover_faces: np.ndarray | None = None,
-    calf_records: list[tuple[float, np.ndarray, float, float]] | None = None,
-) -> int:
-    """Pose & conform an HD2 base mod's bare feet (`l_foot/l_ball/l_toe`, `r_foot/r_ball/r_toe`)
-    into high-heel arched boots WITHOUT deleting any foot triangles — keeping peep-toes, open heels,
-    and open cross-laces naturally populated with the character's seamless native skin & toenails!
+    logs: list[str] | None = None,
+) -> dict[bool, dict[str, Any]]:
+    """Compute canonical per-side (`is_left: True -> X < 0, False -> X >= 0`) foot pose & boot geometry.
+
+    Computed ONCE from the primary foot-bearing base unit so Slim/Stocky body units and leg-covering
+    garments share the exact same transform without duplication or sign inversion.
     """
     mw = obj.matrix_world
-    mw_inv = mw.inverted()
-    rot_inv = mw.to_3x3().inverted().normalized()
     mesh = obj.data
-    n_v = len(mesh.vertices)
-    if n_v == 0:
-        return 0
-
+    if len(mesh.vertices) == 0:
+        return {}
     pts = np.array([list(mw @ v.co) for v in mesh.vertices], dtype=np.float64)
-    tris = np.array([list(p.vertices) for p in mesh.polygons if len(p.vertices) == 3], dtype=np.int32)
-
-    def _vg_weights(names: set[str]) -> np.ndarray:
-        g_idxs = {g.index for g in obj.vertex_groups if g.name.lower() in names}
-        out = np.zeros(n_v, dtype=np.float64)
-        if not g_idxs:
-            return out
-        for vi, v in enumerate(mesh.vertices):
-            for grp in v.groups:
-                if grp.group in g_idxs:
-                    out[vi] += grp.weight
-        return out
-
-    deformed_count = 0
+    out_params: dict[bool, dict[str, Any]] = {}
 
     for is_left, s_pref in ((True, "l"), (False, "r")):
         side_v_mask = (pts[:, 0] < 0.0) if is_left else (pts[:, 0] >= 0.0)
         if int(np.count_nonzero(side_v_mask & (pts[:, 2] < 0.25))) < 30:
             continue
 
-        w_foot = _vg_weights({f"{s_pref}_foot"})
-        w_ball = _vg_weights({f"{s_pref}_ball", f"{s_pref}_toe"})
+        w_foot = _vg_weights_for_obj(obj, {f"{s_pref}_foot"})
+        w_ball = _vg_weights_for_obj(obj, {f"{s_pref}_ball", f"{s_pref}_toe"})
         w_all_foot = np.clip(w_foot + w_ball, 0.0, 1.0)
         foot_mask = side_v_mask & (w_all_foot > 0.20)
         if int(np.count_nonzero(foot_mask)) < 20:
             continue
 
-        # Side boot & reference arched foot (`feetShape`) subsets
         b_side_v_mask = (boot_verts[:, 0] < 0.0) if is_left else (boot_verts[:, 0] >= 0.0)
         b_f_mask = b_side_v_mask[boot_faces[:, 0]] & b_side_v_mask[boot_faces[:, 1]] & b_side_v_mask[boot_faces[:, 2]]
         if not np.any(b_f_mask):
@@ -1143,6 +1645,7 @@ def _pose_hd2_bare_feet_into_boots(
 
         # 1. Measure current bare-foot landmarks & target arched-foot landmarks
         f_pts = pts[foot_mask]
+        z_floor_cur = float(f_pts[:, 2].min())
         y_h_cur = float(np.percentile(f_pts[:, 1], 6))
         y_t_cur = float(np.percentile(f_pts[:, 1], 97))
         rear_cur = f_pts[f_pts[:, 1] <= y_h_cur + 0.024]
@@ -1151,19 +1654,29 @@ def _pose_hd2_bare_feet_into_boots(
         T_cur = front_cur.mean(axis=0)
         ball_seam = pts[side_v_mask & (w_foot > 0.12) & (w_ball > 0.12)]
         B_cur = ball_seam.mean(axis=0) if len(ball_seam) >= 5 else (0.38 * H_cur + 0.62 * T_cur)
-        ank_slice = pts[side_v_mask & (pts[:, 2] >= 0.095) & (pts[:, 2] <= 0.145)]
-        A_cur = ank_slice.mean(axis=0) if len(ank_slice) >= 5 else np.array([H_cur[0], H_cur[1] + 0.035, 0.115])
+        ank_slice = pts[side_v_mask & (pts[:, 2] >= z_floor_cur + 0.095) & (pts[:, 2] <= z_floor_cur + 0.145)]
+        A_cur = ank_slice.mean(axis=0) if len(ank_slice) >= 5 else np.array([H_cur[0], H_cur[1] + 0.035, z_floor_cur + 0.115])
 
-        # Compute shoe center X & geometric front/heel/arch profile
-        b_low_pts = b_sv[b_sv[:, 2] < 0.21]
+        b_low_pts = b_sv[b_sv[:, 2] < boot_sole_z + 0.21]
         if len(b_low_pts) < 20:
             b_low_pts = b_sv
         shoe_cx = float(np.median(b_low_pts[:, 0]))
-        b_ank_pts = b_sv[(b_sv[:, 2] >= 0.11) & (b_sv[:, 2] <= 0.17)]
+        b_ank_pts = b_sv[(b_sv[:, 2] >= boot_sole_z + 0.11) & (b_sv[:, 2] <= boot_sole_z + 0.17)]
         y_ank_shoe = float(b_ank_pts[:, 1].mean()) if len(b_ank_pts) >= 10 else float(A_cur[1])
         x_ank_shoe = float(b_ank_pts[:, 0].mean()) if len(b_ank_pts) >= 10 else shoe_cx
+        b_toe_zone = b_sv[b_sv[:, 2] < boot_sole_z + 0.085]
+        if len(b_toe_zone) < 10:
+            b_toe_zone = b_low_pts
+        y_shoe_front_max = float(np.percentile(b_toe_zone[:, 1], 99.5))
+        y_rear_shoe = float(np.percentile(b_low_pts[:, 1], 1))
 
+        is_closed_toe = True
         if ref_sv is not None and len(ref_sv) > 20:
+            is_closed_toe, fwd_r, diag_r, top_r = _detect_closed_toe_box(boot_bvh, ref_sv)
+            if logs is not None:
+                logs.append(
+                    f"toe-box[{s_pref}]: closed={is_closed_toe} (fwd={fwd_r:.2f}, diag={diag_r:.2f}, top={top_r:.2f})"
+                )
             last_pts = ref_sv
             y_h_tgt = float(np.percentile(last_pts[:, 1], 6))
             y_t_tgt = float(np.percentile(last_pts[:, 1], 97))
@@ -1173,19 +1686,10 @@ def _pose_hd2_bare_feet_into_boots(
             z_t_bot_tgt = float(np.percentile(front_tgt[:, 2], 15))
             x_t_mid_tgt = float(front_tgt[:, 0].mean())
         else:
-            # Closed or stiletto high-heel boot WITHOUT embedded `feetShape` (e.g. EvilFall Re Shoes):
-            # Dense heel/ankle vertices bias raw percentiles backward, and stiletto posts bias heel Z
-            # down to floor level. Measure geometric toe tip, underside arch curve via upward raycasts,
-            # and interior heel seat cleanly above the arch!
-            b_toe_zone = b_sv[b_sv[:, 2] < 0.085]
-            if len(b_toe_zone) < 10:
-                b_toe_zone = b_low_pts
-            y_shoe_front_max = float(np.percentile(b_toe_zone[:, 1], 99.5))
-            y_t_tgt = y_shoe_front_max - 0.010  # keep toes comfortably inside pointy closed toe box
+            y_t_tgt = y_shoe_front_max - 0.010
             front_band = b_toe_zone[b_toe_zone[:, 1] >= y_shoe_front_max - 0.055]
             x_t_mid_tgt = float(front_band[:, 0].mean()) if len(front_band) >= 5 else x_ank_shoe
 
-            # Probe shoe underside Z along Y from heel to forefoot using upward rays on boot_bvh
             arch_z_samples: list[float] = []
             for y_probe in np.linspace(y_ank_shoe - 0.015, y_t_tgt - 0.035, 16):
                 for dx_p in (0.0, -0.012, 0.012):
@@ -1198,45 +1702,38 @@ def _pose_hd2_bare_feet_into_boots(
                         arch_z_samples.append(float(h_loc.z))
             z_arch_peak = float(np.percentile(arch_z_samples, 92)) if arch_z_samples else (boot_sole_z + 0.030)
 
-            # Forefoot footbed sits safely above outer platform sole (and below closed toe upper)
             fore_top_z = float(np.percentile(front_band[:, 2], 90)) if len(front_band) >= 5 else (boot_sole_z + 0.055)
             z_t_bot_tgt = min(max(boot_sole_z + 0.014, fore_top_z - 0.030), max(boot_sole_z + 0.016, fore_top_z - 0.016))
-            # Interior heel seat sits above the arch peak (high heels rise ~2.5-4.5 cm above mid-arch underside)
             z_h_bot_tgt = max(z_arch_peak + 0.035, boot_sole_z + 0.055)
-            # Clamp heel seat cleanly below ankle joint
             z_h_bot_tgt = min(z_h_bot_tgt, float(A_cur[2]) - 0.020)
+
+        is_closed_boot = (ref_sv is None) or is_closed_toe
 
         z_h_bot_cur = float(np.percentile(rear_cur[:, 2], 15))
         z_t_bot_cur = float(np.percentile(front_cur[:, 2], 15))
-
         heel_drop_cur = z_h_bot_cur - z_t_bot_cur
         heel_drop_tgt = z_h_bot_tgt - z_t_bot_tgt
         extra_rise = max(0.0, heel_drop_tgt - heel_drop_cur)
         arch_span = max(float(B_cur[1] - H_cur[1]), 0.115)
         sin_th = float(np.clip(extra_rise / arch_span, 0.0, 0.78))
-        # Negative rotation around +X pitches front (+Y) DOWN and rear heel (-Y) UP!
         theta_plantar = -math.asin(sin_th)
         R_plantar = _rot_x(theta_plantar)
         R_dorsi = _rot_x(-0.90 * theta_plantar)
 
-        # 2. Apply dual-hinge tiptoe pose (ankle plantarflexion + ball toe-leveling) on foot vertices
+        # Preview dual-hinge pose to compute exact `delta_foot`
         idx_side = np.nonzero(side_v_mask)[0]
         p_side = pts[idx_side].copy()
         wf_s = w_all_foot[idx_side]
         wb_s = np.clip(w_ball[idx_side], 0.0, 1.0)
-
-        # Pitched foot positions (for 100% foot-weighted vertices) before global translation
         p_arch = (p_side - A_cur) @ R_plantar.T + A_cur
         B_arch = (B_cur - A_cur) @ R_plantar.T + A_cur
-        # Smooth toe-hinge weight around ball joint so toes level horizontally on peep-toe bed
         y_rel_ball = (p_side[:, 1] - B_cur[1]) / 0.035 + 0.35
         w_toe_hinge = np.clip(wb_s * _smoothstep01(y_rel_ball), 0.0, 1.0)
         p_toes_leveled = (p_arch - B_arch) @ R_dorsi.T + B_arch
-        p_foot_posed = (1.0 - w_toe_hinge[:, None]) * p_arch + w_toe_hinge[:, None] * p_toes_leveled
+        p_foot_posed0 = (1.0 - w_toe_hinge[:, None]) * p_arch + w_toe_hinge[:, None] * p_toes_leveled
 
-        # Compute exact 3D placement `delta_foot` so front toes sit neatly at footbed!
         f_local_mask = wf_s > 0.25
-        posed_f_only = p_foot_posed[f_local_mask]
+        posed_f_only = p_foot_posed0[f_local_mask]
         if ref_sv is None:
             y_t_posed = float(np.percentile(posed_f_only[:, 1], 99.8))
             y_h_posed = float(np.percentile(posed_f_only[:, 1], 0.5))
@@ -1248,103 +1745,518 @@ def _pose_hd2_bare_feet_into_boots(
         x_t_mid_posed = float(front_posed[:, 0].mean())
 
         dy_foot = (y_t_tgt - 0.002) - y_t_posed
-        y_rear_shoe_est = float(np.percentile(b_low_pts[:, 1], 1))
         if ref_sv is None:
-            # Keep closed-boot toes strictly inside front toe box and heel cleanly ahead of rear heel cup,
-            # without letting toe extension drag the ankle/shin forward on the calf blend!
             dy_ank = y_ank_shoe - float(A_cur[1])
             dy_max_toe = (y_shoe_front_max - 0.009) - float(posed_f_only[:, 1].max())
-            dy_min_heel = (y_rear_shoe_est + 0.010) - y_h_posed
+            dy_min_heel = (y_rear_shoe + 0.010) - y_h_posed
             if dy_min_heel <= dy_max_toe:
                 dy_foot = float(np.clip(dy_foot, max(dy_min_heel, dy_ank - 0.025), dy_max_toe))
             else:
                 dy_foot = float(dy_max_toe)
             dz_foot = max(z_t_bot_tgt + 0.004, boot_sole_z + 0.012) - z_t_bot_posed
         else:
-            dz_foot = max(z_t_bot_tgt + 0.002, boot_sole_z + 0.008) - z_t_bot_posed
+            if is_closed_toe:
+                # Keep closed-toe boots' toes cleanly behind front shell wall as well as aligned to feetShape
+                dy_max_toe = (y_shoe_front_max - 0.009) - float(posed_f_only[:, 1].max())
+                dy_foot = min(dy_foot, dy_max_toe)
+                dz_foot = max(z_t_bot_tgt + 0.003, boot_sole_z + 0.010) - z_t_bot_posed
+            else:
+                dz_foot = max(z_t_bot_tgt + 0.002, boot_sole_z + 0.008) - z_t_bot_posed
 
-        delta_foot = np.array([
-            x_t_mid_tgt - x_t_mid_posed,
-            dy_foot,
-            dz_foot,
-        ], dtype=np.float64)
-        p_foot_posed += delta_foot
+        delta_foot = np.array([x_t_mid_tgt - x_t_mid_posed, dy_foot, dz_foot], dtype=np.float64)
 
-        # Smoothly blend from posed foot (`wf_s == 1`) into lower calf.
-        # For closed boots without `feetShape`, never apply toe-box `delta_foot[1]` to the shin above the ankle
-        # (Step 4 already wrapped boots/stockings around the unshifted shin!).
         if ref_sv is None:
-            dy_calf = float(np.clip(y_ank_shoe - float(A_cur[1]), -0.008, 0.008))
             dx_calf = float(np.clip(x_ank_shoe - float(A_cur[0]), -0.008, 0.008))
+            dy_calf = float(np.clip(y_ank_shoe - float(A_cur[1]), -0.008, 0.008))
             dz_calf = float(np.clip(delta_foot[2], -0.005, 0.025))
             delta_calf = np.array([dx_calf, dy_calf, dz_calf], dtype=np.float64)
-            calf_lo, calf_hi = 0.10, 0.24
-            calf_fade = 1.0 - _smoothstep01((p_side[:, 2] - calf_lo) / 0.14)
+            calf_lo, calf_hi = boot_sole_z + 0.10, boot_sole_z + 0.24
+            collar_taper_z0 = None
+            collar_taper_span = 0.055
         else:
-            # Boot ships an exact `feetShape` shoe last. The leg-covering garment (stockings/tights/legging)
-            # was already fitted BEFORE this foot pose, so a long calf blend translated the native shin out
-            # through the suit (bare calf poking through the stocking). Keep the blend inside the boot shaft
-            # only — everything above the boot opening must stay where the garment was fitted.
-            delta_calf = delta_foot
-            calf_ceiling = min(max(boot_top_z - 0.005, 0.14), 0.19)
-            calf_lo, calf_hi = 0.12, calf_ceiling
-            calf_fade = 1.0 - _smoothstep01((p_side[:, 2] - calf_lo) / max(calf_hi - calf_lo, 0.03))
-        if calf_records is not None:
-            # Publish the exact field applied to the native shin so leg-covering garments (fitted and saved
-            # BEFORE this pose) can be displaced identically and stay welded to the calf at the boot collar.
-            calf_records.append((1.0 if is_left else -1.0, delta_calf.copy(), float(calf_lo), float(calf_hi)))
-        p_calf_lifted = p_side + calf_fade[:, None] * delta_calf
-        p_blended = wf_s[:, None] * p_foot_posed + (1.0 - wf_s[:, None]) * p_calf_lifted
-        pts[idx_side] = p_blended
+            # Never propagate toe-box `delta_foot[1]` onto the shin above the ankle: align lower calf to
+            # the boot/feetShape ankle center (clamped to +-8 mm) and taper `wf_s` across the ankle collar.
+            ref_ank_pts = ref_sv[(ref_sv[:, 2] >= boot_sole_z + 0.10) & (ref_sv[:, 2] <= boot_sole_z + 0.16)]
+            if len(ref_ank_pts) >= 5:
+                x_ank_tgt = float(ref_ank_pts[:, 0].mean())
+                y_ank_tgt = float(ref_ank_pts[:, 1].mean())
+            else:
+                x_ank_tgt, y_ank_tgt = x_ank_shoe, y_ank_shoe
+            dx_calf = float(np.clip(x_ank_tgt - float(A_cur[0]), -0.008, 0.008))
+            dy_calf = float(np.clip(y_ank_tgt - float(A_cur[1]), -0.008, 0.008))
+            dz_calf = float(np.clip(delta_foot[2], -0.005, 0.018))
+            delta_calf = np.array([dx_calf, dy_calf, dz_calf], dtype=np.float64)
+            calf_lo = boot_sole_z + 0.11
+            calf_hi = max(min(boot_top_z + 0.025, boot_sole_z + 0.24), boot_sole_z + 0.18)
+            collar_taper_z0 = float(A_cur[2]) + 0.008
+            collar_taper_span = 0.055
 
-        # 3. Gentle shoe-last conform on heel/arch (preserving individual 5 toes!) + solid-boot leather tuck
-        cur_nrms = _compute_smooth_vertex_normals(pts.astype(np.float32), tris).astype(np.float64)
+        y_floor_grid: np.ndarray | None = None
+        z_floor_grid: np.ndarray | None = None
+        if is_closed_boot:
+            y_floor_grid, z_floor_grid = _build_side_floor_profile(
+                boot_bvh, boot_fn, b_low_pts, boot_sole_z, shoe_cx, y_rear_shoe,
+            )
+            if logs is not None and len(z_floor_grid) > 0:
+                mid_gi = len(z_floor_grid) // 2
+                logs.append(
+                    f"floor-profile[{s_pref}]: rear_max={float(z_floor_grid[:mid_gi].max())*1000.0:.1f}mm "
+                    f"fore_max={float(z_floor_grid[mid_gi:].max())*1000.0:.1f}mm"
+                )
+
+        out_params[is_left] = {
+            "is_left": is_left,
+            "s_pref": s_pref,
+            "boot_bvh": boot_bvh,
+            "boot_fn": boot_fn,
+            "boot_sole_z": boot_sole_z,
+            "boot_top_z": boot_top_z,
+            "ref_bvh": ref_bvh,
+            "ref_sv": ref_sv,
+            "ref_rf": ref_rf,
+            "ref_sn": ref_sn,
+            "is_closed_toe": is_closed_toe,
+            "is_closed_boot": is_closed_boot,
+            "A_cur": A_cur,
+            "B_cur": B_cur,
+            "B_arch": B_arch,
+            "R_plantar": R_plantar,
+            "R_dorsi": R_dorsi,
+            "delta_foot": delta_foot,
+            "delta_calf": delta_calf,
+            "calf_lo": calf_lo,
+            "calf_hi": calf_hi,
+            "collar_taper_z0": collar_taper_z0,
+            "collar_taper_span": collar_taper_span,
+            "x_ank_shoe": x_ank_shoe,
+            "y_ank_shoe": y_ank_shoe,
+            "y_rear_shoe": y_rear_shoe,
+            "y_shoe_front_max": y_shoe_front_max,
+            "y_floor_grid": y_floor_grid,
+            "z_floor_grid": z_floor_grid,
+        }
+    return out_params
+
+
+def _contain_side_mesh_inside_boot(
+    pts: np.ndarray,
+    tris: np.ndarray,
+    idx_side: np.ndarray,
+    foot_mask: np.ndarray,
+    params: dict[str, Any],
+    *,
+    margin_shell: float,
+    probe_out: float,
+    probe_in: float,
+    cover_bvh: Any = None,
+    cover_fn: np.ndarray | None = None,
+    cover_margin: float = 0.0028,
+    ref_margin: float = 0.0010,
+    logs: list[str] | None = None,
+    diag_tag: str | None = None,
+) -> np.ndarray:
+    """Compute smoothed inward tuck vector keeping one side's foot/tights cleanly inside boot (+ optional tights)."""
+    boot_bvh = params["boot_bvh"]
+    boot_fn = params["boot_fn"]
+    boot_sole_z = float(params["boot_sole_z"])
+    boot_top_z = float(params["boot_top_z"])
+    is_closed_boot = bool(params["is_closed_boot"])
+    x_ank_shoe = float(params["x_ank_shoe"])
+    y_ank_shoe = float(params["y_ank_shoe"])
+    y_rear_shoe = float(params["y_rear_shoe"])
+    y_shoe_front_max = float(params["y_shoe_front_max"])
+    ref_bvh = params.get("ref_bvh")
+    ref_sv = params.get("ref_sv")
+    ref_rf = params.get("ref_rf")
+    ref_sn = params.get("ref_sn")
+    y_floor_grid = params["y_floor_grid"]
+    z_floor_grid = params["z_floor_grid"]
+
+    cur_nrms = _compute_smooth_vertex_normals(pts.astype(np.float32), tris).astype(np.float64)
+    cover_top_z = max(boot_top_z + 0.008, boot_sole_z + 0.45) if cover_bvh is not None else (boot_top_z + 0.006)
+    radial_z_max = min(max(boot_top_z - 0.020, boot_sole_z + 0.120), boot_sole_z + 0.175)
+    rim_fade_z0 = boot_top_z - 0.018
+
+    tuck = np.zeros_like(pts)
+    clamped_down = np.zeros(len(pts), dtype=bool)
+    for vi in idx_side:
+        p = pts[vi]
+        if p[2] > cover_top_z:
+            continue
+        nv = cur_nrms[vi]
+        p_vec = mathutils.Vector((float(p[0]), float(p[1]), float(p[2])))
+        n_vec = mathutils.Vector((float(nv[0]), float(nv[1]), float(nv[2])))
+
+        # 1) Direct normal raycast inward against boot shell (feathered smoothly to 0 across top 16 mm rim).
+        #    Guard downward-facing sole vertices (`nv[2] < -0.35`) so a ray through a sole seam can NEVER
+        #    hit an inner toe-cap lining and shoot a vertex upward through the vamp (Step 5 handles floor lift).
+        if p[2] <= boot_top_z + 0.002:
+            rim_fade = (
+                1.0
+                if p[2] <= rim_fade_z0
+                else float(1.0 - _smoothstep01(np.array((p[2] - rim_fade_z0) / 0.016, dtype=np.float64)))
+            )
+            if rim_fade > 1e-4:
+                hit_loc, _hn, hit_fidx, hit_dist = boot_bvh.ray_cast(
+                    p_vec + n_vec * probe_out,
+                    -n_vec,
+                    probe_out + probe_in,
+                )
+                if hit_loc is not None and hit_fidx is not None:
+                    bf_n = boot_fn[hit_fidx]
+                    if float(np.dot(bf_n, nv)) > 0.25:
+                        s_out = float(hit_dist) - probe_out
+                        max_s_out = 0.012 if nv[2] < -0.35 else 0.050
+                        if s_out > -(margin_shell - 0.0005) and s_out <= max_s_out:
+                            tuck[vi] = -nv * (s_out + margin_shell) * rim_fade
+
+        # 2) Closed-boot radial foot-cavity guard (catches oblique toes, pinky/medial edges, arch sides)
+        if is_closed_boot and (foot_mask[vi] or p[2] < radial_z_max) and p[2] < radial_z_max:
+            p_cur = p + tuck[vi]
+            z_arch_here = (
+                float(np.interp(p_cur[1], y_floor_grid, z_floor_grid))
+                if (y_floor_grid is not None and z_floor_grid is not None)
+                else (boot_sole_z + 0.030)
+            )
+            z_core_hi = z_arch_here + (0.024 if p_cur[1] > y_ank_shoe + 0.025 else 0.044)
+            center_pt = mathutils.Vector((
+                x_ank_shoe,
+                float(np.clip(p_cur[1], y_rear_shoe + 0.032, max(y_rear_shoe + 0.045, y_shoe_front_max - 0.042))),
+                float(np.clip(max(p_cur[2], z_arch_here + 0.015), z_arch_here + 0.012, z_core_hi)),
+            ))
+            p_cur_v = mathutils.Vector((float(p_cur[0]), float(p_cur[1]), float(p_cur[2])))
+            d_vec = p_cur_v - center_pt
+            d_len = float(d_vec.length)
+            if d_len > 0.008:
+                d_dir = d_vec / d_len
+                rad_out = 0.065
+                r_loc, _rn, r_fidx, r_dist = boot_bvh.ray_cast(
+                    p_cur_v + d_dir * rad_out,
+                    -d_dir,
+                    rad_out + max(d_len - 0.005, 0.015),
+                )
+                if r_loc is not None and r_fidx is not None:
+                    d_np = np.array([d_dir.x, d_dir.y, d_dir.z], dtype=np.float64)
+                    if float(np.dot(boot_fn[r_fidx], d_np)) > 0.15:
+                        r_out = float(r_dist) - rad_out
+                        if r_out > -(margin_shell - 0.0005) and r_out <= 0.060:
+                            rad_step = -d_np * (r_out + margin_shell + 0.0005)
+                            if rad_step[2] > 0.008:
+                                rad_step[2] = 0.008
+                            tuck[vi] += rad_step
+
+        # 3) Covered lower-leg garment guard (tucks base skin cleanly inside post-pose tights/stockings)
+        if cover_bvh is not None and cover_fn is not None and p[2] >= boot_sole_z + 0.06:
+            p_cur = p + tuck[vi]
+            p_cur_v = mathutils.Vector((float(p_cur[0]), float(p_cur[1]), float(p_cur[2])))
+            c_loc, _cn, c_fidx, c_dist = cover_bvh.ray_cast(
+                p_cur_v + n_vec * probe_out,
+                -n_vec,
+                probe_out + 0.038,
+            )
+            if c_loc is not None and c_fidx is not None:
+                if float(np.dot(cover_fn[c_fidx], nv)) > 0.25:
+                    c_out = float(c_dist) - probe_out
+                    if c_out > -(cover_margin - 0.0005):
+                        tuck[vi] -= nv * (c_out + cover_margin)
+
+        # 4) Rear-heel wall guard for closed boots (prevents heel / sock heel poking behind boot!)
+        if is_closed_boot and p[2] < boot_sole_z + 0.165 and (p[1] + tuck[vi, 1]) < y_rear_shoe + 0.008:
+            rh_loc, _rhn, rh_fidx, _rhd = boot_bvh.ray_cast(
+                mathutils.Vector((float(p[0] + tuck[vi, 0]), y_rear_shoe - 0.05, float(max(p[2] + tuck[vi, 2], boot_sole_z + 0.03)))),
+                mathutils.Vector((0.0, 1.0, 0.0)),
+                0.14,
+            )
+            if rh_loc is not None and rh_fidx is not None and float(boot_fn[rh_fidx, 1]) < -0.25:
+                min_y_heel = float(rh_loc.y) + max(margin_shell, 0.004)
+                if (p[1] + tuck[vi, 1]) < min_y_heel:
+                    tuck[vi, 1] = min_y_heel - p[1]
+
+        # 5) Exact floor + high-heel arch guard so foot / sock NEVER pokes below sole or arch!
+        min_allowed_z = boot_sole_z + (0.0075 if is_closed_boot else 0.0045)
+        z_arch_lim = min_allowed_z
+        if is_closed_boot and y_floor_grid is not None and z_floor_grid is not None and p[2] < boot_sole_z + 0.165:
+            py_eff = float(p[1] + tuck[vi, 1])
+            z_arch_lim = float(np.interp(py_eff, y_floor_grid, z_floor_grid))
+            min_allowed_z = max(min_allowed_z, z_arch_lim)
+            # Restrict upward arch raycast to the arch/heel zone (never the toe box) and cap its height
+            # so a ray passing through a sole seam can NEVER hit the inner vamp ceiling and shoot a spike upward!
+            if py_eff < y_shoe_front_max - 0.058:
+                up_loc, _upn, up_fidx, _upd = boot_bvh.ray_cast(
+                    mathutils.Vector((float(p[0] + tuck[vi, 0]), py_eff, boot_sole_z - 0.05)),
+                    mathutils.Vector((0.0, 0.0, 1.0)),
+                    0.22,
+                )
+                if (
+                    up_loc is not None
+                    and up_fidx is not None
+                    and float(boot_fn[up_fidx, 2]) < -0.20
+                    and float(up_loc.z) <= z_arch_lim + 0.022
+                ):
+                    min_allowed_z = max(min_allowed_z, float(up_loc.z) + max(margin_shell + 0.0015, 0.0055))
+        if p[2] + tuck[vi, 2] < min_allowed_z:
+            tuck[vi, 2] = min_allowed_z - p[2]
+
+        # 6) Forefoot / instep upper-vamp roof + front toe-tip clamp for closed boots: prevents any toe or
+        #    sock vertex from poking forward past the toe tip or upward through the vamp/toe cap.
+        if is_closed_boot and p[2] < boot_top_z - 0.022:
+            if ref_bvh is None and p[1] + tuck[vi, 1] > y_shoe_front_max - 0.012:
+                tuck[vi, 1] = (y_shoe_front_max - 0.012) - p[1]
+            px_eff = float(p[0] + tuck[vi, 0])
+            py_eff = float(p[1] + tuck[vi, 1])
+            pz_eff = float(p[2] + tuck[vi, 2])
+            if py_eff > y_ank_shoe + 0.015:
+                dn_loc, _dnn, dn_fidx, _dnd = boot_bvh.ray_cast(
+                    mathutils.Vector((px_eff, py_eff, boot_top_z + 0.03)),
+                    mathutils.Vector((0.0, 0.0, -1.0)),
+                    max((boot_top_z - boot_sole_z) + 0.06, 0.28),
+                )
+                if (
+                    dn_loc is not None
+                    and dn_fidx is not None
+                    and float(boot_fn[dn_fidx, 2]) > 0.15
+                    and float(dn_loc.z) >= boot_sole_z + 0.008
+                    and (pz_eff - float(dn_loc.z)) <= 0.120
+                ):
+                    max_allowed_z = float(dn_loc.z) - max(margin_shell, 0.0035)
+                    if pz_eff > max_allowed_z:
+                        tuck[vi, 2] = max_allowed_z - p[2]
+                        clamped_down[vi] = True
+
+    tuck_sm = _laplacian_smooth_welded(pts.astype(np.float32), tris, tuck.astype(np.float32), iterations=2, alpha=0.30).astype(np.float64)
+    need_more = np.linalg.norm(tuck_sm, axis=1) < np.linalg.norm(tuck, axis=1)
+    tuck_sm[need_more] = tuck[need_more]
+    need_up = (tuck_sm[:, 2] < tuck[:, 2]) & (~clamped_down)
+    tuck_sm[need_up, 2] = tuck[need_up, 2]
+    if np.any(clamped_down):
+        tuck_sm[clamped_down, 2] = np.minimum(tuck_sm[clamped_down, 2], tuck[clamped_down, 2])
+    # Final post-smooth closed-boot containment:
+    # 1) When embedded `feetShape` (`ref_bvh`) exists inside a closed boot, project any foot/tights
+    #    vertex outside `feetShape` smoothly back onto `feetShape + ref_margin` below the ankle collar.
+    #    Because `feetShape` is watertight, single-sided, and transformed identically to the boot,
+    #    this mathematically eliminates outer-sidewall bulges, vamp hover shelves, and toe spikes.
+    n_ref_clamped = 0
+    if is_closed_boot and ref_bvh is not None and ref_sv is not None and ref_rf is not None and ref_sn is not None:
+        z_clamp_hi = min(boot_top_z - 0.022, float(ref_sv[:, 2].max()) - 0.015)
+        z_clamp_full = z_clamp_hi - 0.032
+        for vi in idx_side:
+            p = pts[vi]
+            pe = p + tuck_sm[vi]
+            z_check = min(float(p[2]), float(pe[2]))
+            is_forefoot_v = (bool(foot_mask[vi]) and float(pe[1]) > y_ank_shoe + 0.015) or (
+                float(pe[1]) > y_ank_shoe + 0.042 and float(pe[2]) < boot_top_z - 0.015
+            )
+            if (not is_forefoot_v) and z_check >= z_clamp_hi:
+                continue
+            if float(pe[2]) >= boot_top_z - 0.015:
+                continue
+            pe_v = mathutils.Vector((float(pe[0]), float(pe[1]), float(pe[2])))
+            n_loc, _nn, n_idx, _nd = ref_bvh.find_nearest(pe_v, 0.30)
+            if n_loc is None or n_idx is None:
+                continue
+            rt = ref_rf[n_idx]
+            rn = _barycentric_normal(
+                n_loc,
+                ref_sv[rt[0]], ref_sv[rt[1]], ref_sv[rt[2]],
+                ref_sn[rt[0]], ref_sn[rt[1]], ref_sn[rt[2]],
+            ).astype(np.float64)
+            loc_np = np.array([float(n_loc.x), float(n_loc.y), float(n_loc.z)], dtype=np.float64)
+            sd = float(np.dot(pe - loc_np, rn))
+            if sd > ref_margin:
+                if is_forefoot_v or z_check <= z_clamp_full:
+                    w_f = 1.0
+                else:
+                    t_f = float(np.clip((z_check - z_clamp_full) / max(z_clamp_hi - z_clamp_full, 0.015), 0.0, 1.0))
+                    w_f = 1.0 - (t_f * t_f * (3.0 - 2.0 * t_f))
+                if w_f > 1e-4:
+                    target = loc_np + rn * ref_margin
+                    tuck_sm[vi] += w_f * (target - pe)
+                    n_ref_clamped += 1
+    elif is_closed_boot:
+        for vi in idx_side:
+            p = pts[vi]
+            if p[2] >= boot_top_z - 0.022:
+                continue
+            if p[1] + tuck_sm[vi, 1] > y_shoe_front_max - 0.012:
+                tuck_sm[vi, 1] = (y_shoe_front_max - 0.012) - p[1]
+            px_eff = float(p[0] + tuck_sm[vi, 0])
+            py_eff = float(p[1] + tuck_sm[vi, 1])
+            pz_eff = float(p[2] + tuck_sm[vi, 2])
+            if py_eff <= y_ank_shoe + 0.015:
+                continue
+            dn_loc, _dnn, dn_fidx, _dnd = boot_bvh.ray_cast(
+                mathutils.Vector((px_eff, py_eff, boot_top_z + 0.03)),
+                mathutils.Vector((0.0, 0.0, -1.0)),
+                max((boot_top_z - boot_sole_z) + 0.06, 0.28),
+            )
+            if (
+                dn_loc is not None
+                and dn_fidx is not None
+                and float(boot_fn[dn_fidx, 2]) > 0.15
+                and float(dn_loc.z) >= boot_sole_z + 0.008
+                and (pz_eff - float(dn_loc.z)) <= 0.120
+            ):
+                max_allowed_z = float(dn_loc.z) - max(margin_shell, 0.0035)
+                if pz_eff > max_allowed_z:
+                    tuck_sm[vi, 2] = max_allowed_z - p[2]
+    if logs is not None and diag_tag is not None:
+        post_s = pts[idx_side] + tuck_sm[idx_side]
+        low_m = pts[idx_side, 2] < boot_top_z
+        pre_z_s = f"[{float(pts[idx_side[low_m], 2].min())*1000:.1f},{float(pts[idx_side[low_m], 2].max())*1000:.1f}]" if np.any(low_m) else "[]"
+        post_z_s = f"[{float(post_s[low_m, 2].min())*1000:.1f},{float(post_s[low_m, 2].max())*1000:.1f}]" if np.any(low_m) else "[]"
+        ref_s = (
+            f" ref_z=[{float(ref_sv[:, 2].min())*1000:.1f},{float(ref_sv[:, 2].max())*1000:.1f}]mm"
+            if ref_sv is not None and len(ref_sv) > 0
+            else ""
+        )
+        logs.append(
+            f"{diag_tag}: boot_z=[{boot_sole_z*1000:.1f},{boot_top_z*1000:.1f}]mm{ref_s} "
+            f"A_z={float(params['A_cur'][2])*1000:.1f}mm pre_z={pre_z_s}mm post_z={post_z_s}mm ref_clamped={n_ref_clamped}"
+        )
+    return tuck_sm
+
+
+def _pose_leg_cover_unit_into_boots(
+    g_obj: bpy.types.Object,
+    g_world: np.ndarray,
+    g_faces: np.ndarray,
+    g_mask: np.ndarray,
+    side_params: dict[bool, dict[str, Any]],
+    logs: list[str] | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Pose a leg-covering garment (tights/stockings) with the exact same per-side foot pose field
+    as the native bare feet, then contain any vertices below the boot collar cleanly inside `boot_bvh`.
+    """
+    v_new = g_world.astype(np.float64).copy()
+    moved = False
+
+    for is_left, params in side_params.items():
+        s_pref = str(params["s_pref"])
+        side_sel = ((v_new[:, 0] < 0.0) if is_left else (v_new[:, 0] >= 0.0)) & g_mask
+        idx_side = np.nonzero(side_sel)[0]
+        if len(idx_side) == 0:
+            continue
+
+        w_foot_all = _vg_weights_for_obj(g_obj, {f"{s_pref}_foot"})
+        w_ball_all = _vg_weights_for_obj(g_obj, {f"{s_pref}_ball", f"{s_pref}_toe"})
+        wf_s = np.clip(w_foot_all[idx_side] + w_ball_all[idx_side], 0.0, 1.0)
+        wb_s = np.clip(w_ball_all[idx_side], 0.0, 1.0)
+        if float(wf_s.max()) < 0.05:
+            # Geometric fallback if garment did not inherit foot vertex groups
+            z_s = v_new[idx_side, 2]
+            y_s = v_new[idx_side, 1]
+            wf_s = 1.0 - _smoothstep01((z_s - (float(params["boot_sole_z"]) + 0.085)) / 0.065)
+            wb_s = wf_s * _smoothstep01((y_s - float(params["B_cur"][1]) + 0.015) / 0.030)
+
+        p_side = v_new[idx_side].copy()
+        v_new[idx_side] = _eval_foot_pose_field(p_side, wf_s, wb_s, params)
+
+        foot_mask_full = np.zeros(len(v_new), dtype=bool)
+        foot_mask_full[idx_side] = wf_s > 0.20
+        is_closed_boot = bool(params["is_closed_boot"])
+        tuck_sm = _contain_side_mesh_inside_boot(
+            v_new,
+            g_faces,
+            idx_side,
+            foot_mask_full,
+            params,
+            margin_shell=0.0030 if is_closed_boot else 0.0018,
+            probe_out=0.025,
+            probe_in=0.045 if is_closed_boot else 0.015,
+            cover_bvh=None,
+            cover_fn=None,
+            ref_margin=0.0005,
+            logs=logs,
+            diag_tag=f"tights-fit[{s_pref}]",
+        )
+        v_new[idx_side] += tuck_sm[idx_side]
+        moved = True
+
+    return v_new, moved
+
+
+def _pose_hd2_bare_feet_into_boots(
+    obj: bpy.types.Object,
+    boot_verts: np.ndarray,
+    boot_faces: np.ndarray,
+    ref_foot_verts: np.ndarray | None,
+    ref_foot_faces: np.ndarray | None,
+    leg_cover_verts: np.ndarray | None = None,
+    leg_cover_faces: np.ndarray | None = None,
+    side_params: dict[bool, dict[str, Any]] | None = None,
+) -> int:
+    """Pose & conform an HD2 base mod's bare feet (`l_foot/l_ball/l_toe`, `r_foot/r_ball/r_toe`)
+    into high-heel arched boots WITHOUT deleting any foot triangles — keeping peep-toes, open heels,
+    and open cross-laces naturally populated with the character's seamless native skin & toenails!
+    """
+    mw = obj.matrix_world
+    mw_inv = mw.inverted()
+    rot_inv = mw.to_3x3().inverted().normalized()
+    mesh = obj.data
+    n_v = len(mesh.vertices)
+    if n_v == 0:
+        return 0
+
+    if side_params is None:
+        side_params = _compute_side_foot_pose_params(obj, boot_verts, boot_faces, ref_foot_verts, ref_foot_faces)
+    if not side_params:
+        return 0
+
+    pts = np.array([list(mw @ v.co) for v in mesh.vertices], dtype=np.float64)
+    tris = np.array([list(p.vertices) for p in mesh.polygons if len(p.vertices) == 3], dtype=np.int32)
+    deformed_count = 0
+
+    for is_left, params in side_params.items():
+        s_pref = str(params["s_pref"])
+        side_v_mask = (pts[:, 0] < 0.0) if is_left else (pts[:, 0] >= 0.0)
+        if int(np.count_nonzero(side_v_mask & (pts[:, 2] < 0.25))) < 30:
+            continue
+
+        w_foot = _vg_weights_for_obj(obj, {f"{s_pref}_foot"})
+        w_ball = _vg_weights_for_obj(obj, {f"{s_pref}_ball", f"{s_pref}_toe"})
+        w_all_foot = np.clip(w_foot + w_ball, 0.0, 1.0)
+        foot_mask = side_v_mask & (w_all_foot > 0.20)
+        if int(np.count_nonzero(foot_mask)) < 20:
+            continue
+
+        idx_side = np.nonzero(side_v_mask)[0]
+        p_side = pts[idx_side].copy()
+        wf_s = w_all_foot[idx_side]
+        wb_s = np.clip(w_ball[idx_side], 0.0, 1.0)
+        pts[idx_side] = _eval_foot_pose_field(p_side, wf_s, wb_s, params)
+
+        ref_bvh = params["ref_bvh"]
+        ref_sv = params["ref_sv"]
+        ref_rf = params["ref_rf"]
+        ref_sn = params["ref_sn"]
+        is_closed_boot = bool(params["is_closed_boot"])
+
+        # Gentle shoe-last conform on heel/arch (and toes when inside a closed toe box; peep-toe toes stay untouched!).
+        # For closed boots, cap Z at `boot_sole_z + 0.125 m` so `feetShape` never pulls bare shin through a front V-collar.
+        boot_sole_z = float(params["boot_sole_z"])
         if ref_bvh is not None and ref_sv is not None and ref_rf is not None and ref_sn is not None:
+            cur_nrms = _compute_smooth_vertex_normals(pts.astype(np.float32), tris).astype(np.float64)
             last_disp = np.zeros_like(pts)
+            z_ref_max = boot_sole_z + (0.125 if is_closed_boot else 0.20)
             for vi in idx_side:
-                if pts[vi, 2] > 0.20 or w_ball[vi] > 0.35:
-                    # Do NOT squish individual toes/toenails onto merged `feetShape` toe block!
+                if pts[vi, 2] > z_ref_max:
+                    continue
+                if (not is_closed_boot) and w_ball[vi] > 0.35:
+                    # Do NOT squish individual exposed toes/toenails onto merged `feetShape` toe block!
                     continue
                 pv = mathutils.Vector((float(pts[vi, 0]), float(pts[vi, 1]), float(pts[vi, 2])))
-                n_loc, _nn, n_idx, n_dist = ref_bvh.find_nearest(pv, 0.025)
+                n_loc, _nn, n_idx, _nd = ref_bvh.find_nearest(pv, 0.025)
                 if n_loc is not None and n_idx is not None:
                     rt = ref_rf[n_idx]
                     rn = _barycentric_normal(n_loc, ref_sv[rt[0]], ref_sv[rt[1]], ref_sv[rt[2]], ref_sn[rt[0]], ref_sn[rt[1]], ref_sn[rt[2]]).astype(np.float64)
                     if float(np.dot(rn, cur_nrms[vi])) > 0.35:
                         dv = np.array([n_loc.x - pts[vi, 0], n_loc.y - pts[vi, 1], n_loc.z - pts[vi, 2]], dtype=np.float64)
-                        last_disp[vi] = 0.45 * float(np.dot(dv, rn)) * rn
+                        gain = 0.55 if (is_closed_boot and w_ball[vi] > 0.35) else 0.45
+                        last_disp[vi] = gain * float(np.dot(dv, rn)) * rn
             last_disp = _laplacian_smooth_welded(pts.astype(np.float32), tris, last_disp.astype(np.float32), iterations=4, alpha=0.45).astype(np.float64)
             pts[idx_side] += last_disp[idx_side]
-            cur_nrms = _compute_smooth_vertex_normals(pts.astype(np.float32), tris).astype(np.float64)
 
-        # Precompute per-Y shoe underside floor profile (sole + elevated high-heel arch!) for ref_sv is None
-        y_floor_grid: np.ndarray | None = None
-        z_floor_grid: np.ndarray | None = None
-        y_rear_shoe = float(np.percentile(b_low_pts[:, 1], 1))
-        if ref_sv is None:
-            y_floor_grid = np.linspace(y_rear_shoe - 0.02, float(b_low_pts[:, 1].max()) + 0.02, 48)
-            z_floor_grid = np.full(len(y_floor_grid), boot_sole_z + 0.008, dtype=np.float64)
-            for gi, yg in enumerate(y_floor_grid):
-                # Find highest underside shoe surface across central X at this Y (ignores thin stiletto tip)
-                hits_z: list[float] = []
-                for dx_p in (-0.018, -0.008, 0.0, 0.008, 0.018):
-                    h_loc, _hn, h_fidx, _hd = boot_bvh.ray_cast(
-                        mathutils.Vector((shoe_cx + dx_p, float(yg), boot_sole_z - 0.05)),
-                        mathutils.Vector((0.0, 0.0, 1.0)),
-                        0.26,
-                    )
-                    if h_loc is not None and h_fidx is not None and float(boot_fn[h_fidx, 2]) < -0.15:
-                        hits_z.append(float(h_loc.z))
-                if hits_z:
-                    # Use 75th percentile so the narrow central stiletto post doesn't drag the heel seat down
-                    z_floor_grid[gi] = max(boot_sole_z + 0.008, float(np.percentile(hits_z, 75)) + 0.006)
-            # Monotonic smoothing across heel cup so rear-most heel never drops below arch peak
-            arch_peak_idx = int(np.argmax(z_floor_grid))
-            if arch_peak_idx > 0 and z_floor_grid[arch_peak_idx] > boot_sole_z + 0.035:
-                for gi in range(0, arch_peak_idx):
-                    z_floor_grid[gi] = max(z_floor_grid[gi], z_floor_grid[arch_peak_idx])
-
-        # Optional leg-covering garment BVH (e.g., stockings/tights below knee) on this leg side
+        # Build post-pose leg-covering garment BVH on this side so base skin stays cleanly inside tights/stockings
         cover_bvh: BVHTree | None = None
         cover_fn: np.ndarray | None = None
         if leg_cover_verts is not None and leg_cover_faces is not None and len(leg_cover_verts) > 10:
@@ -1361,118 +2273,49 @@ def _pose_hd2_bare_feet_into_boots(
                 cfn_len = np.linalg.norm(cfn_raw, axis=1, keepdims=True)
                 cover_fn = np.where(cfn_len > 1e-12, cfn_raw / np.maximum(cfn_len, 1e-12), 0.0)
 
-        # Solid-leather containment: tuck ONLY vertices covered by actual boot/stocking polygons, leaving
-        # open peep-toe, open slingback heel, and uncovered cross-lace cutouts 100% visible!
-        probe_out = 0.018
-        probe_in = 0.045 if ref_sv is None else 0.004
-        margin_shell = 0.0040 if ref_sv is None else 0.0020
-        cover_top_z = max(boot_top_z + 0.005, 0.45) if (ref_sv is None and cover_bvh is not None) else (boot_top_z + 0.005)
-        tuck = np.zeros_like(pts)
-        for vi in idx_side:
-            p = pts[vi]
-            if p[2] > cover_top_z:
-                continue
-            nv = cur_nrms[vi]
-            p_vec = mathutils.Vector((float(p[0]), float(p[1]), float(p[2])))
-            n_vec = mathutils.Vector((float(nv[0]), float(nv[1]), float(nv[2])))
-            # Probe from outside skin inward along -nv; s_out = hit_dist - probe_out (> 0 => skin pokes outside).
-            if p[2] <= boot_top_z + 0.005:
-                hit_loc, _hn, hit_fidx, hit_dist = boot_bvh.ray_cast(
-                    p_vec + n_vec * probe_out,
-                    -n_vec,
-                    probe_out + probe_in,
-                )
-                if hit_loc is not None and hit_fidx is not None:
-                    bf_n = boot_fn[hit_fidx]
-                    if float(np.dot(bf_n, nv)) > 0.25:
-                        s_out = float(hit_dist) - probe_out
-                        if s_out > -(margin_shell - 0.0005):
-                            tuck[vi] = -nv * (s_out + margin_shell)
-
-            # Closed-boot radial foot-cavity guard (no `feetShape`): catches toe-tip / pinky / medial edges
-            # that glance past single-normal probes near pointed toe caps or side seams.
-            if ref_sv is None and (foot_mask[vi] or p[2] < 0.105) and p[2] < 0.125:
-                p_cur = p + tuck[vi]
-                z_arch_here = (
-                    float(np.interp(p_cur[1], y_floor_grid, z_floor_grid))
-                    if (y_floor_grid is not None and z_floor_grid is not None)
-                    else (boot_sole_z + 0.030)
-                )
-                center_pt = mathutils.Vector((
-                    x_ank_shoe,
-                    float(np.clip(p_cur[1], y_rear_shoe + 0.035, max(y_rear_shoe + 0.045, y_shoe_front_max - 0.045))),
-                    float(np.clip(max(p_cur[2], z_arch_here + 0.015), z_arch_here + 0.012, z_arch_here + 0.042)),
-                ))
-                p_cur_v = mathutils.Vector((float(p_cur[0]), float(p_cur[1]), float(p_cur[2])))
-                d_vec = p_cur_v - center_pt
-                d_len = float(d_vec.length)
-                if d_len > 0.008:
-                    d_dir = d_vec / d_len
-                    rad_out = 0.045
-                    r_loc, _rn, r_fidx, r_dist = boot_bvh.ray_cast(
-                        p_cur_v + d_dir * rad_out,
-                        -d_dir,
-                        rad_out + max(d_len - 0.005, 0.015),
-                    )
-                    if r_loc is not None and r_fidx is not None:
-                        d_np = np.array([d_dir.x, d_dir.y, d_dir.z], dtype=np.float64)
-                        if float(np.dot(boot_fn[r_fidx], d_np)) > 0.15:
-                            r_out = float(r_dist) - rad_out
-                            if r_out > -0.0040:
-                                tuck[vi] -= d_np * (r_out + 0.0045)
-
-            # Covered lower-leg garment guard (e.g. Stocking_1 across open boot V-cutouts on closed boots)
-            if ref_sv is None and cover_bvh is not None and cover_fn is not None and p[2] >= 0.09:
-                p_cur = p + tuck[vi]
-                p_cur_v = mathutils.Vector((float(p_cur[0]), float(p_cur[1]), float(p_cur[2])))
-                c_loc, _cn, c_fidx, c_dist = cover_bvh.ray_cast(
-                    p_cur_v + n_vec * probe_out,
-                    -n_vec,
-                    probe_out + 0.035,
-                )
-                if c_loc is not None and c_fidx is not None:
-                    if float(np.dot(cover_fn[c_fidx], nv)) > 0.25:
-                        c_out = float(c_dist) - probe_out
-                        if c_out > -0.0020:
-                            tuck[vi] -= nv * (c_out + 0.0025)
-
-            # Rear-heel wall guard for closed boots without `feetShape` (prevents heel poking behind shoe!)
-            if ref_sv is None and p[2] < 0.16 and (p[1] + tuck[vi, 1]) < y_rear_shoe + 0.006:
-                rh_loc, _rhn, rh_fidx, _rhd = boot_bvh.ray_cast(
-                    mathutils.Vector((float(p[0] + tuck[vi, 0]), y_rear_shoe - 0.05, float(max(p[2] + tuck[vi, 2], boot_sole_z + 0.03)))),
-                    mathutils.Vector((0.0, 1.0, 0.0)),
-                    0.14,
-                )
-                if rh_loc is not None and rh_fidx is not None and float(boot_fn[rh_fidx, 1]) < -0.25:
-                    min_y_heel = float(rh_loc.y) + 0.005
-                    if (p[1] + tuck[vi, 1]) < min_y_heel:
-                        tuck[vi, 1] = min_y_heel - p[1]
-
-            # Exact floor + high-heel arch guard so bottom of foot NEVER pokes below sole or arch!
-            min_allowed_z = boot_sole_z + (0.008 if ref_sv is None else 0.0045)
-            if ref_sv is None and y_floor_grid is not None and z_floor_grid is not None and p[2] < 0.16:
-                # 1) Interpolated shoe underside/arch floor at vertex Y
-                py_eff = float(p[1] + tuck[vi, 1])
-                z_arch_lim = float(np.interp(py_eff, y_floor_grid, z_floor_grid))
-                min_allowed_z = max(min_allowed_z, z_arch_lim)
-                # 2) Direct upward raycast right beneath this vertex's exact (x, y)
-                up_loc, _upn, up_fidx, _upd = boot_bvh.ray_cast(
-                    mathutils.Vector((float(p[0] + tuck[vi, 0]), py_eff, boot_sole_z - 0.05)),
-                    mathutils.Vector((0.0, 0.0, 1.0)),
-                    0.26,
-                )
-                if up_loc is not None and up_fidx is not None and float(boot_fn[up_fidx, 2]) < -0.20:
-                    min_allowed_z = max(min_allowed_z, float(up_loc.z) + 0.006)
-            if p[2] + tuck[vi, 2] < min_allowed_z:
-                tuck[vi, 2] = min_allowed_z - p[2]
-
-        tuck_sm = _laplacian_smooth_welded(pts.astype(np.float32), tris, tuck.astype(np.float32), iterations=2, alpha=0.30).astype(np.float64)
-        # Keep raw inward tuck wherever smoothing reduced needed inward containment or floor lift
-        need_more = np.linalg.norm(tuck_sm, axis=1) < np.linalg.norm(tuck, axis=1)
-        tuck_sm[need_more] = tuck[need_more]
-        need_up = tuck_sm[:, 2] < tuck[:, 2]
-        tuck_sm[need_up, 2] = tuck[need_up, 2]
+        tuck_sm = _contain_side_mesh_inside_boot(
+            pts,
+            tris,
+            idx_side,
+            foot_mask,
+            params,
+            margin_shell=0.0045 if is_closed_boot else 0.0020,
+            probe_out=0.025,
+            probe_in=0.045 if is_closed_boot else 0.012,
+            cover_bvh=cover_bvh,
+            cover_fn=cover_fn,
+            cover_margin=0.0030,
+            ref_margin=-0.0020,
+        )
         pts[idx_side] += tuck_sm[idx_side]
+
+        # Post-smooth tights/stockings containment verification pass: catch any remaining bare-skin sliver
+        # around the ankle / front V-collar that smoothed out past the tights surface.
+        if cover_bvh is not None and cover_fn is not None:
+            post_nrms = _compute_smooth_vertex_normals(pts.astype(np.float32), tris).astype(np.float64)
+            cov_fix = np.zeros_like(pts)
+            n_cov_fix = 0
+            for vi in idx_side:
+                pz = float(pts[vi, 2])
+                if pz < boot_sole_z + 0.08 or pz > boot_sole_z + 0.44:
+                    continue
+                nv = post_nrms[vi]
+                p_v = mathutils.Vector((float(pts[vi, 0]), float(pts[vi, 1]), pz))
+                n_v_vec = mathutils.Vector((float(nv[0]), float(nv[1]), float(nv[2])))
+                c_loc, _cn, c_fidx, c_dist = cover_bvh.ray_cast(p_v + n_v_vec * 0.025, -n_v_vec, 0.067)
+                if c_loc is not None and c_fidx is not None and float(np.dot(cover_fn[c_fidx], nv)) > 0.20:
+                    c_out = float(c_dist) - 0.025
+                    if c_out > -0.0026:
+                        cov_fix[vi] = -nv * (c_out + 0.0032)
+                        n_cov_fix += 1
+            if n_cov_fix > 0:
+                cov_fix_sm = _laplacian_smooth_welded(
+                    pts.astype(np.float32), tris, cov_fix.astype(np.float32), iterations=1, alpha=0.25,
+                ).astype(np.float64)
+                keep_raw = np.linalg.norm(cov_fix_sm, axis=1) < np.linalg.norm(cov_fix, axis=1)
+                cov_fix_sm[keep_raw] = cov_fix[keep_raw]
+                pts[idx_side] += cov_fix_sm[idx_side]
+
         deformed_count += int(np.count_nonzero(foot_mask))
 
     # Write deformed vertices & updated smooth normals back to Blender MESH in local object space
@@ -1801,7 +2644,7 @@ def main() -> None:
     fitted_leg_cover_v_list: list[np.ndarray] = []
     fitted_leg_cover_f_list: list[np.ndarray] = []
     fitted_leg_cover_v_off = 0
-    leg_cover_units: list[tuple[int, object, object, np.ndarray, np.ndarray, np.ndarray]] = []
+    leg_cover_units: list[tuple[int, object, object, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, str]] = []
     trimmed_leg_faces_total = 0
 
     # 4. Fit, weight-transfer, and serialize each Skyrim outfit group into spare HD2 Unit slots!
@@ -1840,6 +2683,7 @@ def main() -> None:
             verts, aligned_ref_foot_v = _align_boot_coaxially_to_hd2_legs(
                 verts, raw_ref_foot_v, hd2_verts, hd2_regs,
                 boot_vert_mask=is_boot_v,
+                logs=heel_follow_logs,
             )
 
         # Fit outfit geometry onto extracted HD2 base body
@@ -1869,6 +2713,7 @@ def main() -> None:
             breast_attach_out_deg=breast_attach_out_deg,
             breast_attach_down_deg=breast_attach_down_deg,
             breast_attach_protrusion_mm=breast_attach_protrusion_mm,
+            logs=heel_follow_logs,
         )
         # Pull the outfit's embedded bare hands out of the exported Unit: the base body already
         # supplies the hands (see `body_cull.is_hand_skin_shape`), and exporting this copy put two
@@ -2026,12 +2871,13 @@ def main() -> None:
 
             # Preserve exact Skyrim anatomical bone attachment on head-bound accessories (masks/ears/tubes),
             # free-hanging front jacket straps/tapes (chest, NOT thighs!), rigid breast devices (chest, NOT spine/shoulder!),
-            # and tails / pelvic attachments (hips, NOT thighs/sockets)!
+            # tails / pelvic attachments (hips, NOT thighs/sockets!), and back/pelvis wings (hips/chest, NOT elbows/arms!).
             rigid_head_vis = np.flatnonzero(head_w >= 0.85).tolist()
             blend_head_vis = np.flatnonzero((head_w > 0.05) & (head_w < 0.85)).tolist()
             tape_vis = np.flatnonzero(((phys_tag == 3) | (phys_tag == 6)) & (head_w <= 0.05)).tolist()
             tail_vis = np.flatnonzero(((phys_tag == 4) | (phys_tag == 7)) & (head_w <= 0.05)).tolist()
-            override_all_vis = rigid_head_vis + blend_head_vis + tape_vis + tail_vis
+            wing_vis = np.flatnonzero((phys_tag == 8) & (head_w <= 0.05)).tolist()
+            override_all_vis = rigid_head_vis + blend_head_vis + tape_vis + tail_vis + wing_vis
             if override_all_vis:
                 for vg in out_obj.vertex_groups:
                     vg.remove(override_all_vis)
@@ -2055,6 +2901,9 @@ def main() -> None:
                     _ensure_vg("chest").add(tape_vis, 1.0, 'REPLACE')
                 if tail_vis:
                     _ensure_vg("hips").add(tail_vis, 1.0, 'REPLACE')
+                if wing_vis:
+                    wing_bone = "hips" if float(np.median(fitted_v[wing_vis, 2])) < 1.15 else "chest"
+                    _ensure_vg(wing_bone).add(wing_vis, 1.0, 'REPLACE')
 
             # Normalize and clamp to 4 bone influences per vertex
             bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
@@ -2109,11 +2958,20 @@ def main() -> None:
             }
 
             if has_leg_cover and bool(np.any(follow_v_m)):
-                # Keep alive: the foot pose displaces the native shin afterwards, and this garment must ride
-                # along or the calf/instep step appears at the boot collar.
-                leg_cover_units.append(
-                    (target_uid, out_obj, dest_ent, mw_inv_np.copy(), fitted_v.copy(), follow_v_m.copy())
-                )
+                # Keep alive: Step 5 poses both the leg-cover garment and the native bare feet with the
+                # exact same per-side dual-hinge + ankle field so tights stay inside the boot and welded to the shin.
+                leg_cover_units.append((
+                    target_uid,
+                    out_obj,
+                    dest_ent,
+                    mw_inv_np.copy(),
+                    rot_inv_np.copy(),
+                    fitted_v.copy(),
+                    faces.copy(),
+                    follow_v_m.copy(),
+                    len(fitted_preview_parts) - 1,
+                    g_name,
+                ))
             else:
                 bpy.data.objects.remove(out_obj, do_unlink=True)
 
@@ -2129,14 +2987,130 @@ def main() -> None:
             "targets": [t["unit_id"] for t in grp["targets"]],
         })
 
-    # 5. Pose & conform base mod's native bare feet into high-heel/cutout boots WITHOUT deleting foot triangles!
+    # 5. Pose & conform leg-covering garments + base mod's native bare feet into high-heel/cutout boots
+    #    WITHOUT deleting foot triangles!
     fitted_boot_v_all = np.vstack(fitted_boot_v_list) if fitted_boot_v_list else None
     fitted_boot_f_all = np.vstack(fitted_boot_f_list) if fitted_boot_f_list else None
     fitted_leg_cover_v_all = np.vstack(fitted_leg_cover_v_list) if fitted_leg_cover_v_list else None
     fitted_leg_cover_f_all = np.vstack(fitted_leg_cover_f_list) if fitted_leg_cover_f_list else None
     if has_boots and job.get("trim_feet_for_boots", True) and fitted_boot_v_all is not None and fitted_boot_f_all is not None:
         foot_uids = [int(x, 16) if isinstance(x, str) else int(x) for x in job.get("foot_bearing_unit_ids", [])]
-        calf_records: list[tuple[float, np.ndarray, float, float]] = []
+
+        # Compute canonical per-side foot pose parameters ONCE per side from the primary foot-bearing
+        # base unit(s) (preferring `extract_uids`). Supports both shared L+R body units (e.g. DarkDreamDesire)
+        # and split per-leg units while still avoiding Slim+Stocky duplicates!
+        primary_foot_objs: list[Any] = []
+        ordered_foot_uids = [u for u in foot_uids if u in extract_uids] + [u for u in foot_uids if u not in extract_uids]
+        side_params: dict[bool, dict[str, Any]] = {}
+        for f_uid in ordered_foot_uids:
+            objs = loaded_objs_by_uid.get(f_uid, [])
+            if not objs:
+                continue
+            cand = _compute_side_foot_pose_params(
+                objs[0],
+                fitted_boot_v_all,
+                fitted_boot_f_all,
+                aligned_ref_foot_v,
+                raw_ref_foot_f,
+                logs=heel_follow_logs,
+            )
+            added_any = False
+            for s_key, s_val in cand.items():
+                if s_key not in side_params:
+                    side_params[s_key] = s_val
+                    added_any = True
+            if added_any:
+                primary_foot_objs.append(objs[0])
+            if True in side_params and False in side_params:
+                break
+
+        # Step 5A: Pose & boot-contain leg-covering garments (tights/stockings) FIRST so Step 5B can
+        # contain the native base skin cleanly inside the POST-POSE tights as well as the boot shell!
+        reposed_cov_v_list: list[np.ndarray] = []
+        reposed_cov_f_list: list[np.ndarray] = []
+        reposed_cov_v_off = 0
+        seen_preview_idxs: set[int] = set()
+        if side_params and leg_cover_units:
+            opts_follow = settings.get_settings_dict()
+            opts_follow["AutoLods"] = True
+            moved_units_count = 0
+            for (
+                t_uid,
+                g_obj,
+                g_ent,
+                g_mw_inv,
+                g_rot_inv,
+                g_world,
+                g_faces,
+                g_mask,
+                g_prev_idx,
+                g_prev_name,
+            ) in leg_cover_units:
+                v_new, moved = _pose_leg_cover_unit_into_boots(
+                    g_obj,
+                    g_world,
+                    g_faces,
+                    g_mask,
+                    side_params,
+                    logs=heel_follow_logs if (g_prev_idx not in seen_preview_idxs) else None,
+                )
+                if not moved:
+                    bpy.data.objects.remove(g_obj, do_unlink=True)
+                    continue
+                moved_units_count += 1
+                v_new_32 = v_new.astype(np.float32)
+                new_nrms_w = _compute_smooth_vertex_normals(v_new_32, g_faces)
+                loc_new = (v_new @ g_mw_inv[:3, :3].T + g_mw_inv[:3, 3]).astype(np.float32)
+                loc_nrms_64 = new_nrms_w.astype(np.float64) @ g_rot_inv.T
+                ln_n = np.linalg.norm(loc_nrms_64, axis=1, keepdims=True)
+                loc_nrms = np.where(ln_n > 1e-9, loc_nrms_64 / np.maximum(ln_n, 1e-9), 0.0).astype(np.float32)
+
+                g_obj.data.vertices.foreach_set("co", np.ascontiguousarray(loc_new).ravel())
+                g_obj.data.update()
+                g_obj.data.shade_smooth()
+                g_obj.data.normals_split_custom_set_from_vertices(loc_nrms.tolist())
+
+                bpy.ops.object.select_all(action='DESELECT')
+                g_obj.select_set(True)
+                bpy.context.view_layer.objects.active = g_obj
+                model = sdk.GetObjectsMeshData(sdk.Global_TocManager, sdk.Global_BoneNames)
+                for m_idx, m_data in model[str(t_uid)].items():
+                    g_ent.LoadedData.RawMeshes[m_idx] = m_data
+                g_ent.Save(BlenderOpts=opts_follow)
+                follow_toc = _update_unit_culling_bounds(bytes(g_ent.TocData), loc_new, margin=0.45)
+                hex_id = f"0x{t_uid:016x}"
+                (out_unit_dir / f"{hex_id}.toc.bin").write_bytes(follow_toc)
+                (out_unit_dir / f"{hex_id}.gpu.bin").write_bytes(bytes(g_ent.GpuData))
+                if hex_id in modified_units:
+                    modified_units[hex_id]["role"] = f"heel_follow:{modified_units[hex_id]['role']}"
+
+                if g_prev_idx not in seen_preview_idxs:
+                    seen_preview_idxs.add(g_prev_idx)
+                    if 0 <= g_prev_idx < len(fitted_preview_parts):
+                        fitted_preview_parts[g_prev_idx] = (g_prev_name, v_new_32.copy(), g_faces)
+                    cov_f_m = g_mask[g_faces[:, 0]] & g_mask[g_faces[:, 1]] & g_mask[g_faces[:, 2]]
+                    if np.any(cov_f_m):
+                        reposed_cov_v_list.append(v_new_32.copy())
+                        reposed_cov_f_list.append(g_faces[cov_f_m].copy() + reposed_cov_v_off)
+                        reposed_cov_v_off += len(v_new_32)
+
+                bpy.data.objects.remove(g_obj, do_unlink=True)
+            if moved_units_count > 0:
+                heel_follow_logs.append(
+                    f"heel-follow: posed & boot-contained {moved_units_count} leg-cover unit(s) with unified per-side foot field"
+                )
+        else:
+            for _item in leg_cover_units:
+                bpy.data.objects.remove(_item[1], do_unlink=True)
+
+        active_leg_cover_v = np.vstack(reposed_cov_v_list) if reposed_cov_v_list else fitted_leg_cover_v_all
+        active_leg_cover_f = np.vstack(reposed_cov_f_list) if reposed_cov_f_list else fitted_leg_cover_f_all
+
+        # Step 5B: Pose & contain all foot-bearing base body units using the exact same `side_params`
+        # and the POST-POSE leg-cover BVH.
+        primary_skin_v_list: list[np.ndarray] = []
+        primary_skin_f_list: list[np.ndarray] = []
+        primary_skin_v_off = 0
         for f_uid in foot_uids:
             objs = loaded_objs_by_uid.get(f_uid, [])
             if not objs:
@@ -2149,9 +3123,9 @@ def main() -> None:
                 boot_faces=fitted_boot_f_all,
                 ref_foot_verts=aligned_ref_foot_v,
                 ref_foot_faces=raw_ref_foot_f,
-                leg_cover_verts=fitted_leg_cover_v_all,
-                leg_cover_faces=fitted_leg_cover_f_all,
-                calf_records=calf_records,
+                leg_cover_verts=active_leg_cover_v,
+                leg_cover_faces=active_leg_cover_f,
+                side_params=side_params if side_params else None,
             )
             if n_def > 0:
                 ent = unit_dict[f_uid]
@@ -2179,53 +3153,92 @@ def main() -> None:
                     pts_after = np.array([list(mw @ v.co) for v in obj.data.vertices], dtype=np.float32)
                     tris_after = np.array([list(p.vertices) for p in obj.data.polygons if len(p.vertices) == 3], dtype=np.int32)
                     trimmed_body_preview[f_uid] = (pts_after, tris_after)
+                    if obj in primary_foot_objs or not primary_foot_objs:
+                        primary_skin_v_list.append(pts_after)
+                        primary_skin_f_list.append(tris_after + primary_skin_v_off)
+                        primary_skin_v_off += len(pts_after)
 
-        # Ride the leg-covering garments (stockings/tights/legging) along with the re-posed shin. They were
-        # fitted AND saved before this pose, so without this the calf and the instep separate at the boot
-        # collar — the exact "instep not aligned with calf" step seen in previews.
-        if calf_records and leg_cover_units:
-            opts_follow = settings.get_settings_dict()
-            opts_follow["AutoLods"] = True
-            for t_uid, g_obj, g_ent, g_mw_inv, g_world, g_mask in leg_cover_units:
-                v_new = g_world.astype(np.float64).copy()
-                moved = False
-                for side_sign, delta, z_lo, z_hi in calf_records:
-                    sel = (np.sign(v_new[:, 0]) == side_sign) & g_mask
-                    if not np.any(sel):
-                        continue
-                    span = max(float(z_hi) - float(z_lo), 0.02)
-                    fade = 1.0 - _smoothstep01((v_new[sel, 2] - float(z_lo)) / span)
-                    # Below the ankle the native foot is placed by the shoe last, not by the calf field, so the
-                    # garment must NOT ride the calf there — it would be shoved out through the shoe's vamp.
-                    fade = fade * _smoothstep01((v_new[sel, 2] - 0.11) / 0.05)
-                    fade = np.clip(fade, 0.0, 1.0)
-                    if float(fade.max()) <= 0.0:
-                        continue
-                    v_new[sel] += fade[:, None] * np.asarray(delta, dtype=np.float64)
-                    moved = True
-                if not moved:
-                    bpy.data.objects.remove(g_obj, do_unlink=True)
-                    continue
-                loc_new = (v_new @ g_mw_inv[:3, :3].T + g_mw_inv[:3, 3]).astype(np.float32)
-                g_obj.data.vertices.foreach_set("co", loc_new.ravel())
-                g_obj.data.update()
-                bpy.ops.object.select_all(action='DESELECT')
-                g_obj.select_set(True)
-                bpy.context.view_layer.objects.active = g_obj
-                model = sdk.GetObjectsMeshData(sdk.Global_TocManager, sdk.Global_BoneNames)
-                for m_idx, m_data in model[str(t_uid)].items():
-                    g_ent.LoadedData.RawMeshes[m_idx] = m_data
-                g_ent.Save(BlenderOpts=opts_follow)
-                follow_toc = _update_unit_culling_bounds(bytes(g_ent.TocData), loc_new, margin=0.45)
-                hex_id = f"0x{t_uid:016x}"
-                (out_unit_dir / f"{hex_id}.toc.bin").write_bytes(follow_toc)
-                (out_unit_dir / f"{hex_id}.gpu.bin").write_bytes(bytes(g_ent.GpuData))
-                if hex_id in modified_units:
-                    modified_units[hex_id]["role"] = f"heel_follow:{modified_units[hex_id]['role']}"
-                bpy.data.objects.remove(g_obj, do_unlink=True)
-            heel_follow_logs.append(
-                f"heel-follow: displaced {len(leg_cover_units)} leg-cover unit(s) with the re-posed shin"
+        # Step 5C: Quantitative ankle alignment, skin-exposure, and boot-protrusion diagnostics
+        if side_params and primary_skin_v_list:
+            sk_v = np.vstack(primary_skin_v_list)
+            sk_f = np.vstack(primary_skin_f_list)
+            sk_n = _compute_smooth_vertex_normals(sk_v, sk_f)
+            if active_leg_cover_v is not None and active_leg_cover_f is not None and len(active_leg_cover_f) > 0:
+                cov_bvh_diag = BVHTree.FromPolygons(active_leg_cover_v.tolist(), active_leg_cover_f.tolist(), all_triangles=True)
+                cv0 = active_leg_cover_v[active_leg_cover_f[:, 0]]
+                cv1 = active_leg_cover_v[active_leg_cover_f[:, 1]]
+                cv2 = active_leg_cover_v[active_leg_cover_f[:, 2]]
+                cfn_r = np.cross(cv1 - cv0, cv2 - cv0)
+                cfn_l = np.linalg.norm(cfn_r, axis=1, keepdims=True)
+                cov_fn_diag = np.where(cfn_l > 1e-12, cfn_r / np.maximum(cfn_l, 1e-12), 0.0)
+
+                def _skin_outside_pct(z_lo_d: float, z_hi_d: float) -> float:
+                    sel_d = np.nonzero((sk_v[:, 2] >= z_lo_d) & (sk_v[:, 2] <= z_hi_d))[0]
+                    if len(sel_d) == 0:
+                        return 0.0
+                    n_out = 0
+                    for vi_d in sel_d:
+                        pv_d = mathutils.Vector((float(sk_v[vi_d, 0]), float(sk_v[vi_d, 1]), float(sk_v[vi_d, 2])))
+                        nv_d = mathutils.Vector((float(sk_n[vi_d, 0]), float(sk_n[vi_d, 1]), float(sk_n[vi_d, 2])))
+                        hl, _hn, hf, hd = cov_bvh_diag.ray_cast(pv_d + nv_d * 0.020, -nv_d, 0.055)
+                        if hl is not None and hf is not None:
+                            if float(np.dot(cov_fn_diag[hf], sk_n[vi_d])) > 0.25 and (float(hd) - 0.020) > 0.0005:
+                                n_out += 1
+                    return 100.0 * n_out / len(sel_d)
+
+                sk_ank = sk_v[(sk_v[:, 2] >= 0.16) & (sk_v[:, 2] <= 0.24)]
+                cov_ank = active_leg_cover_v[(active_leg_cover_v[:, 2] >= 0.16) & (active_leg_cover_v[:, 2] <= 0.24)]
+                dy_ank_mm = (
+                    (float(sk_ank[:, 1].mean()) - float(cov_ank[:, 1].mean())) * 1000.0
+                    if (len(sk_ank) > 5 and len(cov_ank) > 5)
+                    else 0.0
+                )
+                exp_hi = _skin_outside_pct(0.20, 0.42)
+                exp_lo = _skin_outside_pct(0.12, 0.24)
+                heel_follow_logs.append(
+                    f"diag-ankle: dY={dy_ank_mm:+.2f}mm skin_out(0.20..0.42)={exp_hi:.2f}% skin_out(0.12..0.24)={exp_lo:.2f}%"
+                )
+
+            # Check remaining sole roll & foot/tights protrusion outside boot shell
+            cov_n_diag = (
+                _compute_smooth_vertex_normals(active_leg_cover_v, active_leg_cover_f)
+                if (active_leg_cover_v is not None and active_leg_cover_f is not None and len(active_leg_cover_f) > 0)
+                else None
             )
+            for is_left_d, p_d in side_params.items():
+                b_side_m = (fitted_boot_v_all[:, 0] < 0.0) if is_left_d else (fitted_boot_v_all[:, 0] >= 0.0)
+                r_after = _estimate_forefoot_sole_roll_deg(fitted_boot_v_all[b_side_m])
+                b_bvh_d = p_d["boot_bvh"]
+                b_fn_d = p_d["boot_fn"]
+                b_top_d = float(p_d["boot_top_z"])
+                sk_s_idx = np.nonzero(((sk_v[:, 0] < 0.0) if is_left_d else (sk_v[:, 0] >= 0.0)) & (sk_v[:, 2] <= b_top_d - 0.010))[0]
+                n_boot_out = 0
+                for vi_d in sk_s_idx:
+                    pv_d = mathutils.Vector((float(sk_v[vi_d, 0]), float(sk_v[vi_d, 1]), float(sk_v[vi_d, 2])))
+                    nv_d = mathutils.Vector((float(sk_n[vi_d, 0]), float(sk_n[vi_d, 1]), float(sk_n[vi_d, 2])))
+                    hl, _hn, hf, hd = b_bvh_d.ray_cast(pv_d + nv_d * 0.020, -nv_d, 0.060)
+                    if hl is not None and hf is not None:
+                        if float(np.dot(b_fn_d[hf], sk_n[vi_d])) > 0.25 and (float(hd) - 0.020) > 0.0005:
+                            n_boot_out += 1
+                tights_str = ""
+                if active_leg_cover_v is not None and cov_n_diag is not None:
+                    cov_s_idx = np.nonzero(
+                        ((active_leg_cover_v[:, 0] < 0.0) if is_left_d else (active_leg_cover_v[:, 0] >= 0.0))
+                        & (active_leg_cover_v[:, 2] <= b_top_d - 0.010)
+                    )[0]
+                    n_cov_out = 0
+                    for vi_d in cov_s_idx:
+                        pv_d = mathutils.Vector((float(active_leg_cover_v[vi_d, 0]), float(active_leg_cover_v[vi_d, 1]), float(active_leg_cover_v[vi_d, 2])))
+                        nv_d = mathutils.Vector((float(cov_n_diag[vi_d, 0]), float(cov_n_diag[vi_d, 1]), float(cov_n_diag[vi_d, 2])))
+                        hl, _hn, hf, hd = b_bvh_d.ray_cast(pv_d + nv_d * 0.020, -nv_d, 0.060)
+                        if hl is not None and hf is not None:
+                            if float(np.dot(b_fn_d[hf], cov_n_diag[vi_d])) > 0.25 and (float(hd) - 0.020) > 0.0005:
+                                n_cov_out += 1
+                    tights_str = f" tights_out_boot={n_cov_out}/{len(cov_s_idx)}"
+                r_str = f"{r_after:+.2f}deg" if r_after is not None else "n/a"
+                heel_follow_logs.append(
+                    f"diag-boot[{p_d['s_pref']}]: sole_roll={r_str} skin_out_boot={n_boot_out}/{len(sk_s_idx)}{tights_str}"
+                )
 
     # Save combined world-space preview bundle (post-trim HD2 body + head + fitted Skyrim outfit)
     preview_body_v = []

@@ -300,8 +300,9 @@ def _parse_osp_outputs(mod_dir: Path) -> list[tuple[str, Path | None]]:
             if not out_path or not out_file:
                 continue
             # Skip male/1stperson sets if female equivalent exists
-            low_name = (sset.attrib.get("name", "") + " " + out_file).lower()
-            if "1stperson" in low_name or "firstperson" in low_name:
+            low_name = (sset.attrib.get("name", "") + " " + out_file + " " + out_path).lower()
+            out_path_norm = "\\" + out_path.replace("/", "\\").strip("\\").lower() + "\\"
+            if any(k in low_name for k in ("1stperson", "firstperson", "_m.nif")) or "\\male\\" in out_path_norm:
                 continue
             rel_stem = _norm_rel(f"{out_path}\\{out_file}")
             if not rel_stem.lower().startswith("meshes\\"):
@@ -348,13 +349,13 @@ def _apply_weight_variant(rel_path: str, weight: str) -> list[str]:
 
 
 def _is_ignored_nif(path: Path) -> bool:
-    s = str(path).lower()
-    name = path.name.lower()
+    s = str(path).replace("\\", "/").lower()
+    name = s.rsplit("/", 1)[-1]
     if "bodyslide" in s or "shapedata" in s:
         return True
-    if "\\gnd\\" in s or "/gnd/" in s or name.endswith("_gnd.nif") or name.endswith("_go.nif") or name.endswith("gnd.nif"):
+    if "/gnd/" in s or name.endswith("_gnd.nif") or name.endswith("_go.nif") or name.endswith("gnd.nif"):
         return True
-    if "1stperson" in s or "firstperson" in s or "\\male\\" in s or "/male/" in s:
+    if "1stperson" in s or "firstperson" in s or "/male/" in s:
         return True
     return False
 
@@ -463,7 +464,7 @@ class Mo2Vfs:
                 roots.append(p)
 
         # 1. Overwrite has highest priority in MO2 (where BodySlide writes built _1.nif!)
-        if self.mo2_root.is_dir():
+        if self.cfg.paths.mo2_root and self.mo2_root.is_dir():
             add_root(self.mo2_root / "overwrite")
 
         # 2. Target outfit mod (always high priority even if not currently enabled in MO2!)
@@ -500,6 +501,8 @@ class Mo2Vfs:
         self.search_roots = roots
 
     def _find_modlist(self) -> Path | None:
+        if not self.cfg.paths.mo2_root:
+            return None
         profiles_dir = self.mo2_root / "profiles"
         if not profiles_dir.is_dir():
             return None
@@ -558,13 +561,13 @@ class Mo2Vfs:
 
     def _resolve_dds_by_basename(self, fname_low: str, full_rel_low: str) -> Path | None:
         """Lazily index eye/head/common DDS filenames when exact folder moved between Skyrim mod packs."""
-        if not hasattr(self, "_dds_basename_cache"):
-            self._dds_basename_cache: dict[str, Path | None] = {}
-        if fname_low in self._dds_basename_cache:
-            return self._dds_basename_cache[fname_low]
-
         # Prioritize mods whose folder name hints at eyes/character/face/hair before full scan
         is_eye = "eye" in full_rel_low or "eye" in fname_low
+        cache_key = (fname_low, is_eye)
+        if not hasattr(self, "_dds_basename_cache"):
+            self._dds_basename_cache: dict[tuple[str, bool], Path | None] = {}
+        if cache_key in self._dds_basename_cache:
+            return self._dds_basename_cache[cache_key]
         best: Path | None = None
         # Search in priority roots that have a textures dir
         priority_roots = []
@@ -590,7 +593,7 @@ class Mo2Vfs:
             if best is not None:
                 break
 
-        self._dds_basename_cache[fname_low] = best
+        self._dds_basename_cache[cache_key] = best
         return best
 
     def resolve_from_bsa(
@@ -725,6 +728,9 @@ class Mo2Vfs:
             if explicit_abs:
                 for p in explicit_abs:
                     add_part(p.stem, p, "explicit")
+                if self.cfg.outfit.exclude_nifs:
+                    exc = [s.lower() for s in self.cfg.outfit.exclude_nifs]
+                    found = [f for f in found if not any(s in str(f.path).lower() or s in f.label.lower() for s in exc)]
                 return found
 
         # 1. ESP / ESL / ESM ARMA MOD3 discovery (resolves built _1.nif in overwrite or mod_dir!)
@@ -759,12 +765,13 @@ class Mo2Vfs:
             for p in sorted(all_nifs):
                 stem = p.stem
                 low = stem.lower()
+                folder_key = p.parent.as_posix().lower()
                 if low.endswith("_1"):
-                    by_base.setdefault(low[:-2], {})["1"] = p
+                    by_base.setdefault(f"{folder_key}/{low[:-2]}", {})["1"] = p
                 elif low.endswith("_0"):
-                    by_base.setdefault(low[:-2], {})["0"] = p
+                    by_base.setdefault(f"{folder_key}/{low[:-2]}", {})["0"] = p
                 else:
-                    by_base.setdefault(low, {})["single"] = p
+                    by_base.setdefault(f"{folder_key}/{low}", {})["single"] = p
             for _base, variants in by_base.items():
                 chosen = variants.get(w) or variants.get("single") or variants.get("1") or variants.get("0")
                 if chosen:
@@ -800,7 +807,9 @@ class Mo2Vfs:
 
 def discover_outfit_mods(cfg: ProjectConfig, filter_str: str = "") -> list[dict[str, Any]]:
     """Discover candidate Skyrim outfit mods in MO2/mods (mods containing SliderSets/*.osp or armor/outfit meshes)."""
-    mo2_root = Path(cfg.paths.mo2_root) if cfg.paths.mo2_root else Path()
+    if not cfg.paths.mo2_root:
+        return []
+    mo2_root = Path(cfg.paths.mo2_root)
     mods_dir = mo2_root / "mods"
     if not mods_dir.is_dir():
         return []
@@ -852,8 +861,8 @@ def discover_jslot_presets(cfg: ProjectConfig, filter_str: str = "") -> list[dic
         for p in sorted(repo_cfg.glob("*.jslot")):
             candidates.append(("configs", p))
 
-    mo2_root = Path(cfg.paths.mo2_root) if cfg.paths.mo2_root else Path()
-    if mo2_root.is_dir():
+    mo2_root = Path(cfg.paths.mo2_root) if cfg.paths.mo2_root else None
+    if mo2_root is not None and mo2_root.is_dir():
         ow_presets = mo2_root / "overwrite" / "SKSE" / "Plugins" / "CharGen" / "Presets"
         if ow_presets.is_dir():
             for p in sorted(ow_presets.glob("*.jslot")):

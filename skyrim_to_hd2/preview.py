@@ -733,6 +733,120 @@ def render_hd2_units_preview_sheet(
     return out
 
 
+def render_hd2_textured_preview_sheet(
+    sections: list[dict],
+    materials_by_id: dict[int, CompiledMaterial | None],
+    output_path: str | Path,
+    panel_size: int = 520,
+    title_prefix: str = "HD2 Colored",
+    flip_v: bool = False,
+) -> Path:
+    """Render a 2x2 colored preview of post-vpk2patch HD2 Units using real albedo textures.
+
+    ``sections`` items carry ``verts`` (HD2 world), ``tris``, ``uvs`` (per-vertex or None) and
+    ``mat_id``. Per-triangle colours are sampled from ``materials_by_id[mat_id].diffuse_rgba``
+    (same sampler as the textured Source preview); sections without a matching material fall
+    back to a flat palette colour. Output layout matches ``render_hd2_units_preview_sheet``:
+    Front | Back / Side | Upper Body & Hands.
+    """
+    palette = [
+        (225, 195, 175),
+        (135, 165, 225),
+        (210, 140, 170),
+        (150, 210, 165),
+        (225, 200, 130),
+        (170, 150, 220),
+        (140, 205, 215),
+    ]
+    all_v = []
+    all_t = []
+    all_c = []
+    v_off = 0
+    sec_idx = 0
+    for sec in sections:
+        v = np.asarray(sec.get("verts"), dtype=np.float64)
+        t = np.asarray(sec.get("tris"), dtype=np.int32)
+        uv = sec.get("uvs")
+        if v.size == 0 or t.size == 0:
+            continue
+        mat = materials_by_id.get(int(sec.get("mat_id") or 0))
+        if uv is not None and len(uv) == len(v):
+            uv_arr = np.asarray(uv, dtype=np.float64)
+            if flip_v:
+                uv_arr = uv_arr.copy()
+                uv_arr[:, 1] = 1.0 - uv_arr[:, 1]
+            tri_c, keep = _sample_part_tri_colors(v, uv_arr, t, mat)
+            # Also drop fully transparent triangles from textures without an alphatest flag.
+            if mat is not None and mat.diffuse_rgba is not None:
+                alpha = mat.diffuse_rgba
+                h, w, _ = alpha.shape
+                uv_c = (uv_arr[t[:, 0]] + uv_arr[t[:, 1]] + uv_arr[t[:, 2]]) / 3.0
+                px = np.clip(((uv_c[:, 0] % 1.0) * w).astype(np.int32), 0, w - 1)
+                py = np.clip(((uv_c[:, 1] % 1.0) * h).astype(np.int32), 0, h - 1)
+                keep = keep & (alpha[py, px, 3] >= 16)
+        else:
+            col = np.array(mat.preview_color if mat else palette[sec_idx % len(palette)], dtype=np.float32)
+            tri_c = np.tile(col, (len(t), 1))
+            keep = np.ones(len(t), dtype=bool)
+        if not np.any(keep):
+            sec_idx += 1
+            continue
+        all_v.append(v)
+        all_t.append(t[keep].astype(np.int32) + v_off)
+        all_c.append(tri_c[keep].astype(np.float32))
+        v_off += len(v)
+        sec_idx += 1
+
+    if not all_v:
+        raise ValueError("No non-empty textured HD2 sections to render.")
+
+    verts = np.vstack(all_v)
+    tris = np.vstack(all_t)
+    tri_cols = np.vstack(all_c)
+
+    w = panel_size
+    h = panel_size
+    zmax = float(verts[:, 2].max())
+    zmin = float(verts[:, 2].min())
+    zh = zmax - zmin
+    arm_bounds = (-0.65, 0.65, zmin + zh * 0.42, zmax + 0.05)
+
+    panel_specs = [
+        ("front", None, f"{title_prefix}: Front"),
+        ("back", None, f"{title_prefix}: Back"),
+        ("left", None, f"{title_prefix}: Side"),
+        ("front", arm_bounds, f"{title_prefix}: Upper Body & Hands"),
+    ]
+    panels: list[Image.Image] | None = None
+    if _moderngl is not None and len(verts) > 0 and len(tris) > 0:
+        try:
+            with _ModernglSheetRenderer(verts, tris, tri_cols, w, h) as gl_ren:
+                panels = [
+                    gl_ren.render_panel(sp[0], bounds=sp[1], title=sp[2], coord_mode="hd2")
+                    for sp in panel_specs
+                ]
+        except Exception:
+            panels = None
+    if panels is None:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            panels = list(ex.map(
+                lambda sp: _render_panel_cpu(verts, tris, tri_cols, sp[0], w, h, bounds=sp[1], coord_mode="hd2", title=sp[2]),
+                panel_specs,
+            ))
+    p_front, p_back, p_side, p_arms = panels
+
+    sheet = Image.new("RGB", (w * 2, h * 2), (16, 18, 24))
+    sheet.paste(p_front, (0, 0))
+    sheet.paste(p_back, (w, 0))
+    sheet.paste(p_side, (0, h))
+    sheet.paste(p_arms, (w, h))
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out)
+    return out
+
+
 # ──────────────────────────────────────────────────────────────────────────────────────────────
 # Diagnostic previews: fit-distance heat map, normal-orientation colours, weight-cliff highlight.
 # These render the same 4-panel HD2 sheet but replace the flat part palette with a per-triangle

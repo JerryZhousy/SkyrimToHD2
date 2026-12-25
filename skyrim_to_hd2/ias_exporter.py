@@ -24,12 +24,13 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Callable
 import uuid
 import zipfile
 import zlib
@@ -45,7 +46,7 @@ TYPE_PACKAGE = 0xAD9C6D9ED1E5E77A
 #
 # Only formats this project can read *and* write back at the same byte width may be
 # touched in place. Third-party donor mods really do carry `BONE_WEIGHT = fmt 29`
-# (`vec4_1010102`, 4 bytes, e.g. `03-airi-daizaibunny`); decoding it as the usual 8-byte
+# (`vec4_1010102`, 4 bytes, seen in some custom avatar mods); decoding it as the usual 8-byte
 # `half4` reads 4 bytes of the neighbouring `BONE_INDEX` component (negative weights and
 # NaNs) and writing it back 8 bytes wide clobbers those bone indices — silent skinning
 # corruption that still passes `hd2mod import patch inspect`. Any Unit whose component
@@ -397,14 +398,75 @@ def _find_ias_armor_assets_zip(cfg: ProjectConfig) -> Path:
     return zp
 
 
-def _find_ias_worker_zip(cfg: ProjectConfig) -> Path | None:
-    """IAS 2.0 converter toolchain (`app/Assets/Patch/Worker.zip`), or None on a 1.x install.
+def _worker_zip_candidates(cfg: ProjectConfig) -> list[Path]:
+    """Candidate `Worker.zip` paths across standalone IAS 2.0 and HD2ModManager's bundled worker."""
+    cands: list[Path] = []
+    ias_raw = str(cfg.paths.ias_root or "").strip()
+    if ias_raw:
+        cands.append(Path(ias_raw) / "app" / "Assets" / "Patch" / "Worker.zip")
+    mgr_raw = str(cfg.paths.hd2_manager_root or "").strip()
+    if mgr_raw:
+        mgr = Path(mgr_raw)
+        cands.extend([
+            mgr / "ias" / "worker" / "Worker.zip",
+            mgr / "ias" / "Worker.zip",
+            mgr / "ias" / "worker" / "app" / "Assets" / "Patch" / "Worker.zip",
+        ])
+    return cands
 
-    A clean IAS 2.0 install ships no `ExternalRuntime/` or `Runtime/` folder, so every metadata
-    lookup below has to be able to read the stock catalog + bone table out of this ZIP instead.
-    """
-    zp = Path(cfg.paths.ias_root) / "app" / "Assets" / "Patch" / "Worker.zip"
-    return zp if zp.is_file() else None
+
+def _worker_dir_candidates(cfg: ProjectConfig) -> list[Path]:
+    """Candidate unpacked IAS 2.0 worker directories (e.g. `HD2ModManager\\ias\\worker`)."""
+    cands: list[Path] = []
+    mgr_raw = str(cfg.paths.hd2_manager_root or "").strip()
+    if mgr_raw:
+        mgr = Path(mgr_raw)
+        cands.extend([
+            mgr / "ias" / "worker",
+            mgr / "ias" / "worker" / "app" / "Assets" / "Patch" / "Worker",
+            mgr / "ias",
+        ])
+    ias_raw = str(cfg.paths.ias_root or "").strip()
+    if ias_raw:
+        cands.append(Path(ias_raw) / "app" / "Assets" / "Patch" / "Worker")
+    return cands
+
+
+def _find_stock_catalog_in_dir(worker_dir: Path) -> Path | None:
+    if not worker_dir.is_dir():
+        return None
+    for rel in (
+        Path("converter") / "examples" / "stock_catalog.json",
+        Path("examples") / "stock_catalog.json",
+        Path("stock_catalog.json"),
+    ):
+        cand = worker_dir / rel
+        if cand.is_file():
+            return cand
+    for hit in sorted(worker_dir.rglob("stock_catalog.json")):
+        if hit.is_file():
+            return hit
+    return None
+
+
+def _find_ias_worker_source(cfg: ProjectConfig) -> tuple[str, Path, Path] | None:
+    """Locate IAS 2.0 worker metadata as `("zip", zip_path, zip_path)` or `("dir", stock_catalog_json, worker_dir)`."""
+    for zp in _worker_zip_candidates(cfg):
+        if zp.is_file():
+            return ("zip", zp, zp)
+    for wd in _worker_dir_candidates(cfg):
+        cat_p = _find_stock_catalog_in_dir(wd)
+        if cat_p is not None:
+            return ("dir", cat_p, wd)
+    return None
+
+
+def _find_ias_worker_zip(cfg: ProjectConfig) -> Path | None:
+    """IAS 2.0 converter toolchain (`Worker.zip`), checking `ias_root` and `hd2_manager_root/ias`."""
+    for zp in _worker_zip_candidates(cfg):
+        if zp.is_file():
+            return zp
+    return None
 
 
 # HD2 equipment cell index -> IAS part slot. Cross-checked against a real `ArmorAssets.zip`
@@ -521,21 +583,38 @@ def _build_catalog_from_stock_catalog(data: dict[str, Any]) -> tuple[dict, dict,
     return equipment, items, unit_archive, contracts
 
 
+def _read_stock_catalog_from_zip(worker_zip: Path) -> dict[str, Any]:
+    with zipfile.ZipFile(worker_zip) as zf:
+        for cand in ("converter/examples/stock_catalog.json", "examples/stock_catalog.json", "stock_catalog.json"):
+            if cand in zf.namelist():
+                return json.loads(zf.read(cand).decode("utf-8"))
+        for name in sorted(zf.namelist()):
+            if name.endswith("/stock_catalog.json") or name == "stock_catalog.json":
+                return json.loads(zf.read(name).decode("utf-8"))
+    raise FileNotFoundError(f"stock_catalog.json not found inside {worker_zip}")
+
+
 def _load_ias_catalog(cfg: ProjectConfig) -> _IasCatalog:
-    """Load the armor catalog, falling back to IAS 2.0's `Worker.zip` when 1.x runtime data is gone."""
-    ias_root = Path(cfg.paths.ias_root)
-    assets_zip = ias_root / "ExternalRuntime" / "ArmorAssets.zip"
-    worker_zip = _find_ias_worker_zip(cfg)
-    if assets_zip.is_file():
+    """Load the armor catalog, falling back to IAS 2.0's `Worker.zip` or `ias/worker` dir."""
+    ias_raw = str(cfg.paths.ias_root or "").strip()
+    ias_root = Path(ias_raw) if ias_raw else Path()
+    assets_zip = (ias_root / "ExternalRuntime" / "ArmorAssets.zip") if ias_raw else Path()
+    worker_src = _find_ias_worker_source(cfg)
+    if ias_raw and assets_zip.is_file():
         st = assets_zip.stat()
         key: tuple[Any, ...] = ("assets", str(assets_zip), st.st_mtime_ns, st.st_size)
-    elif worker_zip is not None:
-        st = worker_zip.stat()
-        key = ("worker", str(worker_zip), st.st_mtime_ns, st.st_size)
+    elif worker_src is not None:
+        wkind, wpath, _wroot = worker_src
+        st = wpath.stat()
+        key = (f"worker_{wkind}", str(wpath), st.st_mtime_ns, st.st_size)
     else:
+        checked: list[str] = []
+        if ias_raw:
+            checked.append(str(assets_zip))
+        checked.extend(str(p) for p in _worker_zip_candidates(cfg))
+        checked.extend(str(p) for p in _worker_dir_candidates(cfg))
         raise FileNotFoundError(
-            "IAS metadata not found: neither "
-            f"{assets_zip} nor {ias_root / 'app' / 'Assets' / 'Patch' / 'Worker.zip'} exists."
+            "IAS metadata not found; checked: " + ", ".join(checked or ["(paths.ias_root & paths.hd2_manager_root unset)"])
         )
     cached = _ias_catalog_cache.get(key)
     if cached is not None:
@@ -561,9 +640,12 @@ def _load_ias_catalog(cfg: ProjectConfig) -> _IasCatalog:
             hashes=hashes,
         )
     else:
-        assert worker_zip is not None
-        with zipfile.ZipFile(worker_zip) as zf:
-            stock = json.loads(zf.read("converter/examples/stock_catalog.json").decode("utf-8"))
+        assert worker_src is not None
+        wkind, wpath, _wroot = worker_src
+        if wkind == "zip":
+            stock = _read_stock_catalog_from_zip(wpath)
+        else:
+            stock = json.loads(wpath.read_text(encoding="utf-8"))
         equipment, items, unit_archive, contracts = _build_catalog_from_stock_catalog(stock)
         names = list(bundled["names"]) if bundled else []
         hashes = list(bundled["hashes"]) if bundled else []
@@ -777,17 +859,35 @@ def _load_bone_name_by_hash(cfg: ProjectConfig, extra_names: list[str]) -> dict[
                 except ValueError:
                     pass
 
-    # 2.5. IAS 2.0 Worker.zip bones.json (4,900+ engine bone hash -> name mappings)
+    # 2.5. IAS 2.0 Worker.zip / unpacked worker dir bones.json (4,900+ engine bone hash -> name mappings)
     worker_zip = _find_ias_worker_zip(cfg)
     if worker_zip is not None:
         try:
             with zipfile.ZipFile(worker_zip) as zf:
-                if "bones.json" in zf.namelist():
-                    bones_map = json.loads(zf.read("bones.json").decode("utf-8"))
+                bone_member = "bones.json" if "bones.json" in zf.namelist() else next(
+                    (n for n in sorted(zf.namelist()) if n.endswith("/bones.json")), None
+                )
+                if bone_member is not None:
+                    bones_map = json.loads(zf.read(bone_member).decode("utf-8"))
                     for hk, bname in bones_map.items():
                         out.setdefault(int(hk), str(bname))
         except Exception:
             pass
+    else:
+        for wd in _worker_dir_candidates(cfg):
+            if not wd.is_dir():
+                continue
+            bp = wd / "bones.json"
+            if not bp.is_file():
+                bp = next((p for p in sorted(wd.rglob("bones.json")) if p.is_file()), Path())
+            if bp.is_file():
+                try:
+                    bones_map = json.loads(bp.read_text(encoding="utf-8"))
+                    for hk, bname in bones_map.items():
+                        out.setdefault(int(hk), str(bname))
+                    break
+                except Exception:
+                    pass
 
     # 3. Our generated custom/jigglebone names
     for nm in extra_names:
@@ -2011,7 +2111,13 @@ def resolve_ias_output_format(cfg: ProjectConfig) -> str:
     raw = (cfg.hd2.ias_format or "auto").strip().lower()
     if raw in ("v2", "v1", "both"):
         return raw
-    if Path(cfg.paths.hd2mod_exe).is_file() and _find_ias_worker_zip(cfg) is not None:
+    if Path(cfg.paths.hd2mod_exe).is_file() and (
+        _find_ias_worker_source(cfg) is not None
+        or (
+            bool(str(cfg.paths.hd2_manager_root or "").strip())
+            and (Path(cfg.paths.hd2_manager_root) / "ias" / "worker").is_dir()
+        )
+    ):
         return "v2"
     return "v1"
 
@@ -2051,6 +2157,416 @@ def _contains_blocking_flag(obj: Any) -> bool:
     return False
 
 
+_CLI_OPTION_ERROR_TOKENS = (
+    "unknownoption",
+    "unknown option",
+    "unrecognized option",
+    "unrecognized argument",
+    "unexpected argument",
+    "missingoption",
+    "missing option",
+    "missingargument",
+    "invalidoption",
+    "toomanyarguments",
+    "too many arguments",
+    "不支持的参数",
+    "未知参数",
+    "未知选项",
+    "不支持的选项",
+    "无效参数",
+    "多余参数",
+)
+
+_REJECTED_OPTION_PATTERNS = (
+    re.compile(r"(?:不支持的参数|未知参数|未知选项|不支持的选项)\s*[:：]\s*['\"]?(--?[A-Za-z0-9][A-Za-z0-9_-]*)"),
+    re.compile(
+        r"(?:unknown|unrecognized|unexpected)\s+(?:option|argument|flag)\s*[:：\s]+['\"]?(--?[A-Za-z0-9][A-Za-z0-9_-]*)",
+        re.IGNORECASE,
+    ),
+)
+
+_LONG_OPT_RE = re.compile(r"(?<![A-Za-z0-9_-])(--[A-Za-z][A-Za-z0-9_-]*)")
+
+_NON_RIG_OPTION_NAMES = {
+    "output", "out", "out-file", "out-path", "dest", "destination",
+    "manager-root", "root", "game-data", "gamedata",
+    "client", "client-dir", "client-root", "ias-root", "ias-dir", "ias-client", "ias-path",
+    "worker", "worker-zip", "python",
+    "json", "help", "h", "version", "v",
+    "overwrite", "force", "quiet", "verbose", "debug", "dry-run",
+    "confirm", "plan", "add-to-profile", "profile",
+    "name", "author", "icon", "preview", "cover", "id", "title", "mod-name",
+    "format", "mode", "work-dir", "temp-dir", "tmp-dir", "keep-temp",
+    "strict", "legacy", "no-cover", "no-credits", "no-validate", "skip-validate",
+    "model", "patch", "mod", "base",
+}
+
+_FALLBACK_RIG_FLAGS = (
+    "--irpack",
+    "--rig-pack",
+    "--rigpack",
+    "--rig-zip",
+    "--companion",
+    "--pack",
+    "--extra",
+)
+
+
+def _is_cli_option_error(proc: subprocess.CompletedProcess[str]) -> bool:
+    """True when `hd2mod.exe` rejected CLI options/arguments rather than failing mid-conversion."""
+    if proc.returncode == 0:
+        return False
+    combined = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+    return any(tok in combined for tok in _CLI_OPTION_ERROR_TOKENS)
+
+
+def _extract_rejected_option(proc: subprocess.CompletedProcess[str]) -> str | None:
+    """Return the specific `--flag` named in an `UnknownOption` error, if any."""
+    combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+    for pat in _REJECTED_OPTION_PATTERNS:
+        m = pat.search(combined)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def _probe_hd2mod_help(
+    run_fn: Callable[[list[str]], subprocess.CompletedProcess[str]],
+    subcommand: list[str],
+) -> str:
+    """Query `hd2mod` help text for `subcommand` (e.g. `["ias", "convert2"]`)."""
+    probes: list[list[str]] = [
+        [*subcommand, "--help"],
+        [*subcommand, "-h"],
+        ["help", *subcommand],
+    ]
+    if len(subcommand) > 1:
+        probes.append([*subcommand[:-1], "--help"])
+    best = ""
+    for args in probes:
+        try:
+            proc = run_fn(args)
+        except OSError:
+            continue
+        text = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+        if not text:
+            continue
+        low = text.lower()
+        if any(
+            tok in low
+            for tok in (
+                "unknownoption",
+                "不支持的参数：--help",
+                "不支持的参数:--help",
+                "不支持的参数：-h",
+                "不支持的参数:-h",
+            )
+        ):
+            continue
+        if "--" in text or "usage" in low or "用法" in text:
+            return text
+        if not best:
+            best = text
+    return best
+
+
+def _parse_hd2mod_help(help_text: str, subcommand_name: str = "") -> dict[str, Any]:
+    """Extract `--option` names, descriptions, and usage lines from `hd2mod` help text."""
+    options: dict[str, str] = {}
+    usage_lines: list[str] = []
+    if not help_text:
+        return {"options": options, "usage_lines": usage_lines}
+
+    lines = help_text.splitlines()
+    sub_low = subcommand_name.lower()
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        low = stripped.lower()
+        if low.startswith(("usage", "用法")) or (sub_low and sub_low in low and "<" in stripped):
+            usage_lines.append(stripped)
+        found = _LONG_OPT_RE.findall(line)
+        if not found:
+            continue
+        is_dedicated_def = stripped.startswith("-") and len(found) == 1
+        desc = stripped if is_dedicated_def else ""
+        if is_dedicated_def and idx + 1 < len(lines):
+            nxt = lines[idx + 1]
+            if nxt.startswith((" ", "\t")) and nxt.strip() and not nxt.strip().startswith("-"):
+                desc = f"{stripped} {nxt.strip()}"
+        for opt in found:
+            key = opt.lower()
+            # Prefer a dedicated option definition line over a brief usage synopsis mention.
+            if key not in options or (is_dedicated_def and not options[key]):
+                options[key] = desc
+    return {"options": options, "usage_lines": usage_lines}
+
+
+def _score_rig_option(flag: str, desc: str, rejected_flags: set[str]) -> int:
+    """Rank how likely a `--help` option is to accept the `.hd2irpack.zip` rig package."""
+    f_low = flag.lower()
+    if f_low in rejected_flags:
+        return 0
+    name = f_low.lstrip("-")
+    if name in _NON_RIG_OPTION_NAMES:
+        return 0
+    d_low = desc.lower()
+    if d_low and any(k in d_low for k in ("客户端", "client", "管理器", "manager", "输出", "output", "封面", "cover", "作者", "author")):
+        if not any(k in d_low for k in ("irpack", "hd2irpack", "rig", "companion", "骨骼", "骨架", "伴随")):
+            return 0
+
+    score = 0
+    if any(k in name for k in ("irpack", "ir-pack", "ir_pack", "hd2irpack")):
+        score += 120
+    elif "rig" in name:
+        score += 100
+    elif any(k in name for k in ("companion", "skeleton", "bones", "phys")):
+        score += 80
+    elif name in ("ir", "pack", "extra", "addon", "attach", "group", "mod-group", "runtime-pack", "ias-pack"):
+        score += 60
+
+    if any(k in d_low for k in ("hd2irpack", "irpack", "独立骨骼", "骨骼包", "伴随包", "companion")):
+        score += 90
+    elif any(k in d_low for k in ("rig", "骨骼", "骨架", "mod_group")):
+        score += 50
+
+    if score > 0 and name.endswith(("-dir", "_dir", "dir", "-folder")):
+        score = max(1, score - 20)
+    return score
+
+
+def _pick_help_option(
+    help_options: dict[str, str],
+    preferred: tuple[str, ...],
+    rejected_flags: set[str],
+    default: str | None = None,
+) -> str | None:
+    for opt in preferred:
+        if opt in help_options and opt not in rejected_flags:
+            return opt
+    if default and default not in rejected_flags:
+        return default
+    return None
+
+
+_CLIENT_OPTION_NAMES = (
+    "--client",
+    "--ias-root",
+    "--ias-dir",
+    "--ias-client",
+    "--client-root",
+    "--client-dir",
+    "--ias-path",
+    "--worker-zip",
+    "--worker",
+)
+
+
+def _is_stock_mismatch_error(proc: subprocess.CompletedProcess[str]) -> bool:
+    """Return True when an external `--client` fails `PrepareStock` against current game data."""
+    msg = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+    return (
+        "游戏内的原版装备与转换器参考版本不同" in msg
+        or ("PrepareStock" in msg and "InvalidDataException" in msg)
+    )
+
+
+def _strip_client_flag(args: list[str]) -> list[str] | None:
+    """Return a copy of `args` without the `--client` (or equivalent) flag and its value."""
+    client_set = set(_CLIENT_OPTION_NAMES) | {"--ias"}
+    out: list[str] = []
+    removed = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok.lower() in client_set:
+            removed = True
+            i += 2 if i + 1 < len(args) and not args[i + 1].startswith("-") else 1
+            continue
+        out.append(tok)
+        i += 1
+    return out if removed else None
+
+
+def _pick_client_option(
+    help_options: dict[str, str],
+    rejected_flags: set[str],
+) -> str | None:
+    picked = _pick_help_option(help_options, _CLIENT_OPTION_NAMES, rejected_flags, default=None)
+    if picked is not None:
+        return picked
+    if "--ias" in help_options and "--ias" not in rejected_flags:
+        desc = help_options["--ias"].lower()
+        if any(k in desc for k in ("dir", "root", "client", "目录", "客户端", "安装")) and "irpack" not in desc:
+            return "--ias"
+    return "--client" if "--client" not in rejected_flags else None
+
+
+def _build_convert2_candidates(
+    cfg: ProjectConfig,
+    raw_patch_zip: Path,
+    irpack_zip: Path,
+    tmp_zip: Path,
+    manager_root: Path,
+    ias_root: Path | None,
+    help_info: dict[str, Any],
+    rejected_flags: set[str],
+    staging_dir: Path | None = None,
+) -> list[list[str]]:
+    """Build ordered `hd2mod ias convert2` argument lists adapted to the probed CLI help."""
+    help_options: dict[str, str] = help_info.get("options") or {}
+    usage_lines: list[str] = help_info.get("usage_lines") or []
+
+    out_flag = _pick_help_option(
+        help_options,
+        ("--output", "--out", "--out-file", "--out-path", "--dest"),
+        rejected_flags,
+        default="--output",
+    )
+    mgr_flag = _pick_help_option(
+        help_options,
+        ("--manager-root",),
+        rejected_flags,
+        default="--manager-root",
+    )
+    client_flag = _pick_client_option(help_options, rejected_flags) if ias_root is not None else None
+    client_val: Path | None = ias_root
+    if client_flag in ("--worker-zip", "--worker"):
+        wz = _find_ias_worker_zip(cfg)
+        if wz is not None:
+            client_val = wz
+
+    tail: list[str] = []
+    if out_flag:
+        tail.extend([out_flag, str(tmp_zip)])
+    if mgr_flag:
+        tail.extend([mgr_flag, str(manager_root)])
+    if client_flag and client_val is not None:
+        tail.extend([client_flag, str(client_val)])
+
+    # Rank help-discovered rig flags.
+    scored_rig: list[tuple[int, str]] = []
+    for opt, desc in help_options.items():
+        sc = _score_rig_option(opt, desc, rejected_flags)
+        if sc > 0:
+            scored_rig.append((sc, opt))
+    scored_rig.sort(key=lambda item: (-item[0], item[1]))
+    rig_flags = [opt for _, opt in scored_rig[:4]]
+
+    model_flag = _pick_help_option(
+        help_options,
+        ("--model", "--patch", "--mod", "--input", "--source", "--file", "--archive"),
+        rejected_flags,
+        default=None,
+    )
+    usage_has_positional = (not usage_lines) or any(
+        re.search(r"convert2\s+(?:\[[^\]]*\]\s*)*<", ln, re.IGNORECASE) for ln in usage_lines
+    )
+
+    candidates: list[list[str]] = []
+
+    def _add(args: list[str]) -> None:
+        if args not in candidates:
+            candidates.append(args)
+
+    # 1. Explicit rig flag discovered in `--help`.
+    for rf in rig_flags:
+        if model_flag and not usage_has_positional:
+            _add(["ias", "convert2", model_flag, str(raw_patch_zip), rf, str(irpack_zip), *tail])
+        _add(["ias", "convert2", str(raw_patch_zip), rf, str(irpack_zip), *tail])
+
+    # 2. Two positional inputs (`<patch.zip> <irpack.zip>`), standard when `--rig` is removed.
+    _add(["ias", "convert2", str(raw_patch_zip), str(irpack_zip), *tail])
+
+    # 3. Repeatable input flag (`--input <patch> --input <irpack>`), if shown in `--help`.
+    for inp_flag in ("--input", "--source", "--file", "--archive", "--package"):
+        if inp_flag in help_options and inp_flag not in rejected_flags:
+            _add(["ias", "convert2", inp_flag, str(raw_patch_zip), inp_flag, str(irpack_zip), *tail])
+
+    # 4. If `--help` yielded no options at all, try common renamed rig flags.
+    if not help_options:
+        for rf in _FALLBACK_RIG_FLAGS:
+            if rf not in rejected_flags:
+                _add(["ias", "convert2", str(raw_patch_zip), rf, str(irpack_zip), *tail])
+
+    # 5. Last resort: a clean directory holding both zips (if convert2 takes a single folder).
+    if staging_dir is not None and not rig_flags:
+        _add(["ias", "convert2", str(staging_dir), *tail])
+
+    return candidates
+
+
+def _resolve_convert2_output_zip(tmp_zip: Path) -> Path | None:
+    """Locate the ZIP produced at `tmp_zip` (supporting either a file or an output folder)."""
+    if tmp_zip.is_file():
+        return tmp_zip
+    if tmp_zip.is_dir():
+        zips = sorted(tmp_zip.glob("*.zip"))
+        if len(zips) == 1 and zips[0].is_file():
+            return zips[0]
+    return None
+
+
+def _run_inspect2_with_fallback(
+    run_fn: Callable[[list[str]], subprocess.CompletedProcess[str]],
+    output_zip: Path,
+    manager_root: Path,
+    ias_root: Path | None,
+    cfg: ProjectConfig,
+    omit_client: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Run `hd2mod ias inspect2`, adapting options via `--help` if a flag is rejected."""
+    use_client = ias_root is not None and not omit_client
+    initial_args = [
+        "ias", "inspect2", str(output_zip),
+        "--manager-root", str(manager_root),
+    ]
+    if use_client:
+        initial_args.extend(["--client", str(ias_root)])
+    initial_args.append("--json")
+    insp = run_fn(initial_args)
+    if insp.returncode == 0 or not _is_cli_option_error(insp):
+        return insp, ""
+
+    rejected: set[str] = set()
+    bad = _extract_rejected_option(insp)
+    if bad:
+        rejected.add(bad.lower())
+    help_text = _probe_hd2mod_help(run_fn, ["ias", "inspect2"])
+    help_options = _parse_hd2mod_help(help_text, "inspect2").get("options") or {}
+    tried: set[tuple[str, ...]] = {tuple(initial_args)}
+
+    for _ in range(3):
+        mgr_flag = _pick_help_option(help_options, ("--manager-root",), rejected, default="--manager-root")
+        client_flag = _pick_client_option(help_options, rejected) if use_client else None
+        client_val: Path | None = ias_root if use_client else None
+        if client_flag in ("--worker-zip", "--worker"):
+            wz = _find_ias_worker_zip(cfg)
+            if wz is not None:
+                client_val = wz
+        args = ["ias", "inspect2", str(output_zip)]
+        if mgr_flag:
+            args.extend([mgr_flag, str(manager_root)])
+        if client_flag and client_val is not None:
+            args.extend([client_flag, str(client_val)])
+        if "--json" not in rejected:
+            args.append("--json")
+        key = tuple(args)
+        if key in tried:
+            break
+        tried.add(key)
+        insp = run_fn(args)
+        if insp.returncode == 0 or not _is_cli_option_error(insp):
+            return insp, help_text
+        bad = _extract_rejected_option(insp)
+        if bad and bad.lower() not in rejected:
+            rejected.add(bad.lower())
+        else:
+            break
+    return insp, help_text
+
+
 def convert_to_ias2_package(
     cfg: ProjectConfig,
     raw_patch_zip: Path,
@@ -2063,10 +2579,16 @@ def convert_to_ias2_package(
     existing target with `FileExistsError`) and atomically replaces `output_zip`, then validates
     the result with `hd2mod ias inspect2` (`kind == "ready"`) and `hd2mod import inspect`
     (`mode == "manifeststrict"`, no `isBlocking`).
+
+    If the installed `hd2mod.exe` rejects `--rig` (or another CLI flag) with `UnknownOption`,
+    probes `hd2mod ias convert2 --help` and automatically retries with the matching option name
+    or multi-positional invocation while recording the `--help` output for diagnostics.
     """
     hd2mod_exe = Path(cfg.paths.hd2mod_exe)
     manager_root = Path(cfg.paths.hd2_manager_root)
-    ias_root = Path(cfg.paths.ias_root)
+    ias_root_raw = str(cfg.paths.ias_root or "").strip()
+    has_builtin_worker = bool(str(cfg.paths.hd2_manager_root or "").strip()) and (manager_root / "ias" / "worker").is_dir()
+    ias_root = Path(ias_root_raw) if (ias_root_raw and (Path(ias_root_raw).is_dir() or not has_builtin_worker)) else None
     result: dict[str, Any] = {"ok": False, "output": str(output_zip)}
     if not hd2mod_exe.is_file():
         result["error"] = f"hd2mod.exe not found at {hd2mod_exe}"
@@ -2076,9 +2598,12 @@ def convert_to_ias2_package(
             result["error"] = f"{label} package not found: {p}"
             return result
 
+    raw_patch_zip = Path(raw_patch_zip)
+    irpack_zip = Path(irpack_zip)
     output_zip = Path(output_zip)
     output_zip.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = output_zip.parent / f"{output_zip.stem}.{uuid.uuid4().hex}.tmp.zip"
+    staging_dir: Path | None = None
 
     def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -2090,37 +2615,179 @@ def convert_to_ias2_package(
             errors="replace",
         )
 
-    try:
-        conv = _run([
-            "ias", "convert2", str(raw_patch_zip),
-            "--rig", str(irpack_zip),
-            "--output", str(tmp_zip),
-            "--manager-root", str(manager_root),
-            "--client", str(ias_root),
-        ])
-        result["convert"] = {"returncode": conv.returncode, "stdout": conv.stdout[-1500:], "stderr": conv.stderr[-1500:]}
-        if conv.returncode != 0 or not tmp_zip.is_file():
-            result["error"] = (conv.stderr or conv.stdout).strip()[:1200] or "convert2 produced no output"
-            return result
-        tmp_zip.replace(output_zip)
-    finally:
-        if tmp_zip.exists():
+    def _cleanup_tmp() -> None:
+        if tmp_zip.is_dir():
+            shutil.rmtree(tmp_zip, ignore_errors=True)
+        elif tmp_zip.exists():
             try:
                 tmp_zip.unlink()
             except OSError:
                 pass
 
-    insp = _run([
-        "ias", "inspect2", str(output_zip),
-        "--manager-root", str(manager_root),
-        "--client", str(ias_root),
-        "--json",
-    ])
+    def _ensure_staging_dir() -> Path:
+        nonlocal staging_dir
+        if staging_dir is None:
+            staging_dir = output_zip.parent / f".ias2_stage_{uuid.uuid4().hex[:8]}"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            for src in (raw_patch_zip, irpack_zip):
+                shutil.copy2(src, staging_dir / src.name)
+        return staging_dir
+
+    try:
+        initial_args = [
+            "ias", "convert2", str(raw_patch_zip),
+            "--rig", str(irpack_zip),
+            "--output", str(tmp_zip),
+            "--manager-root", str(manager_root),
+        ]
+        if ias_root is not None:
+            initial_args.extend(["--client", str(ias_root)])
+        used_args = initial_args
+        conv = _run(initial_args)
+        produced = _resolve_convert2_output_zip(tmp_zip) if conv.returncode == 0 else None
+        attempts: list[dict[str, Any]] = []
+
+        if (conv.returncode != 0 or produced is None) and _is_cli_option_error(conv):
+            rejected_flags: set[str] = set()
+            first_bad = _extract_rejected_option(conv)
+            if first_bad:
+                rejected_flags.add(first_bad.lower())
+            attempts.append(
+                {
+                    "args": initial_args,
+                    "returncode": conv.returncode,
+                    "error": (conv.stderr or conv.stdout).strip()[:400],
+                }
+            )
+            help_text = _probe_hd2mod_help(_run, ["ias", "convert2"])
+            if help_text:
+                result["convert_help"] = help_text[:2000]
+            help_info = _parse_hd2mod_help(help_text, "convert2")
+
+            tried: set[tuple[str, ...]] = {tuple(initial_args)}
+            max_retries = 8
+            retries = 0
+            staged_tried = False
+            while retries < max_retries:
+                candidates = _build_convert2_candidates(
+                    cfg,
+                    raw_patch_zip,
+                    irpack_zip,
+                    tmp_zip,
+                    manager_root,
+                    ias_root,
+                    help_info,
+                    rejected_flags,
+                    staging_dir=staging_dir,
+                )
+                next_args = next((c for c in candidates if tuple(c) not in tried), None)
+                if next_args is None and not staged_tried and not any(
+                    _score_rig_option(opt, desc, rejected_flags) > 0
+                    for opt, desc in (help_info.get("options") or {}).items()
+                ):
+                    staged_tried = True
+                    _ensure_staging_dir()
+                    candidates = _build_convert2_candidates(
+                        cfg,
+                        raw_patch_zip,
+                        irpack_zip,
+                        tmp_zip,
+                        manager_root,
+                        ias_root,
+                        help_info,
+                        rejected_flags,
+                        staging_dir=staging_dir,
+                    )
+                    next_args = next((c for c in candidates if tuple(c) not in tried), None)
+                if next_args is None:
+                    break
+
+                tried.add(tuple(next_args))
+                retries += 1
+                _cleanup_tmp()
+                used_args = next_args
+                conv = _run(next_args)
+                produced = _resolve_convert2_output_zip(tmp_zip) if conv.returncode == 0 else None
+                attempts.append(
+                    {
+                        "args": next_args,
+                        "returncode": conv.returncode,
+                        "error": "" if (conv.returncode == 0 and produced is not None) else (conv.stderr or conv.stdout).strip()[:400],
+                    }
+                )
+                if conv.returncode == 0 and produced is not None:
+                    break
+                if not _is_cli_option_error(conv):
+                    # CLI syntax was accepted; stop retrying so the real conversion error surfaces.
+                    break
+                bad_opt = _extract_rejected_option(conv)
+                if bad_opt:
+                    rejected_flags.add(bad_opt.lower())
+
+        # If an explicit external `--client` points at an outdated standalone IAS install whose
+        # `Worker.zip` mismatches current game data, fall back once without `--client` so
+        # `hd2mod.exe` can use HD2ModManager's built-in / auto-discovered IAS worker.
+        if (conv.returncode != 0 or produced is None) and _is_stock_mismatch_error(conv):
+            stripped_args = _strip_client_flag(used_args)
+            if stripped_args is not None:
+                if not attempts:
+                    attempts.append(
+                        {
+                            "args": used_args,
+                            "returncode": conv.returncode,
+                            "error": (conv.stderr or conv.stdout).strip()[:400],
+                        }
+                    )
+                _cleanup_tmp()
+                used_args = stripped_args
+                conv = _run(stripped_args)
+                produced = _resolve_convert2_output_zip(tmp_zip) if conv.returncode == 0 else None
+                attempts.append(
+                    {
+                        "args": stripped_args,
+                        "returncode": conv.returncode,
+                        "error": "" if (conv.returncode == 0 and produced is not None) else (conv.stderr or conv.stdout).strip()[:400],
+                    }
+                )
+
+        if attempts:
+            result["convert_attempts"] = attempts
+
+        result["convert"] = {
+            "returncode": conv.returncode,
+            "stdout": conv.stdout[-1500:],
+            "stderr": conv.stderr[-1500:],
+            "args": used_args,
+        }
+        if conv.returncode != 0 or produced is None:
+            err_msg = (conv.stderr or conv.stdout).strip()[:1200] or "convert2 produced no output"
+            if result.get("convert_help"):
+                err_msg = f"{err_msg}\n[hd2mod ias convert2 --help]\n{str(result['convert_help'])[:800]}"
+            result["error"] = err_msg
+            return result
+        produced.replace(output_zip)
+    finally:
+        _cleanup_tmp()
+        if staging_dir is not None and staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    omit_client = _strip_client_flag(used_args) is None
+    insp, insp_help = _run_inspect2_with_fallback(
+        _run, output_zip, manager_root, ias_root, cfg, omit_client=omit_client
+    )
+    if insp_help:
+        result["inspect2_help"] = insp_help[:2000]
     insp_json = _parse_cli_json(insp.stdout) or {}
     result["inspect2"] = insp_json
     kind = str(insp_json.get("kind", "")).strip().lower()
     if insp.returncode != 0 or kind != "ready":
-        result["error"] = f"inspect2 rejected the package (kind={kind or 'unknown'})"
+        detail = (insp.stderr or insp.stdout).strip()[:400]
+        err = f"inspect2 rejected the package (kind={kind or 'unknown'})"
+        if detail:
+            err = f"{err}: {detail}"
+        if insp_help:
+            err = f"{err}\n[hd2mod ias inspect2 --help]\n{insp_help[:600]}"
+        result["error"] = err
         return result
 
     imp = _run([

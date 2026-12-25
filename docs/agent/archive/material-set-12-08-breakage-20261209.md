@@ -108,6 +108,8 @@
 
 ## 7. 复现与继续的方法
 
+> [已过时 2026-12-18]：`out/*/_work/` 下的中间缓存（含 `_tex_cache/_carrier_cache`）已清理，重建时按需重新生成即可，无需再从旧目录拷贝。
+
 ```powershell
 # 1) 新目录必须先拷贝旧载体缓存，否则会去已部署的 patch 里取载体（污染）或报权限错
 mkdir -p out\<name>\_work\_tex_cache\_carrier_cache

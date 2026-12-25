@@ -1,4 +1,4 @@
-"""Interactive 7-step CLI configuration wizard for SkyrimToHD2."""
+"""Interactive 6-step CLI configuration wizard for SkyrimToHD2."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from .bodyslide import discover_all_presets
 from .config import ProjectConfig
 from .hd2_base_mod import discover_hd2_base_mods, resolve_hd2_base_mod
 from .ias_exporter import list_ias_armors
-from .mo2 import Mo2Vfs, discover_jslot_presets, discover_outfit_mods
+from .mo2 import Mo2Vfs, discover_outfit_mods
 from .selector import select_outfit_parts_and_colors
 
 
@@ -125,31 +125,18 @@ def _pick_from_filtered_list(
         filt = raw.lower()
 
 
-def _discover_eye_textures(cfg: ProjectConfig) -> list[dict[str, str]]:
-    out: list[dict[str, str]] = []
-    erin_eyes = Path(cfg.paths.erin_mod) / "Textures" / "actors" / "Erin" / "New3DEyeColors"
-    if erin_eyes.is_dir():
-        for dds in sorted(erin_eyes.rglob("*.dds")):
-            if any(k in dds.stem.lower() for k in ("_n", "_m", "_em", "mask")):
-                continue
-            rel = dds.relative_to(erin_eyes)
-            out.append({"label": str(rel), "value": str(dds), "meta": "Erin 3D Eye"})
-    return out
-
-
 def _step_1_body(cfg: ProjectConfig) -> None:
-    print("\n================ [第 1/7 步] 素体路线与基底来源 ================")
+    print("\n================ [第 1/6 步] 路线选择与基底来源 ================")
     routes = [
-        ("erin", "Erin 种族素体（纯 Python 管线，适合配 Erin 捏脸）"),
-        ("3ba", "CBBE 3BA 素体（纯 Python 管线，写实人体比例）"),
-        ("hd2_mod", "现成 HD2 角色 Mod 基底（Blender 5.3 + hd2sdk_ce 拟合，保留原头模与 4K/8K 材质）"),
-        ("none", "不使用基底素体（仅转换服装自身网格）"),
+        ("vrc_ias_pack", "路线 1A：VRChat 素体打包 + 天际服装拟合（vrc_ias_pack）"),
+        ("vrc_fbx", "路线 1B：VRChat FBX 直出（vrc_fbx，支持 VRC 服装与 lilToon）"),
+        ("hd2_mod", "路线 2：现成 HD2 角色 Mod 基底（hd2_mod，推荐主力路线）"),
     ]
-    cur = cfg.body.preset or "3ba"
+    cur = cfg.body.preset if cfg.body.preset in {r[0] for r in routes} else "hd2_mod"
     for idx, (code, desc) in enumerate(routes, 1):
         mark = " <- 当前" if code == cur else ""
-        print(f"  [{idx}] {code:8s} - {desc}{mark}")
-    raw = input(f"选择素体路线编号 [回车保持: {cur}]: ").strip()
+        print(f"  [{idx}] {code:12s} - {desc}{mark}")
+    raw = input(f"选择路线编号 [回车保持: {cur}]: ").strip()
     if raw.isdigit() and 1 <= int(raw) <= len(routes):
         cfg.body.preset = routes[int(raw) - 1][0]
     elif raw in {r[0] for r in routes}:
@@ -159,7 +146,11 @@ def _step_1_body(cfg: ProjectConfig) -> None:
         cfg.body.base_hd2_mod = ""
         cfg.body.base_hd2_material_mod = ""
 
-    if cfg.body.preset == "hd2_mod":
+    if cfg.body.preset in ("vrc_ias_pack", "vrc_fbx"):
+        cfg.body.vrc_fbx = _ask_str("输入 VRChat 角色源路径（.fbx / .zip / .7z / 目录）", cfg.body.vrc_fbx)
+        if cfg.body.preset == "vrc_fbx":
+            cfg.body.vrc_outfit_fbx = _ask_str("可选 VRChat 服装包路径（留空则搭配天际服装）", cfg.body.vrc_outfit_fbx)
+    elif cfg.body.preset == "hd2_mod":
         mods = discover_hd2_base_mods(Path(cfg.paths.hd2_mods_library))
         mod_items = [
             {
@@ -198,15 +189,10 @@ def _step_1_body(cfg: ProjectConfig) -> None:
         if _ask_bool("是否调整 Blender 笼式拟合强度与防穿模间隙？", False):
             cfg.body.surface_fit_strength = _ask_float("  笼式拟合强度 (0.0..1.5)", cfg.body.surface_fit_strength, 0.0, 1.5)
             cfg.body.clearance_mm = _ask_float("  皮肤防穿模最小间隙 (mm)", cfg.body.clearance_mm, 0.0, 15.0)
-    elif cfg.body.preset in ("erin", "3ba"):
-        cfg.body.include_hands = _ask_bool("包含基底手部网格？", cfg.body.include_hands)
-        cfg.body.include_feet = _ask_bool("包含基底脚部网格？", cfg.body.include_feet)
-        cfg.body.auto_hide_feet_for_boots = _ask_bool("服装含靴子（槽位 37）时自动隐藏平脚？", cfg.body.auto_hide_feet_for_boots)
-        cfg.body.cull_hidden_triangles = _ask_bool("启用遮挡背面皮肤裁切？（蕾丝/镂空服装建议选 N）", cfg.body.cull_hidden_triangles)
 
 
 def _step_2_bodyslide(cfg: ProjectConfig) -> None:
-    print("\n================ [第 2/7 步] BodySlide 身型预设与体重 ================")
+    print("\n================ [第 2/6 步] BodySlide 身型预设与体重 ================")
     vfs = Mo2Vfs(cfg)
     presets = sorted(discover_all_presets(vfs).values(), key=lambda p: p.name.lower())
     preset_items = [
@@ -216,7 +202,7 @@ def _step_2_bodyslide(cfg: ProjectConfig) -> None:
     chosen_bs = _pick_from_filtered_list(
         "选择素体 BodySlide 身型预设",
         preset_items,
-        current_label=cfg.body.bodyslide_preset or "Milltina Lune Eclipse",
+        current_label=cfg.body.bodyslide_preset or "Default Curvy 3BA",
         allow_none=True,
         allow_manual_path=True,
     )
@@ -242,95 +228,8 @@ def _step_2_bodyslide(cfg: ProjectConfig) -> None:
     cfg.outfit.weight = w_raw
 
 
-def _step_3_head(cfg: ProjectConfig) -> None:
-    print("\n================ [第 3/7 步] 头模、发型与眼部 ================")
-    if cfg.body.preset in ("hd2_mod", "none"):
-        print(f"  (当前素体路线为 {cfg.body.preset}，自动保留基底角色原头模/跳过天际头模步骤)")
-        return
-
-    cur_src = "jslot" if cfg.head.jslot else ("chargen_nif" if cfg.head.chargen_nif else "none")
-    print("  [1] jslot       - RaceMenu .jslot 捏脸预设（完整还原脸型、雕刻、妆容与 Erin 3D 眼睫毛）")
-    print("  [2] chargen_nif - RaceMenu CharGen 导出的头模 .nif")
-    print("  [3] none        - 不加载头模")
-    raw_src = input(f"选择头模来源 [回车保持: {cur_src}]: ").strip()
-    if raw_src == "1":
-        cur_src = "jslot"
-    elif raw_src == "2":
-        cur_src = "chargen_nif"
-    elif raw_src == "3":
-        cur_src = "none"
-
-    if cur_src == "none":
-        cfg.head.jslot = ""
-        cfg.head.chargen_nif = ""
-        return
-
-    if cur_src == "jslot":
-        cfg.head.chargen_nif = ""
-        jslots = discover_jslot_presets(cfg)
-        jitems = [
-            {"label": j["filename"], "value": j["path"], "meta": j["source"]}
-            for j in jslots
-        ]
-        chosen_j = _pick_from_filtered_list(
-            "选择 RaceMenu .jslot 捏脸预设",
-            jitems,
-            current_label=Path(cfg.head.jslot).name if cfg.head.jslot else "",
-            allow_none=False,
-            allow_manual_path=True,
-        )
-        if chosen_j is not None:
-            cfg.head.jslot = chosen_j
-
-        if _ask_bool("是否从另一份 .jslot 移植发型与发色？", bool(cfg.head.hair_override_jslot)):
-            chosen_hair = _pick_from_filtered_list(
-                "选择提供发型与发色的 .jslot 预设",
-                jitems,
-                current_label=Path(cfg.head.hair_override_jslot).name if cfg.head.hair_override_jslot else "",
-                allow_none=True,
-                allow_manual_path=True,
-            )
-            if chosen_hair is not None:
-                cfg.head.hair_override_jslot = chosen_hair
-        else:
-            cfg.head.hair_override_jslot = ""
-    else:
-        cfg.head.jslot = ""
-        cfg.head.chargen_nif = _ask_str("输入 CharGen 头模 .nif 路径", cfg.head.chargen_nif)
-        cfg.head.chargen_facetint_dds = _ask_str("可选脸部 facetint .dds 路径（留空自动查找同名文件）", cfg.head.chargen_facetint_dds)
-
-    eye_items = _discover_eye_textures(cfg)
-    if _ask_bool("是否覆盖眼球虹膜贴图 (.dds)？", bool(cfg.head.eye_diffuse_override)):
-        if eye_items:
-            chosen_eye = _pick_from_filtered_list(
-                "选择瞳色贴图",
-                eye_items,
-                current_label=Path(cfg.head.eye_diffuse_override).name if cfg.head.eye_diffuse_override else "",
-                allow_none=True,
-                allow_manual_path=True,
-            )
-            if chosen_eye is not None:
-                cfg.head.eye_diffuse_override = chosen_eye
-        else:
-            cfg.head.eye_diffuse_override = _ask_str("输入瞳色贴图 .dds 路径", cfg.head.eye_diffuse_override)
-    else:
-        cfg.head.eye_diffuse_override = ""
-
-    default_hs = cfg.head.head_scale
-    if cfg.body.preset == "erin" and abs(default_hs - 1.0) < 1e-4:
-        default_hs = 1.19
-    cfg.head.head_scale = _ask_float("头部缩放比例 head_scale (Erin 推荐 1.19，写实推荐 1.0)", default_hs, 0.5, 2.0)
-    if _ask_bool("是否调整头模细节开关（口腔内构/眼球反光壳/颈环焊接/额外配件 NIF）？", False):
-        cfg.head.skip_mouth_interior = _ask_bool("  跳过口腔与牙齿内构以减少三角面？", cfg.head.skip_mouth_interior)
-        cfg.head.skip_eye_overlay = _ask_bool("  跳过透明眼球反光外层（建议开启，防 HD2 发白）？", cfg.head.skip_eye_overlay)
-        cfg.head.align_neck_seam = _ask_bool("  启用颈环 360° 无缝焊接？", cfg.head.align_neck_seam)
-        cur_ex = ",".join(cfg.head.extra_head_nifs)
-        raw_ex = _ask_str("  额外头部配件 NIF（如兽耳/发饰，逗号分隔）", cur_ex)
-        cfg.head.extra_head_nifs = [x.strip() for x in raw_ex.split(",") if x.strip()]
-
-
 def _step_4_outfit(cfg: ProjectConfig) -> None:
-    print("\n================ [第 4/7 步] 天际服装 Mod、部件与配色 ================")
+    print("\n================ [第 3/6 步] 天际服装 Mod、部件与配色 ================")
     outfit_mods = discover_outfit_mods(cfg)
     om_items = [
         {
@@ -360,7 +259,7 @@ def _step_4_outfit(cfg: ProjectConfig) -> None:
 
 
 def _step_5_and_6_rig_and_materials(cfg: ProjectConfig) -> None:
-    print("\n================ [第 5~6/7 步] 骨架体态、物理链与材质处理 ================")
+    print("\n================ [第 4~5/6 步] 骨架体态、物理链与材质处理 ================")
     print(
         f"  当前配置: IAS自定义女骨={cfg.rig.ias_custom_skeleton}, 体态强度={cfg.rig.ias_posture_strength}, "
         f"物理骨={cfg.rig.export_jigglebones} (胸臀={cfg.rig.ias_breast_butt_physics}, 碰撞体={cfg.rig.ias_body_colliders}), "
@@ -369,7 +268,7 @@ def _step_5_and_6_rig_and_materials(cfg: ProjectConfig) -> None:
     if not _ask_bool("是否调整骨架、体态、物理或材质高级选项？", False):
         return
 
-    print("\n--- 第 5 步：骨架、体态与物理 ---")
+    print("\n--- 第 4 步：骨架、体态与物理 ---")
     cfg.rig.ias_custom_skeleton = _ask_bool("启用 IAS 自定义女性比例骨骼？", cfg.rig.ias_custom_skeleton)
     if cfg.rig.ias_custom_skeleton:
         cfg.rig.ias_posture_strength = _ask_float("女性静息体态修正强度 (0.0..1.5)", cfg.rig.ias_posture_strength, 0.0, 1.5)
@@ -382,7 +281,7 @@ def _step_5_and_6_rig_and_materials(cfg: ProjectConfig) -> None:
         cfg.rig.jiggle_stiffness = _ask_float("物理弹簧刚度", cfg.rig.jiggle_stiffness, 1.0, 2000.0)
         cfg.rig.jiggle_damping = _ask_float("物理弹簧阻尼", cfg.rig.jiggle_damping, 0.0, 200.0)
 
-    print("\n--- 第 6 步：材质与贴图 ---")
+    print("\n--- 第 5 步：材质与贴图 ---")
     cfg.materials.max_texture_size = _ask_int("贴图最大边长上限 (1024/2048/4096)", cfg.materials.max_texture_size, 256, 8192)
     cfg.materials.convert_msn_to_tsn = _ask_bool("写实头模 _msn 转切线空间法线？", cfg.materials.convert_msn_to_tsn)
     cfg.materials.include_normal_maps = _ask_bool("导出服装法线贴图 (_n.dds)？", cfg.materials.include_normal_maps)
@@ -390,10 +289,57 @@ def _step_5_and_6_rig_and_materials(cfg: ProjectConfig) -> None:
     cfg.materials.semi_transparent_dither = _ask_bool("对半透明衣物启用 alpha_test 抖动透明？", cfg.materials.semi_transparent_dither)
     if cfg.materials.semi_transparent_dither:
         cfg.materials.alpha_test_threshold = _ask_float("Alpha 裁切阈值 (0.05..0.95)", cfg.materials.alpha_test_threshold, 0.05, 0.95)
+    from .material_presets import (
+        list_material_presets,
+        list_outfit_material_profiles,
+        parse_material_preset_cli_args,
+        resolve_profile_name,
+        suggest_outfit_material_profile,
+    )
+
+    suggested_prof = suggest_outfit_material_profile(
+        config_name=cfg.name,
+        outfit_mod_dir=cfg.outfit.mod_dir,
+    )
+    if suggested_prof is not None and not cfg.materials.material_profile:
+        print(f"  [推荐材质方案] 检测到服装匹配内置材质方案: {suggested_prof.name} ({suggested_prof.label_zh})")
+    prof_names = ", ".join(p.name for p in list_outfit_material_profiles())
+    raw_prof = _ask_str(
+        f"  选择整套服装材质升级方案（可选: {prof_names}；输入 none 清空）",
+        cfg.materials.material_profile or (suggested_prof.name if suggested_prof is not None else ""),
+    )
+    if not raw_prof.strip() or raw_prof.strip().lower() in ("none", "off", "clear"):
+        cfg.materials.material_profile = ""
+    else:
+        canon_prof = resolve_profile_name(raw_prof)
+        if canon_prof is None:
+            print(f"  [!] 未识别的材质方案 '{raw_prof}'（保持原设置）")
+        else:
+            cfg.materials.material_profile = canon_prof
+
+    cfg.materials.zero_prereq_presets = _ask_bool(
+        "强制材质预设保持零前置包（不引入半透明 render_config 前置 ZIP）？",
+        cfg.materials.zero_prereq_presets,
+    )
+    cfg.materials.auto_material_presets = _ask_bool(
+        "自动按天际 NIF 着色器与部件名匹配材质多样性预设（黑丝/薄纱/金属/皮革/丝绒等）？",
+        cfg.materials.auto_material_presets,
+    )
+    if _ask_bool("是否为指定部件手动设置材质预设（如 stocking=stocking, jacket=iridescent_pvc）？", bool(cfg.materials.material_presets)):
+        print("  可选预设: " + ", ".join(p.name for p in list_material_presets()))
+        cur_mp = ", ".join(f"{k}={v}" for k, v in cfg.materials.material_presets.items())
+        raw_mp = _ask_str("  输入 部件子串=预设名（逗号分隔，留空清空）", cur_mp)
+        if not raw_mp.strip():
+            cfg.materials.material_presets = {}
+        else:
+            try:
+                cfg.materials.material_presets = parse_material_preset_cli_args([x.strip() for x in raw_mp.split(",") if x.strip()])
+            except ValueError as exc:
+                print(f"  [!] 材质预设解析失败（保持原设置）: {exc}")
 
 
 def _step_7_export(cfg: ProjectConfig) -> None:
-    print("\n================ [第 7/7 步] 目标护甲、输出模式与导出设置 ================")
+    print("\n================ [第 6/6 步] 目标护甲、输出模式与导出设置 ================")
     detected_armor = ""
     if cfg.body.preset == "hd2_mod" and cfg.body.base_hd2_mod:
         try:
@@ -434,7 +380,7 @@ def _step_7_export(cfg: ProjectConfig) -> None:
         cfg.hd2.output_mode = raw_m
 
     # Suggest a sensible default mod name when still generic
-    if cfg.name == "skyrim_erin_outfit" and cfg.outfit.mod_dir:
+    if cfg.name in ("skyrim_to_hd2_outfit", "skyrim_erin_outfit") and cfg.outfit.mod_dir:
         raw_stem = Path(cfg.outfit.mod_dir).name.lower()
         clean_stem = "".join(c if c.isalnum() else "_" for c in raw_stem).strip("_")
         while "__" in clean_stem:
@@ -443,7 +389,8 @@ def _step_7_export(cfg: ProjectConfig) -> None:
             cfg.name = clean_stem[:40]
     cfg.name = _ask_str("输入输出 Mod 名称", cfg.name)
     default_out = str(Path(__file__).resolve().parent.parent / "out" / cfg.name)
-    cfg.output_dir = _ask_str("输入构建输出目录", cfg.output_dir if "skyrim_erin_outfit" not in cfg.output_dir else default_out)
+    is_generic_out = any(tok in cfg.output_dir for tok in ("skyrim_to_hd2_outfit", "skyrim_erin_outfit"))
+    cfg.output_dir = _ask_str("输入构建输出目录", default_out if is_generic_out else cfg.output_dir)
 
     cfg.hd2.package_as_zip = _ask_bool("自动打包为可导入的 .zip 归档？", cfg.hd2.package_as_zip)
     cfg.hd2.lift_sole_to_ground = _ask_bool("启用高跟/鞋底贴地抬升？", cfg.hd2.lift_sole_to_ground)
@@ -451,14 +398,14 @@ def _step_7_export(cfg: ProjectConfig) -> None:
 
 
 def run_interactive_wizard(cfg: ProjectConfig, output_config_path: str | Path = "") -> Path:
-    """Walk the user through all 7 conversion steps interactively and save the resulting config JSON."""
+    """Walk the user through all 6 conversion steps interactively and save the resulting config JSON."""
     print("\n============================================================")
     print("       SkyrimToHD2 全流程交互向导（每步回车保留默认值）")
+    print("  [免责声明] 使用他人 Mod/模型制作与发布前请务必征得原作者同意。")
     print("============================================================")
 
     _step_1_body(cfg)
     _step_2_bodyslide(cfg)
-    _step_3_head(cfg)
     _step_4_outfit(cfg)
     _step_5_and_6_rig_and_materials(cfg)
     _step_7_export(cfg)

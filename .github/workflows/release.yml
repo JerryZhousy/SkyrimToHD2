@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (leave blank to use pyproject.toml version, e.g. 0.1.0)"
+        required: false
+        default: ""
+        type: string
+      draft:
+        description: "Create as a draft release for manual review before publishing"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark release as a prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve release version and tag
+        id: meta
+        run: |
+          python - <<'PY'
+          import os, pathlib, re
+          raw = os.environ.get("INPUT_VERSION", "").strip().lstrip("vV")
+          if not raw:
+              txt = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+              m = re.search(r'^version\s*=\s*"([^"]+)"', txt, re.MULTILINE)
+              if not m:
+                  raise SystemExit("Could not resolve version from pyproject.toml")
+              raw = m.group(1)
+          tag = f"v{raw}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={raw}\n")
+              out.write(f"tag={tag}\n")
+          print(f"Resolved version={raw}, tag={tag}")
+          PY
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+
+      - name: Build Windows and Linux release archives
+        run: |
+          python tools/build_release.py \
+            --platform all \
+            --version "${{ steps.meta.outputs.version }}" \
+            --out-dir dist_release
+
+      - name: Verify release artifacts
+        run: |
+          ls -lh dist_release
+          cat dist_release/SHA256SUMS.txt
+          (cd dist_release && sha256sum -c SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "SkyrimToHD2 ${{ steps.meta.outputs.tag }}"
+          draft: ${{ inputs.draft }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          body: |
+            - **Windows**: `SkyrimToHD2-${{ steps.meta.outputs.tag }}-windows.zip` (also published on Nexus Mods / AyakaMods)
+            - **Linux**: `SkyrimToHD2-${{ steps.meta.outputs.tag }}-linux.tar.gz`
+            - Checksums: `SHA256SUMS.txt`
+
+            > **Disclaimer**: SkyrimToHD2 ships no game or mod assets and relies heavily on other creators' mods/assets. Obtain explicit permission from original authors before converting or redistributing third-party content. Published outputs must credit `SkyrimToHD2`.
+          files: |
+            dist_release/SkyrimToHD2-${{ steps.meta.outputs.tag }}-windows.zip
+            dist_release/SkyrimToHD2-${{ steps.meta.outputs.tag }}-linux.tar.gz
+            dist_release/SHA256SUMS.txt
