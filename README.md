@@ -23,6 +23,9 @@
 > - **路线 2 — HD2 Mod 素体（`hd2_mod`，默认）**：以现成 HD2 角色 Mod 为基底，用无头 Blender + `third_party/hd2sdk_ce` 拟合天际服装，**目前最稳定推荐**。
 > - 原先的纯 Python 天际自建素体/捏脸路线（`erin` / `3ba`）已移除。
 
+> [!NOTE]
+> **AI 生成声明（AI-Generated Content Disclosure）**：本项目主体代码、脚本、逆向文档与自动化测试均由作者主导需求、审阅与实机验证，并主要借助生成式 AI 编程代理（LLM）编写生成。工具本身不包含任何 AI 生成的模型、贴图、语音或受版权保护的游戏资产。在 Nexus Mods / AyakaMods 等平台发布时已按平台规范标注为 `AI-Generated Content`。
+
 ---
 
 ## 素体路线总览

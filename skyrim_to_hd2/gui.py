@@ -54,7 +54,10 @@ DISCLAIMER_BODY = (
     "   严禁对未获授权的付费、私密或禁止移植资源进行转制与公开发布。任何因未授权使用、\n"
     "   侵权、违反原协议或平台规则产生的纠纷、下架、封号或法律责任，以及 Helldivers 2\n"
     "   反作弊与游戏运行风险，均由使用者本人自行承担，与本工具作者及贡献者无关。\n"
-    "   All legal, copyright, platform, and anti-cheat risks rest solely with the user."
+    "   All legal, copyright, platform, and anti-cheat risks rest solely with the user.\n"
+    "\n"
+    "4. 【AI 生成声明 / AI Disclosure】\n"
+    "   本工具主体代码与文档主要由 AI 编程代理生成，经作者审阅与测试；不含 AI 生成的模型/贴图资产。"
 )
 
 

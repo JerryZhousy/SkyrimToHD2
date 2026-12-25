@@ -83,6 +83,8 @@ jobs:
             - Checksums: `SHA256SUMS.txt`
 
             > **Disclaimer**: SkyrimToHD2 ships no game or mod assets and relies heavily on other creators' mods/assets. Obtain explicit permission from original authors before converting or redistributing third-party content. Published outputs must credit `SkyrimToHD2`.
+            >
+            > **AI Disclosure**: The majority of this tool's code, documentation, and tests were generated using generative AI coding agents (LLMs), directed, reviewed, and tested by the author. No AI-generated textures, meshes, voices, or copyrighted game assets are included.
           files: |
             dist_release/SkyrimToHD2-${{ steps.meta.outputs.tag }}-windows.zip
             dist_release/SkyrimToHD2-${{ steps.meta.outputs.tag }}-linux.tar.gz

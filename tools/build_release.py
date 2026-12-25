@@ -46,6 +46,10 @@ By default (`--mode both`), a single build outputs both:
 4. **No Game or Mod Assets Included**: This tool ships no Skyrim, VRChat, Helldivers 2, or third-party mod copyrighted assets. You must supply your own local installations and legally obtained files.
 5. **Anti-Cheat / Modding Disclaimer**: Helldivers 2 is a multiplayer game with anti-cheat measures. Although client-side cosmetic mods are widely used, modding is done entirely at your own risk.
 
+## AI-Generated Content Disclosure
+
+The majority of this tool's source code, scripts, technical documentation, and automated tests were generated with the assistance of generative AI coding agents (LLMs), directed, reviewed, and tested in-game by the author. This release contains no AI-generated meshes, textures, voices, or copyrighted game assets. On platforms with AI disclosure policies (such as Nexus Mods and AyakaMods), this project is labeled as `AI-Generated Content`.
+
 ## Quick Start
 
 ### Prerequisites
