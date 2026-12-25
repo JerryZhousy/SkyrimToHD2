@@ -516,37 +516,54 @@ class TestConfigAndCli(unittest.TestCase):
 
     def test_cli_disclaimer_confirmation_gate(self) -> None:
         from skyrim_to_hd2.cli import _confirm_disclaimer
+        from skyrim_to_hd2.disclaimer import is_disclaimer_accepted, reset_disclaimer_acceptance
         import io
+        import os
         from contextlib import redirect_stdout, redirect_stderr
 
         parser = _build_parser()
-        # Non-interactive without --accept-disclaimer must refuse
         args_no = parser.parse_args(["build"])
-        with mock.patch("sys.stdin.isatty", return_value=False), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            self.assertFalse(_confirm_disclaimer(args_no, "build"))
-
-        # Explicit --accept-disclaimer succeeds even when non-interactive
         args_ok = parser.parse_args(["build", "--accept-disclaimer"])
-        with mock.patch("sys.stdin.isatty", return_value=False), redirect_stdout(io.StringIO()):
-            self.assertTrue(_confirm_disclaimer(args_ok, "build"))
 
-        # Interactive mode requires exact YES or 同意 (rejects empty / single 'y')
-        for bad_ans in ("", "n", "y", "maybe"):
-            with (
-                mock.patch("sys.stdin.isatty", return_value=True),
-                mock.patch("builtins.input", return_value=bad_ans),
-                redirect_stdout(io.StringIO()),
-                redirect_stderr(io.StringIO()),
-            ):
-                self.assertFalse(_confirm_disclaimer(args_no, "build"))
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"SKYRIM_TO_HD2_STATE_DIR": tmp}):
+                # Non-interactive first run without --accept-disclaimer must refuse
+                with mock.patch("sys.stdin.isatty", return_value=False), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertFalse(_confirm_disclaimer(args_no, "build"))
+                self.assertFalse(is_disclaimer_accepted())
 
-        for good_ans in ("YES", "yes", "  Yes  ", "同意"):
-            with (
-                mock.patch("sys.stdin.isatty", return_value=True),
-                mock.patch("builtins.input", return_value=good_ans),
-                redirect_stdout(io.StringIO()),
-            ):
-                self.assertTrue(_confirm_disclaimer(args_no, "build"))
+                # Explicit --accept-disclaimer succeeds and persists acceptance
+                with mock.patch("sys.stdin.isatty", return_value=False), redirect_stdout(io.StringIO()):
+                    self.assertTrue(_confirm_disclaimer(args_ok, "build"))
+                self.assertTrue(is_disclaimer_accepted())
+
+                # Subsequent non-interactive run WITHOUT flag passes silently without re-prompting
+                buf_skip = io.StringIO()
+                with mock.patch("sys.stdin.isatty", return_value=False), redirect_stdout(buf_skip):
+                    self.assertTrue(_confirm_disclaimer(args_no, "build"))
+                self.assertEqual(buf_skip.getvalue(), "")
+
+                # Interactive mode requires exact YES or 同意 (rejects empty / single 'y')
+                for bad_ans in ("", "n", "y", "maybe"):
+                    reset_disclaimer_acceptance()
+                    with (
+                        mock.patch("sys.stdin.isatty", return_value=True),
+                        mock.patch("builtins.input", return_value=bad_ans),
+                        redirect_stdout(io.StringIO()),
+                        redirect_stderr(io.StringIO()),
+                    ):
+                        self.assertFalse(_confirm_disclaimer(args_no, "build"))
+                    self.assertFalse(is_disclaimer_accepted())
+
+                for good_ans in ("YES", "yes", "  Yes  ", "同意"):
+                    reset_disclaimer_acceptance()
+                    with (
+                        mock.patch("sys.stdin.isatty", return_value=True),
+                        mock.patch("builtins.input", return_value=good_ans),
+                        redirect_stdout(io.StringIO()),
+                    ):
+                        self.assertTrue(_confirm_disclaimer(args_no, "build"))
+                    self.assertTrue(is_disclaimer_accepted())
 
     def test_esp_txst_and_subfolder_same_nif_variants(self) -> None:
         from skyrim_to_hd2.mo2 import Mo2Vfs

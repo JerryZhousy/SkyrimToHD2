@@ -28,7 +28,7 @@ python -m skyrim_to_hd2 list-material-profiles
 ## Standard Conversion Workflow
 
 1. Run `python -m skyrim_to_hd2 inspect -c configs/<name>.json` and confirm outfit parts, colors, conflicts, and original-author permission with the user.
-2. Build with diagnostics enabled (explicitly pass `--accept-disclaimer` only after user confirmation):
+2. Build with diagnostics enabled (on first run, pass `--accept-disclaimer` only after user confirmation; acceptance is saved locally):
    `python -m skyrim_to_hd2 build -c configs/<name>.json --preview-diagnostics fit normals --accept-disclaimer`
 3. Visually inspect `*_preview_*.png`, `*_diag_fit.png` (red = clipping), and `*_diag_normals.png` (magenta = inverted normals); tune `clearance_mm`, `surface_fit_strength`, `exclude_nifs`, or `material_presets` and rebuild until clean.
 4. Confirm `build_report.json` has no unexpected warnings, strict import checks pass, and deliver final preview images + output ZIP path(s).

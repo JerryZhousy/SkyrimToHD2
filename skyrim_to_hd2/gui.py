@@ -1,8 +1,8 @@
 """Desktop GUI for SkyrimToHD2 built with standard-library tkinter/ttk.
 
 Provides visual configuration for both active routes (Route 1: VRChat, Route 2: HD2 base mod),
-inspect/prereq/build actions, live log output, and a mandatory modal disclaimer confirmation
-dialog that must be explicitly accepted before producing any mod files.
+inspect/prereq/build actions, live log output, and a first-run modal disclaimer confirmation
+dialog that remembers acceptance locally across runs.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ from .disclaimer import (
     DISCLAIMER_BODY,
     DISCLAIMER_CHECKBOX_LABEL,
     DISCLAIMER_TITLE,
+    is_disclaimer_accepted,
+    record_disclaimer_acceptance,
 )
 from .hd2_base_mod import discover_hd2_base_mods
 from .ias_exporter import list_ias_armors
@@ -345,10 +347,14 @@ class OutfitPartSelectorDialog(tk.Toplevel):
         self.destroy()
 
 
-def ask_disclaimer_confirmation(parent: tk.Misc, action_label: str) -> bool:
-    """Show the modal disclaimer dialog and return True only when explicitly accepted."""
+def ask_disclaimer_confirmation(parent: tk.Misc, action_label: str, *, force: bool = False) -> bool:
+    """Show the modal disclaimer dialog on first run (or when `force=True`) and persist acceptance."""
+    if not force and is_disclaimer_accepted():
+        return True
     dlg = DisclaimerDialog(parent, action_label)
     parent.wait_window(dlg)
+    if dlg.accepted:
+        record_disclaimer_acceptance("gui")
     return dlg.accepted
 
 
@@ -497,6 +503,7 @@ class SkyrimToHD2App(tk.Tk):
         self.cb_quick_cfg.pack(side="left", padx=(0, 4))
         self.cb_quick_cfg.bind("<<ComboboxSelected>>", self._on_pick_quick_config)
         ttk.Button(tbtns, text="刷新", width=5, command=self._refresh_quick_configs).pack(side="left", padx=(0, 10))
+        ttk.Button(tbtns, text="免责声明", width=8, command=lambda: ask_disclaimer_confirmation(self, "查看免责声明", force=True)).pack(side="right", padx=(6, 0))
         ttk.Label(
             tbtns,
             text="使用他人资产前须征得原作者同意",

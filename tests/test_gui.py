@@ -24,11 +24,34 @@ from skyrim_to_hd2.selector import apply_part_selection
 class TestGuiHelpers(unittest.TestCase):
     def test_disclaimer_content_mentions_permission_credit_and_liability(self) -> None:
         self.assertIn("免责声明", DISCLAIMER_TITLE)
+        self.assertIn("首次", DISCLAIMER_TITLE)
+        self.assertIn("不再重复", DISCLAIMER_BODY)
         self.assertIn("征得原作者明确同意", DISCLAIMER_BODY)
         self.assertIn("Obtain explicit permission", DISCLAIMER_BODY)
         self.assertIn("SkyrimToHD2", DISCLAIMER_BODY)
         self.assertIn("https://github.com/JerryZhousy/SkyrimToHD2", DISCLAIMER_BODY)
         self.assertIn("自行承担", DISCLAIMER_BODY)
+
+    def test_disclaimer_acceptance_persists_per_version(self) -> None:
+        import os
+        from unittest import mock
+        from skyrim_to_hd2.disclaimer import (
+            DISCLAIMER_VERSION,
+            is_disclaimer_accepted,
+            record_disclaimer_acceptance,
+            reset_disclaimer_acceptance,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"SKYRIM_TO_HD2_STATE_DIR": tmp}):
+                self.assertFalse(is_disclaimer_accepted())
+                saved = record_disclaimer_acceptance("test")
+                self.assertTrue(saved.is_file())
+                self.assertTrue(is_disclaimer_accepted())
+                self.assertFalse(is_disclaimer_accepted(version="9999-01-01"))
+                self.assertTrue(is_disclaimer_accepted(version=DISCLAIMER_VERSION))
+                self.assertTrue(reset_disclaimer_acceptance())
+                self.assertFalse(is_disclaimer_accepted())
 
     def test_cli_gui_subcommand_parses(self) -> None:
         parser = _build_parser()

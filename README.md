@@ -11,7 +11,7 @@
 
 > [!CAUTION]
 > **免责声明与原作者授权要求（Disclaimer & Original Author Permissions）**：
-> - **为什么每次构建前都需要确认声明**：本工具本身不含任何模型或贴图，强依赖其他作者制作的 Mod 与资产才能完成转换；为尊重原作者劳动成果并避免版权与授权纠纷，CLI 与 GUI 在每次产出 Mod 文件前都会弹出/打印本声明并要求手动确认。
+> - **首次使用确认**：本工具本身不含任何模型或贴图，强依赖其他作者制作的 Mod 与资产才能完成转换；为尊重原作者劳动成果并避免版权与授权纠纷，CLI 与 GUI 在**首次**产出 Mod 文件前会弹出/打印本声明并要求手动确认一次。确认状态保存在本机用户目录（Windows：`%LOCALAPPDATA%\SkyrimToHD2\disclaimer_accepted.json`；Linux：`~/.config/skyrim-to-hd2/disclaimer_accepted.json`），后续运行不再重复提示（若声明版本更新则会重新提示；GUI 顶部也保留「免责声明」按钮供随时查阅）。
 > - **使用他人资产前必须征得同意**：本工具仅提供本地格式转换与骨骼/材质适配技术能力，**不授予任何第三方资源的转换或再分发许可**。若您使用他人制作的天际 SE 服装 Mod、HD2 角色 Mod、VRChat 模型/服装、贴图或预设来制作 Mod（尤其是公开发布、分享或二改上传时），**必须事先查阅原协议并征得原作者明确同意**，同时按原作者要求署名。
 > - **禁止未经授权的搬运与侵权分发**：严禁利用本工具对未获授权的付费、私密或禁止移植/禁止再分发的资源进行转制与公开发布。任何因未经授权使用、侵权、违反原 Mod 许可协议或违反平台规则所引发的纠纷、下架、封号或法律责任，**均由使用者本人自行承担，与 `SkyrimToHD2` 工具作者及贡献者无关**。
 > - **不含游戏与 Mod 资产**：本仓库及发布包不包含任何 Helldivers 2、Skyrim SE、VRChat 或第三方 Mod 的模型、贴图或其他版权资源；所有输入素材均需由使用者自行合法获取。
@@ -103,7 +103,7 @@ python -m skyrim_to_hd2 gui
 python -m skyrim_to_hd2 gui -c configs\my_outfit.json
 ```
 
-基于标准库 `tkinter`，支持可视化选择路线 1 / 路线 2、快速切换 `configs/*.json`、异步扫描本地 Mod/预设/护甲、弹窗可视化选择部件与配色（自动规避 `exclude_nifs` 子串冲突）、预览材质推荐、配置校验、`doctor` 环境自检、诊断图开关、预览图一键打开与着色日志（带清空/复制）；点击「开始构建」或「刷新半透前提包」时会先校验配置，再弹出模态免责声明窗口，必须手动勾选同意后才能继续。
+基于标准库 `tkinter`，支持可视化选择路线 1 / 路线 2、快速切换 `configs/*.json`、异步扫描本地 Mod/预设/护甲、弹窗可视化选择部件与配色（自动规避 `exclude_nifs` 子串冲突）、预览材质推荐、配置校验、`doctor` 环境自检、诊断图开关、预览图一键打开与着色日志（带清空/复制）；首次点击「开始构建」或「刷新半透前提包」时会先校验配置，再弹出模态免责声明窗口确认一次（确认状态写入本机用户目录，后续不再重复弹窗，亦可点击顶部「免责声明」随时查阅）。
 
 ### 1. 查询可用资源
 
@@ -148,10 +148,10 @@ python -m skyrim_to_hd2 inspect -c configs\my_template.json
 可参考模板 [configs/example_hd2mod.example.json](configs/example_hd2mod.example.json)（路线 2 主力）或 `configs/example_vrc_*.example.json`（路线 1 VRChat）：
 
 ```powershell
-# 标准构建（同时产出 IAS 双包与原生直装包；执行时会打印免责声明并要求输入 YES 或 同意）
+# 标准构建（同时产出 IAS 2.0 单包与原生直装包；首次执行时会打印免责声明并要求输入 YES 或 同意，确认后本地记住）
 python -m skyrim_to_hd2 build -c configs\my_outfit.json
 
-# 非交互/脚本调用时需显式附加 --accept-disclaimer
+# 非交互/脚本首次调用时可附加 --accept-disclaimer 确认并记录状态
 python -m skyrim_to_hd2 build -c configs\my_outfit.json --accept-disclaimer
 
 # 切换基底角色 / 目标护甲 / 配色 / 女性体态强度

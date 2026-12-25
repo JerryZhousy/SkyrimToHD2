@@ -10,7 +10,13 @@ from typing import Any
 
 from .bodyslide import discover_all_presets
 from .config import ProjectConfig, ValidationIssue
-from .disclaimer import format_cli_disclaimer, is_disclaimer_accepted_answer
+from .disclaimer import (
+    DISCLAIMER_VERSION,
+    format_cli_disclaimer,
+    is_disclaimer_accepted,
+    is_disclaimer_accepted_answer,
+    record_disclaimer_acceptance,
+)
 from .hd2_anim import (
     TYPE_ANIMATION,
     TYPE_BONES,
@@ -329,7 +335,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_pipeline_args(p_sel)
 
     # gui (desktop graphical interface)
-    p_gui = sub.add_parser("gui", help="Launch the desktop GUI (includes mandatory popup disclaimer before building)")
+    p_gui = sub.add_parser("gui", help="Launch the desktop GUI (includes first-run popup disclaimer before building)")
     p_gui.add_argument("--config", "-c", help="Optional JSON/YAML config file to load on startup")
 
     # wizard / interactive (full interactive configurator)
@@ -385,7 +391,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument(
         "--accept-disclaimer",
         action="store_true",
-        help="Explicitly accept the original-author permission and liability disclaimer (required for non-interactive runs)",
+        help="Accept and remember the first-run permission/liability disclaimer non-interactively",
     )
 
     # compress (standalone post-build recompression of existing packages)
@@ -688,24 +694,29 @@ def _print_build_report(report) -> None:
 
 
 def _confirm_disclaimer(args: argparse.Namespace, action: str = "build") -> bool:
-    """Display the permission & liability disclaimer and require explicit confirmation before emitting mods."""
+    """Require one-time confirmation of the permission & liability disclaimer (saved locally)."""
+    if is_disclaimer_accepted():
+        return True
     print(format_cli_disclaimer(action))
     if getattr(args, "accept_disclaimer", False):
-        print("[Disclaimer] Confirmed via --accept-disclaimer.\n")
+        saved = record_disclaimer_acceptance("cli-flag")
+        print(f"[Disclaimer] Confirmed via --accept-disclaimer (v{DISCLAIMER_VERSION}, saved to {saved}).\n")
         return True
     if not sys.stdin.isatty():
         print(
-            "Error: manual disclaimer confirmation is required before producing mod files. "
-            "Run in an interactive terminal or pass --accept-disclaimer to confirm explicitly.",
+            "Error: first-run disclaimer confirmation is required before producing mod files. "
+            "Run in an interactive terminal once or pass --accept-disclaimer to confirm and remember.",
             file=sys.stderr,
         )
         return False
     try:
-        answer = input("请输入 YES（或 同意）确认已阅读并遵守上述声明以继续 / Type YES to continue: ").strip()
+        answer = input("请输入 YES（或 同意）确认已阅读并遵守上述声明（后续不再重复提示）/ Type YES to continue: ").strip()
     except (EOFError, KeyboardInterrupt):
         print("\n[Cancelled] 未确认免责声明，已中止操作。", file=sys.stderr)
         return False
     if is_disclaimer_accepted_answer(answer):
+        saved = record_disclaimer_acceptance("cli-prompt")
+        print(f"[Disclaimer] 已记录首次确认状态 (v{DISCLAIMER_VERSION}): {saved}，后续运行不再重复提示。\n")
         return True
     print("[Cancelled] 未输入 YES 或 同意，已中止操作。", file=sys.stderr)
     return False
