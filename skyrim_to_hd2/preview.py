@@ -896,24 +896,47 @@ def _closest_point_on_triangles_batch(
 
     # Edge / vertex region fallbacks (applied only where the barycentric solution escaped)
     inside = (u >= 0.0) & (v >= 0.0) & (w >= 0.0)
-    t_ab = np.clip(np.where(np.abs(d1 - d3) > 1e-20, d1 / np.where(np.abs(d1 - d3) > 1e-20, d1 - d3, 1.0), 0.0), 0.0, 1.0)
-    t_ac = np.clip(np.where(np.abs(d2 - d6) > 1e-20, d2 / np.where(np.abs(d2 - d6) > 1e-20, d2 - d6, 1.0), 0.0), 0.0, 1.0)
-    t_bc = np.clip(np.where(np.abs(d3 - d5) > 1e-20, d3 / np.where(np.abs(d3 - d5) > 1e-20, d3 - d5, 1.0), 0.0), 0.0, 1.0)
+    denom_ab = d1 - d3
+    denom_ac = d2 - d6
+    denom_bc = (d4 - d3) + (d5 - d6)
+    t_ab = np.clip(
+        np.where(np.abs(denom_ab) > 1e-20, d1 / np.where(np.abs(denom_ab) > 1e-20, denom_ab, 1.0), 0.0),
+        0.0,
+        1.0,
+    )
+    t_ac = np.clip(
+        np.where(np.abs(denom_ac) > 1e-20, d2 / np.where(np.abs(denom_ac) > 1e-20, denom_ac, 1.0), 0.0),
+        0.0,
+        1.0,
+    )
+    t_bc = np.clip(
+        np.where(
+            np.abs(denom_bc) > 1e-20,
+            (d4 - d3) / np.where(np.abs(denom_bc) > 1e-20, denom_bc, 1.0),
+            0.0,
+        ),
+        0.0,
+        1.0,
+    )
     on_ab = a + ab * t_ab[..., None]
     on_ac = a + ac * t_ac[..., None]
     on_bc = b + (c - b) * t_bc[..., None]
 
     region_a = (d1 <= 0.0) & (d2 <= 0.0)
-    region_b = (d3 >= 0.0) & (d5 >= d3)
-    region_c = (d6 >= 0.0) & (d4 >= d6)
+    region_b = (d3 >= 0.0) & (d4 <= d3)
+    region_c = (d6 >= 0.0) & (d5 <= d6)
     edge_ab = (~inside) & (~region_a) & (~region_b) & (~region_c) & (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
     edge_ac = (~inside) & (~region_a) & (~region_b) & (~region_c) & (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+    edge_bc = (
+        (~inside) & (~region_a) & (~region_b) & (~region_c)
+        & (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
+    )
 
     closest = np.where(edge_ab[..., None], on_ab, closest)
     closest = np.where(edge_ac[..., None], on_ac, closest)
-    closest = np.where((~inside & ~region_a & ~region_b & region_c)[..., None], on_bc, closest)
-    closest = np.where((region_c & ~region_b & ~region_a)[..., None], c, closest)
-    closest = np.where((region_b & ~region_a)[..., None], b, closest)
+    closest = np.where(edge_bc[..., None], on_bc, closest)
+    closest = np.where(region_c[..., None], c, closest)
+    closest = np.where(region_b[..., None], b, closest)
     closest = np.where(region_a[..., None], a, closest)
 
     diff = p - closest
