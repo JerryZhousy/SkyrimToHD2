@@ -52,7 +52,7 @@ The majority of this tool's source code, scripts, technical documentation, and a
 
 ## Tip: Hand Off to a Local AI Agent (End-to-End Workflow)
 
-If you use a local AI coding agent with terminal and vision capabilities (such as Claude Code, Codex, or Antigravity), you can hand this project (cloning the GitHub repo is recommended so it also gets `AGENTS.md` and `docs/agent/interactive-outfit-workflow.md`) along with your authorized local mod/asset paths to the AI and let it run the full workflow — including **visual clipping/normal checks** — and deliver the final previews and mod package.
+If you use a local AI coding agent with terminal and vision capabilities (such as Claude Code, Codex, or Antigravity), you can hand this folder directly (this release package already bundles `AGENTS.md` and the active `docs/agent/` workflow docs) along with your authorized local mod/asset paths to the AI and let it run the full workflow — including **visual clipping/normal checks** — and deliver the final previews and mod package.
 
 Example prompt you can copy and paste:
 
@@ -209,8 +209,11 @@ FORBIDDEN_TOKENS = (
     "hd2sdk_ce.ini",
     "console/",
     ".bridge/",
-    "docs/agent/",
-    "AGENTS.md",
+    "docs/agent/archive/",
+    "docs/agent/bridge/",
+    "ai-studio-bridge",
+    "bridge-api",
+    "cloud-agent-rules",
     "agent_report",
     "bridge_verify",
     "cat_walker_milltina_o3_uf16.json",
@@ -265,8 +268,25 @@ def collect_entries(platform: str) -> list[tuple[str, bytes, int]]:
     """Return list of `(archive_rel_path, content_bytes, unix_mode)` for a target platform."""
     entries: list[tuple[str, bytes, int]] = []
 
-    for name in ("pyproject.toml", ".env.example", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md"):
+    for name in ("pyproject.toml", ".env.example", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "AGENTS.md"):
         entries.append((name, (REPO_ROOT / name).read_bytes(), 0o644))
+
+    # Active AI agent workflow docs (exclude historical docs/agent/archive/)
+    agent_docs = [
+        "docs/AGENTS.md",
+        "docs/agent/README.md",
+        "docs/agent/interactive-outfit-workflow.md",
+        "docs/agent/status-and-handover.md",
+        "docs/agent/constraints-and-protocols.md",
+    ]
+    for rel_doc in agent_docs:
+        p = REPO_ROOT / rel_doc
+        if p.is_file():
+            entries.append((rel_doc, p.read_bytes(), 0o644))
+    constraints_dir = REPO_ROOT / "docs" / "agent" / "constraints"
+    if constraints_dir.is_dir():
+        for p in sorted(constraints_dir.glob("*.md")):
+            entries.append((f"docs/agent/constraints/{p.name}", p.read_bytes(), 0o644))
 
     if platform == "windows":
         entries.append(("README_EN.md", README_EN.replace("\n", "\r\n").encode("utf-8"), 0o644))

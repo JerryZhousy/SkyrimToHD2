@@ -45,7 +45,7 @@
 
 ## 进阶用法：交给本地 AI Agent 一条龙制作
 
-如果你平时使用支持终端执行与看图的本地 AI 编程 Agent（如 Claude Code、Codex、Antigravity 等），完全可以直接把本仓库（建议 `git clone` 完整仓库以带上 [AGENTS.md](AGENTS.md) 与 [docs/agent/interactive-outfit-workflow.md](docs/agent/interactive-outfit-workflow.md)）连同你已获授权的本地 Mod / 资产路径交给 AI，让它代跑全流程：检查环境 → 扫描部件与配色 → 构建（含 `--preview-diagnostics fit normals` 诊断图）→ **看图排查穿模、翻面与贴图异常** → 自动调参重跑 → 最后把预览图和成品 Mod ZIP 一起交给你。
+如果你平时使用支持终端执行与看图的本地 AI 编程 Agent（如 Claude Code、Codex、Antigravity 等），完全可以直接把本工具目录（发布包与仓库均已内置 [AGENTS.md](AGENTS.md) 与活跃的 `docs/agent/` 工作流文档，含 [interactive-outfit-workflow.md](docs/agent/interactive-outfit-workflow.md)）连同你已获授权的本地 Mod / 资产路径交给 AI，让它代跑全流程：检查环境 → 扫描部件与配色 → 构建（含 `--preview-diagnostics fit normals` 诊断图）→ **看图排查穿模、翻面与贴图异常** → 自动调参重跑 → 最后把预览图和成品 Mod ZIP 一起交给你。
 
 可直接复制发给本地 Agent 的参考提示词：
 
