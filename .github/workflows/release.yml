@@ -35,26 +35,30 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Resolve release version and tag
-        id: meta
+      - name: Install package and test dependencies
         run: |
-          python - <<'PY'
-          import os, pathlib, re
-          raw = os.environ.get("INPUT_VERSION", "").strip().lstrip("vV")
-          if not raw:
-              txt = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
-              m = re.search(r'^version\s*=\s*"([^"]+)"', txt, re.MULTILINE)
-              if not m:
-                  raise SystemExit("Could not resolve version from pyproject.toml")
-              raw = m.group(1)
-          tag = f"v{raw}"
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"version={raw}\n")
-              out.write(f"tag={tag}\n")
-          print(f"Resolved version={raw}, tag={tag}")
-          PY
+          python -m pip install --upgrade pip setuptools
+          python -m pip install -e . pytest
+
+      - name: Check version consistency and resolve tag
+        id: meta
         env:
           INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, sys
+          sys.path.insert(0, str(pathlib.Path("tools").resolve()))
+          import build_release as br
+          ver = br.verify_version_consistency(os.environ.get("INPUT_VERSION", ""))
+          tag = f"v{ver}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={ver}\n")
+              out.write(f"tag={tag}\n")
+          print(f"Verified version={ver}, tag={tag}")
+          PY
+
+      - name: Run full test suite
+        run: python -m pytest tests -q
 
       - name: Build Windows and Linux release archives
         run: |
@@ -69,23 +73,71 @@ jobs:
           cat dist_release/SHA256SUMS.txt
           (cd dist_release && sha256sum -c SHA256SUMS.txt)
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: "SkyrimToHD2 ${{ steps.meta.outputs.tag }}"
-          draft: ${{ inputs.draft }}
-          prerelease: ${{ inputs.prerelease }}
-          generate_release_notes: true
-          body: |
-            - **Windows**: `SkyrimToHD2-${{ steps.meta.outputs.tag }}-windows.zip` (also published on Nexus Mods / AyakaMods)
-            - **Linux**: `SkyrimToHD2-${{ steps.meta.outputs.tag }}-linux.tar.gz`
-            - Checksums: `SHA256SUMS.txt`
-
-            > **Disclaimer**: SkyrimToHD2 ships no game or mod assets and relies heavily on other creators' mods/assets. Obtain explicit permission from original authors before converting or redistributing third-party content. Published outputs must credit `SkyrimToHD2`.
-            >
-            > **AI Disclosure**: The majority of this tool's code, documentation, and tests were generated using generative AI coding agents (LLMs), directed, reviewed, and tested by the author. No AI-generated textures, meshes, voices, or copyrighted game assets are included.
-          files: |
+          name: release-${{ steps.meta.outputs.version }}
+          path: |
             dist_release/SkyrimToHD2-${{ steps.meta.outputs.tag }}-windows.zip
             dist_release/SkyrimToHD2-${{ steps.meta.outputs.tag }}-linux.tar.gz
             dist_release/SHA256SUMS.txt
+
+      - name: Create or refresh GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_DRAFT: ${{ inputs.draft }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          cat > release_notes.md <<EOF
+          - **Windows**: \`SkyrimToHD2-${TAG}-windows.zip\` (also published on Nexus Mods / AyakaMods)
+          - **Linux**: \`SkyrimToHD2-${TAG}-linux.tar.gz\`
+          - Checksums: \`SHA256SUMS.txt\`
+
+          > **Disclaimer**: SkyrimToHD2 ships no game or mod assets and relies heavily on other creators' mods/assets. Obtain explicit permission from original authors before converting or redistributing third-party content. Published outputs must credit \`SkyrimToHD2\`.
+          >
+          > **AI Disclosure**: The majority of this tool's code, documentation, and tests were generated using generative AI coding agents (LLMs), directed, reviewed, and tested by the author. No AI-generated textures, meshes, voices, or copyrighted game assets are included.
+          EOF
+
+          FILES=(
+            "dist_release/SkyrimToHD2-${TAG}-windows.zip"
+            "dist_release/SkyrimToHD2-${TAG}-linux.tar.gz"
+            "dist_release/SHA256SUMS.txt"
+          )
+
+          # Look up an existing draft or published release matching the tag or title.
+          EXISTING_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" \
+            --jq ".[] | select(.tag_name == \"${TAG}\" or .name == \"SkyrimToHD2 ${TAG}\") | .id" \
+            | head -n 1 || true)"
+
+          if [ -n "$EXISTING_ID" ]; then
+            echo "Refreshing existing release ID=${EXISTING_ID} (notes + assets + real tag binding)"
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${EXISTING_ID}" \
+              -f tag_name="${TAG}" \
+              -f name="SkyrimToHD2 ${TAG}" \
+              -F body=@release_notes.md \
+              -F draft="${IS_DRAFT}" \
+              -F prerelease="${IS_PRERELEASE}" >/dev/null
+            gh release upload "${TAG}" --clobber "${FILES[@]}"
+          else
+            CREATE_ARGS=(
+              --title "SkyrimToHD2 ${TAG}"
+              --notes-file release_notes.md
+            )
+            if [ "$IS_DRAFT" = "true" ]; then
+              CREATE_ARGS+=(--draft)
+            fi
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" "${CREATE_ARGS[@]}" "${FILES[@]}"
+
+            if [ "$IS_DRAFT" = "true" ]; then
+              NEW_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" \
+                --jq ".[] | select(.draft and .name == \"SkyrimToHD2 ${TAG}\") | .id" \
+                | head -n 1)"
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${NEW_ID}" \
+                -f tag_name="${TAG}" >/dev/null
+              echo "Bound draft release ${NEW_ID} -> ${TAG}"
+            fi
+          fi

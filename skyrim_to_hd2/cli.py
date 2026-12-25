@@ -240,6 +240,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    # doctor / check-env
+    p_doc = sub.add_parser(
+        "doctor",
+        aliases=["check-env"],
+        help="Read-only environment check for Python, packages, .env, and external tool paths",
+    )
+    p_doc.add_argument("--config", "-c", help="Optional config JSON/YAML to check configured paths")
+    p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
     # list-presets
     p_lp = sub.add_parser("list-presets", help="List all BodySlide SliderPresets discovered in MO2")
     p_lp.add_argument("--config", "-c", help="Optional config for custom MO2 paths")
@@ -715,9 +724,75 @@ def _confirm_disclaimer(args: argparse.Namespace, action: str = "build") -> bool
     return False
 
 
+def _collect_doctor_report(cfg: ProjectConfig) -> dict[str, Any]:
+    """Build a read-only environment readiness report for users and AI agents."""
+    import importlib.util
+
+    from . import __version__
+
+    def _has_mod(name: str) -> bool:
+        return importlib.util.find_spec(name) is not None
+
+    repo_root = Path(__file__).resolve().parent.parent
+    dotenv_candidates = [Path.cwd() / ".env", repo_root / ".env"]
+    found_env = next((str(p) for p in dotenv_candidates if p.is_file()), None)
+
+    def _path_status(val: str, kind: str) -> dict[str, Any]:
+        if not val:
+            return {"value": "", "exists": False, "status": "unset"}
+        p = Path(val)
+        ok = p.is_dir() if kind == "dir" else p.is_file()
+        return {"value": val, "exists": ok, "status": "ok" if ok else "missing"}
+
+    core_deps = {m: _has_mod(m) for m in ("numpy", "scipy", "PIL")}
+    opt_deps = {m: _has_mod(m) for m in ("imagecodecs", "bethkit", "moderngl", "meshopt", "libigl", "pytest")}
+    paths = {
+        "mo2_root": _path_status(cfg.paths.mo2_root, "dir"),
+        "hd2_manager_root": _path_status(cfg.paths.hd2_manager_root, "dir"),
+        "hd2_mods_library": _path_status(cfg.paths.hd2_mods_library, "dir"),
+        "hd2_game_data": _path_status(cfg.paths.hd2_game_data, "dir"),
+        "blender_exe": _path_status(cfg.paths.blender_exe, "file"),
+        "ias_root": _path_status(cfg.paths.ias_root, "dir"),
+        "texconv": _path_status(cfg.paths.texconv, "file"),
+        "hd2mod_exe": _path_status(cfg.paths.hd2mod_exe, "file"),
+    }
+    bundled_sdk = (repo_root / "third_party" / "hd2sdk_ce" / "__init__.py").is_file()
+    core_ok = all(core_deps.values()) and sys.version_info >= (3, 10)
+    return {
+        "name": "SkyrimToHD2",
+        "version": __version__,
+        "python": sys.version.split()[0],
+        "platform": sys.platform,
+        "tkinter": _has_mod("tkinter"),
+        "dotenv": found_env,
+        "bundled_hd2sdk_ce": bundled_sdk,
+        "core_deps": core_deps,
+        "optional_deps": opt_deps,
+        "paths": paths,
+        "core_ok": core_ok,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.cmd in ("doctor", "check-env"):
+        cfg = ProjectConfig.load(args.config) if args.config else ProjectConfig()
+        rep = _collect_doctor_report(cfg)
+        if args.json:
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+        else:
+            print(f"SkyrimToHD2 v{rep['version']} | Python {rep['python']} ({rep['platform']})")
+            print(f"  .env:              {rep['dotenv'] or 'NOT FOUND (copy .env.example -> .env)'}")
+            print(f"  tkinter (GUI):     {'OK' if rep['tkinter'] else 'MISSING'}")
+            print(f"  hd2sdk_ce bundle:  {'OK' if rep['bundled_hd2sdk_ce'] else 'MISSING'}")
+            print("  Core deps:         " + ", ".join(f"{k}={'OK' if v else 'MISSING'}" for k, v in rep["core_deps"].items()))
+            print("  Optional deps:     " + ", ".join(f"{k}={'OK' if v else '-'}" for k, v in rep["optional_deps"].items()))
+            print("  External paths:")
+            for k, info in rep["paths"].items():
+                print(f"    {k:18s} [{info['status']:7s}] {info['value'] or '-'}")
+        return 0 if rep["core_ok"] else 1
 
     if args.cmd == "list-presets":
         cfg = ProjectConfig.load(args.config) if args.config else ProjectConfig()

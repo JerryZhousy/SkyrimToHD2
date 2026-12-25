@@ -60,6 +60,25 @@ class TestGuiHelpers(unittest.TestCase):
         self.assertEqual(_safe_int("2048", 1024), 2048)
         self.assertEqual(_safe_int("nope", 720), 720)
 
+    def test_cli_doctor_command_and_json_report(self) -> None:
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from skyrim_to_hd2.cli import main
+
+        parser = _build_parser()
+        self.assertEqual(parser.parse_args(["doctor", "--json"]).cmd, "doctor")
+        self.assertEqual(parser.parse_args(["check-env"]).cmd, "check-env")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["doctor", "--json"])
+        self.assertEqual(rc, 0)
+        rep = json.loads(buf.getvalue())
+        self.assertEqual(rep["name"], "SkyrimToHD2")
+        self.assertTrue(rep["core_ok"])
+        self.assertIn("paths", rep)
+        self.assertTrue(rep["bundled_hd2sdk_ce"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,10 +9,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import io
+import json
 from pathlib import Path
 import re
+import subprocess
 import tarfile
 import time
 import zipfile
@@ -114,6 +117,8 @@ For full configuration reference and Chinese documentation, see [README.md](READ
 
 SETUP_BAT = """@echo off
 setlocal
+chcp 65001 >nul
+set "PYTHONUTF8=1"
 cd /d "%~dp0"
 
 echo [SkyrimToHD2] Checking Python...
@@ -146,6 +151,9 @@ if not exist ".env" (
 )
 
 echo.
+echo [SkyrimToHD2] Checking environment...
+python -m skyrim_to_hd2 doctor
+echo.
 echo [SkyrimToHD2] Optional speedup packages:
 echo     python -m pip install -e ".[fast]"
 echo.
@@ -155,6 +163,8 @@ pause
 
 RUN_GUI_BAT = """@echo off
 setlocal
+chcp 65001 >nul
+set "PYTHONUTF8=1"
 cd /d "%~dp0"
 
 echo [SkyrimToHD2] Launching desktop GUI...
@@ -164,6 +174,8 @@ if errorlevel 1 pause
 
 RUN_WIZARD_BAT = """@echo off
 setlocal
+chcp 65001 >nul
+set "PYTHONUTF8=1"
 cd /d "%~dp0"
 
 if not exist "configs" mkdir "configs"
@@ -171,6 +183,15 @@ echo [SkyrimToHD2] Launching interactive 6-step configuration wizard...
 python -m skyrim_to_hd2 wizard -o "configs\\my_outfit.json"
 echo.
 pause
+"""
+
+CLI_CMD = """@echo off
+setlocal
+chcp 65001 >nul
+set "PYTHONUTF8=1"
+cd /d "%~dp0"
+python -m skyrim_to_hd2 %*
+exit /b %ERRORLEVEL%
 """
 
 SETUP_SH = """#!/usr/bin/env bash
@@ -238,6 +259,40 @@ def read_pyproject_version(pyproject: Path) -> str:
     return m.group(1)
 
 
+def read_init_version(init_py: Path) -> str:
+    txt = init_py.read_text(encoding="utf-8")
+    m = re.search(r'^__version__\s*=\s*"([^"]+)"', txt, re.MULTILINE)
+    if not m:
+        raise ValueError(f"Could not find __version__ in {init_py}")
+    return m.group(1)
+
+
+def verify_version_consistency(explicit_version: str = "") -> str:
+    py_ver = read_pyproject_version(REPO_ROOT / "pyproject.toml")
+    init_ver = read_init_version(REPO_ROOT / "skyrim_to_hd2" / "__init__.py")
+    if py_ver != init_ver:
+        raise RuntimeError(
+            f"Version mismatch: pyproject.toml says {py_ver!r} but skyrim_to_hd2/__init__.py says {init_ver!r}."
+        )
+    if explicit_version:
+        norm = normalize_version(explicit_version)
+        if norm != py_ver:
+            raise RuntimeError(
+                f"Requested release version {norm!r} does not match pyproject.toml / __init__.py ({py_ver!r})."
+            )
+        return norm
+    return py_ver
+
+
+def read_git_sha() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except Exception:
+        return "unknown"
+
+
 def normalize_version(raw: str) -> str:
     ver = raw.strip().lstrip("vV")
     if not ver:
@@ -264,12 +319,21 @@ def should_skip_pkg(rel: Path) -> bool:
     return "__pycache__" in set(rel.parts) or rel.suffix in {".pyc", ".pyo"}
 
 
-def collect_entries(platform: str) -> list[tuple[str, bytes, int]]:
+def collect_entries(platform: str, version: str) -> list[tuple[str, bytes, int]]:
     """Return list of `(archive_rel_path, content_bytes, unix_mode)` for a target platform."""
     entries: list[tuple[str, bytes, int]] = []
 
-    for name in ("pyproject.toml", ".env.example", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "AGENTS.md"):
+    for name in ("pyproject.toml", ".env.example", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "AGENTS.md", "SKILL.md"):
         entries.append((name, (REPO_ROOT / name).read_bytes(), 0o644))
+
+    release_info = {
+        "name": "SkyrimToHD2",
+        "version": version,
+        "platform": platform,
+        "git_sha": read_git_sha(),
+        "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    entries.append(("release-info.json", (json.dumps(release_info, indent=2) + "\n").encode("utf-8"), 0o644))
 
     # Active AI agent workflow docs (exclude historical docs/agent/archive/)
     agent_docs = [
@@ -290,6 +354,7 @@ def collect_entries(platform: str) -> list[tuple[str, bytes, int]]:
 
     if platform == "windows":
         entries.append(("README_EN.md", README_EN.replace("\n", "\r\n").encode("utf-8"), 0o644))
+        entries.append(("skyrim-to-hd2.cmd", CLI_CMD.replace("\n", "\r\n").encode("ascii"), 0o644))
         entries.append(("setup.bat", SETUP_BAT.replace("\n", "\r\n").encode("ascii"), 0o644))
         entries.append(("run_gui.bat", RUN_GUI_BAT.replace("\n", "\r\n").encode("ascii"), 0o644))
         entries.append(("run_wizard.bat", RUN_WIZARD_BAT.replace("\n", "\r\n").encode("ascii"), 0o644))
@@ -351,7 +416,7 @@ def collect_entries(platform: str) -> list[tuple[str, bytes, int]]:
 def build_windows_zip(version: str, out_dir: Path) -> Path:
     pkg_dir = f"SkyrimToHD2-v{version}-windows"
     out_zip = out_dir / f"{pkg_dir}.zip"
-    entries = collect_entries("windows")
+    entries = collect_entries("windows", version)
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for rel, data, _mode in entries:
             zf.writestr(f"{pkg_dir}/{rel}", data)
@@ -365,7 +430,7 @@ def build_windows_zip(version: str, out_dir: Path) -> Path:
 def build_linux_targz(version: str, out_dir: Path) -> Path:
     pkg_dir = f"SkyrimToHD2-v{version}-linux"
     out_tgz = out_dir / f"{pkg_dir}.tar.gz"
-    entries = collect_entries("linux")
+    entries = collect_entries("linux", version)
     now = int(time.time())
     with tarfile.open(out_tgz, "w:gz", compresslevel=6) as tf:
         for rel, data, mode in entries:
@@ -394,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", default="out/release", help="Output directory for release artifacts")
     args = parser.parse_args(argv)
 
-    version = normalize_version(args.version) if args.version else read_pyproject_version(REPO_ROOT / "pyproject.toml")
+    version = verify_version_consistency(args.version)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
