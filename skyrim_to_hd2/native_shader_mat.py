@@ -887,6 +887,7 @@ class LatexShaderParams:
     toon_matcap_color: tuple[float, float, float] = (1.0, 1.0, 1.0)
     toon_matcap_blend_mode: int = 1  # 0=replace, 1=add, 2=screen, 3=multiply
     toon_matcap_power: float = 10.0
+    camera_cull_distance_m: float = 0.0  # > 0 discards world/LOD pixels closer than this distance (meters) from camera
 
     def wants_anim_inputs(self) -> bool:
         """True when the compiled helper needs the `em_rgb` + `uv_time` extra inputs."""
@@ -954,6 +955,7 @@ class LatexShaderParams:
             tuple(round(float(c), 4) for c in self.toon_matcap_color),
             int(self.toon_matcap_blend_mode),
             round(float(self.toon_matcap_power), 4),
+            round(max(0.0, float(self.camera_cull_distance_m)), 4),
         )
 
 
@@ -966,7 +968,12 @@ def _is_unit_rgb(rgb: tuple[float, float, float]) -> bool:
     )
 
 
-def _build_latex_exit_hlsl(params: LatexShaderParams, has_ndv_direct: bool = False) -> str:
+def _build_latex_exit_hlsl(
+    params: LatexShaderParams,
+    has_ndv_direct: bool = False,
+    *,
+    allow_camera_cull: bool = False,
+) -> str:
     """Generate SM5.0 HLSL pixel-shader post-lit exit helper.
 
     Expected input semantics mapped via register remap before execution:
@@ -1029,6 +1036,12 @@ def _build_latex_exit_hlsl(params: LatexShaderParams, has_ndv_direct: bool = Fal
     # `clip()` compiles to a branchless `discard_nz`, which `_remap_compiled_helper_body` can remap
     # (opcode 0x0D is not a declaration opcode and its TEMP operand is rewritten like any other).
     cutout_clip = f"    clip(alpha_tex - {cutout:.6f});\n" if cutout > 0.0 else ""
+    cam_cull_m = max(0.0, float(params.camera_cull_distance_m)) if allow_camera_cull else 0.0
+    cam_cull_clip = (
+        f"    clip(dot(v2, v2) - {cam_cull_m * cam_cull_m:.6f});\n"
+        if cam_cull_m > 0.0
+        else ""
+    )
 
     tint_stmt = ""
     if not _is_unit_rgb(params.transmission_tint):
@@ -1241,7 +1254,7 @@ float4 main(
     float3 lit_color = max(lit_alpha.xyz, float3(0.0, 0.0, 0.0));
 {tint_stmt}    float alpha_tex = saturate(lit_alpha.w);
     float hole_mask = {hole_expr};
-{cutout_clip}
+{cam_cull_clip}{cutout_clip}
     float3 Nn = (dot(v1, v1) > 1e-6) ? normalize(v1) : float3(0.0, 0.0, 1.0);
     float3 Vn = (dot(v2, v2) > 1e-6) ? normalize(v2) : float3(0.0, 0.0, 1.0);
     float ndv = {ndv_expr};
@@ -1507,7 +1520,11 @@ def splice_latex_ps(orig_dxbc: bytes, variant_kind: str, params: LatexShaderPara
     if cached is not None:
         return cached
 
-    hlsl_src = _build_latex_exit_hlsl(params, has_ndv_direct=False)
+    hlsl_src = _build_latex_exit_hlsl(
+        params,
+        has_ndv_direct=False,
+        allow_camera_cull=(variant_kind in ("world", "lod")),
+    )
     helper_dxbc = compile_hlsl(hlsl_src, entry="main", target="ps_5_0")
 
     if variant_kind in ("world", "lod"):

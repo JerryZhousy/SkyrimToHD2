@@ -986,6 +986,46 @@ class TestNativeShaderMaterial(unittest.TestCase):
         self.assertEqual(st_b5[11], 1)  # DepthWrite = TRUE in opaque_mode
         self.assertEqual(st_b5[30], 0)  # RT0.BlendEnable = FALSE in opaque_mode
 
+    def test_camera_cull_distance_world_lod_only(self) -> None:
+        from skyrim_to_hd2.materials import _make_latex_params_from_preset
+        from skyrim_to_hd2.native_shader_mat import _build_latex_exit_hlsl
+
+        cfg = ProjectConfig()
+        p_off = LatexShaderParams(camera_cull_distance_m=0.0)
+        p_on = LatexShaderParams(camera_cull_distance_m=0.45)
+        self.assertNotEqual(p_off.cache_key(), p_on.cache_key())
+
+        src_world = _build_latex_exit_hlsl(p_on, allow_camera_cull=True)
+        src_ui = _build_latex_exit_hlsl(p_on, allow_camera_cull=False)
+        self.assertIn("clip(dot(v2, v2) - 0.202500);", src_world)
+        self.assertNotIn("clip(dot(v2, v2)", src_ui)
+
+        p_preset = _make_latex_params_from_preset(cfg.materials, {"camera_cull_distance_m": 0.45})
+        self.assertAlmostEqual(p_preset.camera_cull_distance_m, 0.45, places=4)
+        p_neg = _make_latex_params_from_preset(cfg.materials, {"camera_cull_distance_m": -1.2})
+        self.assertEqual(p_neg.camera_cull_distance_m, 0.0)
+
+        gd_str = cfg.paths.hd2_game_data or os.environ.get("SKYRIM_TO_HD2_HD2_GAME_DATA", "")
+        if not gd_str or not Path(gd_str).is_dir():
+            self.skipTest("Helldivers 2 game data directory not configured on this host")
+        c_toc, c_gpu = load_carrier_material(Path(gd_str))
+        _t_cull, g_cull = patch_carrier_toc_and_gpu(c_toc, c_gpu, {0: 1, 1: 2, 2: 3, 3: 4, 5: 5}, p_on)
+        _, _, blocks, _ = _parse_and_verify_gpu_blocks(g_cull)
+
+        asm_lod = disassemble_dxbc(blocks[0][0].stages[4].blob)
+        asm_world = disassemble_dxbc(blocks[5][0].stages[4].blob)
+        asm_thumb = disassemble_dxbc(blocks[26][4].stages[4].blob)
+        asm_ui = disassemble_dxbc(blocks[31][4].stages[4].blob)
+
+        # Vanilla `thumb`/`ui` shaders already contain `discard_nz` for lens cutout / render-rect scissor,
+        # so verify our camera-cull distance threshold (`-(0.45^2) = -0.202500`) only lands in `lod`/`world`.
+        self.assertIn("-0.202500", asm_lod)
+        self.assertIn("-0.202500", asm_world)
+        self.assertIn("discard_nz", asm_lod[asm_lod.index("-0.202500") : asm_lod.index("-0.202500") + 160])
+        self.assertIn("discard_nz", asm_world[asm_world.index("-0.202500") : asm_world.index("-0.202500") + 160])
+        self.assertNotIn("-0.202500", asm_thumb)
+        self.assertNotIn("-0.202500", asm_ui)
+
 
 if __name__ == "__main__":
     unittest.main()

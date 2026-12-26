@@ -2144,6 +2144,7 @@ class MaterialCompiler:
                     + (f", velvet={final_l_params.velvet_scatter:.2f}" if final_l_params.velvet_scatter > 0 else "")
                     + (f", scanlines={final_l_params.scanline_density:.0f}" if final_l_params.scanline_density > 0 else "")
                     + (f", anim={latex_em_anim.normalized_mode()}" if latex_em_anim else "")
+                    + (f", cam_cull={final_l_params.camera_cull_distance_m:.2f}m" if final_l_params.camera_cull_distance_m > 0.0 else "")
                     + ")"
                 )
         elif active_preset is not None and active_preset.kind == "advanced_pbr" and not wants_alpha:
@@ -3275,6 +3276,7 @@ def _make_latex_params_from_preset(
         toon_matcap_color=_rgb3(pdict.get("toon_matcap_color"), (1.0, 1.0, 1.0)),
         toon_matcap_blend_mode=int(pdict.get("toon_matcap_blend_mode", 1)),
         toon_matcap_power=float(pdict.get("toon_matcap_power", 10.0)),
+        camera_cull_distance_m=max(0.0, float(pdict.get("camera_cull_distance_m", 0.0))),
     )
 
 
