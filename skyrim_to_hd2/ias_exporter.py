@@ -2132,16 +2132,24 @@ def _parse_cli_json(text: str) -> dict[str, Any] | None:
     starts = [i for i in (idx_obj, idx_arr) if i >= 0]
     if not starts:
         return None
-    try:
-        data, _ = json.JSONDecoder().raw_decode(s[min(starts):])
-    except (json.JSONDecodeError, ValueError):
-        return None
-    if isinstance(data, list):
-        for item in data:
-            if isinstance(item, dict):
-                return item
-        return None
-    return data if isinstance(data, dict) else None
+    decoder = json.JSONDecoder()
+    # Try every `{` / `[` candidate in order: bracketed log prefixes (e.g. `[INFO] {...}`)
+    # are not JSON, so the first bracket in the output is not necessarily the payload.
+    for start in range(min(starts), len(s)):
+        if s[start] not in "{[":
+            continue
+        try:
+            data, _ = decoder.raw_decode(s[start:])
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    return item
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
 
 
 def _contains_blocking_flag(obj: Any) -> bool:

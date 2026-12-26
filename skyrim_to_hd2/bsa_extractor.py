@@ -75,8 +75,8 @@ def _file_hash(name):
     name = name.lower()
     dot = name.rfind(".")
     base, ext = (name[:dot], name[dot:]) if dot > 0 else (name, "")
-    b = base.encode("latin1", "replace")
-    e = ext.encode("latin1", "replace")
+    b = base.encode("cp1252", "replace")
+    e = ext.encode("cp1252", "replace")
     l = len(b)
     last = b[l - 1] if l >= 1 else 0
     second_last = b[l - 2] if l >= 2 else 0
@@ -105,7 +105,7 @@ def _file_hash(name):
 def _folder_hash(name):
     """BSA 文件夹哈希 (u64), 输入须为小写完整路径。"""
     name = name.lower().strip("\\")
-    b = name.encode("latin1", "replace")
+    b = name.encode("cp1252", "replace")
     l = len(b)
     last = b[l - 1] if l >= 1 else 0
     second_last = b[l - 2] if l >= 2 else 0

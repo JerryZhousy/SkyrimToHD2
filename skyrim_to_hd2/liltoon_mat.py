@@ -35,6 +35,16 @@ def _strip_yaml_quotes(val: str) -> str:
     return s
 
 
+def _parse_yaml_keyword_tokens(rest: str) -> list[str]:
+    s = rest.strip()
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [_strip_yaml_quotes(part.strip()) for part in inner.split(",") if part.strip()]
+    return [_strip_yaml_quotes(tok) for tok in s.split() if tok]
+
+
 def _parse_inline_brace_dict(inner: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for part in inner.split(","):
@@ -172,11 +182,19 @@ def parse_unity_material_yaml(text: str, *, mat_path: Path | None = None) -> Par
             elif stripped.startswith("m_ShaderKeywords:"):
                 rest = stripped.split(":", 1)[1].strip()
                 if rest and rest != "[]":
-                    mat.keywords.extend(t for t in rest.split() if t)
+                    for kw in _parse_yaml_keyword_tokens(rest):
+                        if kw and kw not in mat.keywords:
+                            mat.keywords.append(kw)
                 section = "m_ShaderKeywords" if not rest else ""
             elif stripped.startswith("m_ValidKeywords:"):
                 rest = stripped.split(":", 1)[1].strip()
-                section = "m_ValidKeywords" if rest != "[]" else ""
+                if rest and rest != "[]" and rest.startswith("["):
+                    for kw in _parse_yaml_keyword_tokens(rest):
+                        if kw and kw not in mat.keywords:
+                            mat.keywords.append(kw)
+                    section = ""
+                else:
+                    section = "m_ValidKeywords" if rest != "[]" else ""
             elif stripped.startswith("m_CustomRenderQueue:"):
                 try:
                     mat.custom_render_queue = int(stripped.split(":", 1)[1].strip())

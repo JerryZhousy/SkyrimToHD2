@@ -92,10 +92,14 @@ class _DiffuseAlphaProbe:
         # atlas gutters do not masquerade as garment holes (same rule as `materials.py`).
         uvs = getattr(shape, "uvs", None)
         if uvs is None or len(uvs) == 0:
-            return bool(min_a < 245 and (low_frac > 0.002 or mid_frac > 0.01))
+            return bool((min_a < 64) and (float((alpha < 64).mean()) > 0.02))
+        uv_pts = uvs
+        tris = getattr(shape, "triangles", None)
+        if tris is not None and len(tris) > 0:
+            uv_pts = np.vstack([uv_pts, uvs[tris].mean(axis=1)])
         ah, aw = alpha.shape[:2]
-        px = np.clip((np.mod(uvs[:, 0], 1.0) * (aw - 1)).astype(np.int32), 0, aw - 1)
-        py = np.clip((np.mod(uvs[:, 1], 1.0) * (ah - 1)).astype(np.int32), 0, ah - 1)
+        px = np.clip((np.mod(uv_pts[:, 0], 1.0) * (aw - 1)).astype(np.int32), 0, aw - 1)
+        py = np.clip((np.mod(uv_pts[:, 1], 1.0) * (ah - 1)).astype(np.int32), 0, ah - 1)
         samp = alpha[py, px]
         return bool((int(samp.min()) < 64) and (float((samp < 64).mean()) > 0.02))
 

@@ -1673,7 +1673,9 @@ def encode_render_config_sjson(tree: dict[str, Any]) -> bytes:
             tags = {_infer_sjson_tag(x) for x in val}
             _align4()
             off = len(out)
-            if len(tags) == 1:
+            # `etag == 0` is the heterogeneous (tag, data) pair marker; a homogeneous array
+            # of NIL (tag 0) values must therefore use the pair layout too.
+            if len(tags) == 1 and next(iter(tags)) != _SJSON_NIL:
                 etag = next(iter(tags))
                 # Pre-allocate array header + u32 slots so nested data follows sequentially
                 out.extend(struct.pack("<2I", etag, len(val)))
