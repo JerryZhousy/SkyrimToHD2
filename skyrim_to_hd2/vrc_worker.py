@@ -164,14 +164,19 @@ def resolve_vrc_source(
     src = Path(source)
     if not src.exists():
         raise FileNotFoundError(f"VRC source not found: {src}")
+    src_name_low = src.name.lower()
     extracted: list[str] = []
     extracted_root: Path | None = None
 
-    if src.is_file() and src.suffix.lower() in (".zip", ".7z"):
+    if src.is_file() and (
+        src_name_low.endswith(".zip")
+        or src_name_low.endswith(".7z")
+        or src_name_low.endswith(".7z.001")
+    ):
         if work_dir is None:
             raise ValueError("work_dir is required to extract an archived VRC source")
         out_root = Path(work_dir) / _SOURCE_SUBDIR
-        if src.suffix.lower() == ".zip":
+        if src_name_low.endswith(".zip"):
             out_root.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(src) as zf:
                 for info in zf.infolist():

@@ -611,6 +611,7 @@ def extract_liltoon_shader_profile(
     em_col = mat.get_color("_EmissionColor", (1.0, 1.0, 1.0, 1.0)) or (1.0, 1.0, 1.0, 1.0)
     use_em2 = mat.get_float("_UseEmission2nd", 0.0) >= 0.5
     em2_col = mat.get_color("_Emission2ndColor", (1.0, 1.0, 1.0, 1.0)) or (1.0, 1.0, 1.0, 1.0)
+    has_bump_toggle = ("_UseBumpMap" in mat.floats) or ("_UseBumpMap" in mat.ints)
 
     return {
         "name": mat.name,
@@ -626,7 +627,11 @@ def extract_liltoon_shader_profile(
         "alpha_mask_mode": mat.get_int("_AlphaMaskMode", 0),
         "alpha_mask_scale": mat.get_float("_AlphaMaskScale", 1.0),
         "alpha_mask_value": mat.get_float("_AlphaMaskValue", 0.0),
-        "use_bump": mat.get_float("_UseBumpMap", 0.0) >= 0.5 or bool(mat.get_tex_guid("_BumpMap")),
+        "use_bump": (
+            mat.get_float("_UseBumpMap", 0.0) >= 0.5
+            if has_bump_toggle
+            else bool(mat.get_tex_guid("_BumpMap"))
+        ),
         "bump_guid": mat.get_tex_guid("_BumpMap"),
         "bump_scale": mat.get_float("_BumpScale", 1.0),
         "use_bump2nd": mat.get_float("_UseBump2ndMap", 0.0) >= 0.5,

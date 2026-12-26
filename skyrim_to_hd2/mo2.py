@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 import struct
 from typing import Any
 import xml.etree.ElementTree as ET
@@ -547,10 +548,23 @@ class Mo2Vfs:
         # Handle direct absolute or workspace-relative file path (e.g. baked face PNG or BSA cache)
         if allow_direct_path:
             p_abs = Path(rel_path)
-            if p_abs.is_file():
+            if p_abs.is_file() and not any(
+                part not in ("", ".")
+                and part.rstrip(" .") in ("", "..")
+                for part in str(rel_path).replace("\\", "/").split("/")
+            ):
                 return p_abs.resolve()
 
         rel = _norm_rel(rel_path)
+        rel_slash = rel.replace("\\", "/")
+        rel_parts = [p for p in rel_slash.split("/") if p not in ("", ".")]
+        if (
+            not rel_parts
+            or rel_slash.startswith("/")
+            or re.match(r"^[A-Za-z]:", rel_slash)
+            or any(p.rstrip(" .") in ("", "..") or ":" in p for p in rel_parts)
+        ):
+            return None
         rel_variants = [rel]
         low = rel.lower()
         if not low.startswith("textures\\") and low.endswith(".dds"):

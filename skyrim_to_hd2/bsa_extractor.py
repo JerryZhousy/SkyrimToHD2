@@ -286,7 +286,7 @@ class BSA:
             if self.version >= 105:
                 self._parse_v105(f, _tfnl, _froff)
             else:
-                self._parse_v103_104(f, _tfl)
+                self._parse_v103_104(f, _tfl, _froff)
         self.compressed_default = bool(self.archive_flags & 0x4)
 
     def _parse_v105(self, f, tfnl, froff=36):
@@ -346,8 +346,9 @@ class BSA:
             warn("%d 个文件记录未能在名称表中按哈希匹配到名字" % unmatched)
         self.entries = entries
 
-    def _parse_v103_104(self, f, tfl):
+    def _parse_v103_104(self, f, tfl, froff=36):
         # 目录记录: [hash u64][count u32][offset u32] 共 16 字节
+        f.seek(froff)
         records = [struct.unpack("<QII", _read_exact(f, 16, "folder record"))
                    for _ in range(self.folder_count)]
         blob = _read_exact(f, tfl, "folder name block")

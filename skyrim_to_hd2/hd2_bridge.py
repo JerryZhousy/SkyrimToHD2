@@ -807,6 +807,52 @@ def extract_hd2_patch_unit_meshes(
         pos = raw[:, pos_off : pos_off + 12].copy().view(np.float32).reshape(n_verts, 3)
         idx_dtype = np.uint32 if idx_type == 1 else np.uint16
         idx_arr = np.frombuffer(e.gpu_data, dtype=idx_dtype, count=n_idx, offset=i_off_b).astype(np.int32)
+        emitted = False
+        mesh_at = struct.unpack_from("<I", toc, 0x64)[0] if len(toc) >= 0x68 else 0
+        if mesh_at and mesh_at + 4 <= len(toc):
+            m_cnt = struct.unpack_from("<I", toc, mesh_at)[0]
+            if 1 <= m_cnt <= 4096 and mesh_at + 4 + 4 * m_cnt <= len(toc):
+                for mi in range(m_cnt):
+                    m_rel = struct.unpack_from("<I", toc, mesh_at + 4 + mi * 4)[0]
+                    m_at = mesh_at + m_rel
+                    if m_at + 128 > len(toc):
+                        continue
+                    lod_i = struct.unpack_from("<i", toc, m_at + 56)[0]
+                    st_i = struct.unpack_from("<I", toc, m_at + 60)[0]
+                    if lod_i != 0 or st_i != 0:
+                        continue
+                    nsec, sec_o = struct.unpack_from("<II", toc, m_at + 120)
+                    if nsec == 0 or nsec > 4096 or m_at + sec_o + 24 * nsec > len(toc):
+                        continue
+                    secs = [
+                        struct.unpack_from("<6I", toc, m_at + sec_o + 24 * si)
+                        for si in range(nsec)
+                    ]
+                    v_start = min(s[1] for s in secs)
+                    v_end = max(s[1] + s[2] for s in secs)
+                    if v_end <= v_start or v_end > n_verts:
+                        continue
+                    tri_chunks: list[np.ndarray] = []
+                    for _mat_slot, sv_off, _sv_cnt, si_off, si_cnt, _grp in secs:
+                        if si_cnt < 3 or si_off + si_cnt > len(idx_arr):
+                            continue
+                        t = idx_arr[si_off : si_off + (si_cnt // 3) * 3].reshape(-1, 3)
+                        offset = int(sv_off - v_start)
+                        if offset:
+                            t = t + offset
+                        ok = (t >= 0).all(axis=1) & (t < (v_end - v_start)).all(axis=1)
+                        if np.any(ok):
+                            tri_chunks.append(t[ok])
+                    if tri_chunks:
+                        meshes.append((
+                            f"0x{e.file_id:016x}",
+                            pos[v_start:v_end],
+                            np.vstack(tri_chunks).astype(np.int32),
+                        ))
+                        emitted = True
+                        break
+        if emitted:
+            continue
         nt = len(idx_arr) // 3
         if nt == 0:
             continue
