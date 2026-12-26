@@ -1359,7 +1359,12 @@ def upgrade_merged_units_to_ias_custom_rig(
             loc_pos = vslice[:, s_pos_off : s_pos_off + 12].copy().view(np.float32).reshape(vc, 3).astype(np.float64)
             loc_oct = vslice[:, s_nrm_off : s_nrm_off + 4].copy().view(np.uint32).reshape(vc)
             loc_nrm = _decode_oct_normals_vec(loc_oct)
-            raw_bw = vslice[:, s_bw_off : s_bw_off + 8].copy().view(np.float16).reshape(vc, 4).astype(np.float64)
+            # Decode BONE_WEIGHT at its declared component width (fmt 35 = half4, fmt 3 = float4).
+            bw_bytes = UNIT_BW_BYTES[ss["bw_fmt"]]
+            if ss["bw_fmt"] == 35:
+                raw_bw = vslice[:, s_bw_off : s_bw_off + bw_bytes].copy().view(np.float16).reshape(vc, 4).astype(np.float64)
+            else:  # fmt 3: four float32 weights
+                raw_bw = vslice[:, s_bw_off : s_bw_off + bw_bytes].copy().view(np.float32).reshape(vc, 4).astype(np.float64)
             bi0_fmt, bi0_off = s_bi_comps[0]
             if bi0_fmt == 28:
                 raw_bi = vslice[:, bi0_off : bi0_off + 4].copy().astype(np.int32)

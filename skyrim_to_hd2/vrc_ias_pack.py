@@ -143,14 +143,20 @@ def _find_texconv(cfg: ProjectConfig) -> Path:
 
 
 def _parse_trailing_json(text: str) -> dict[str, Any] | None:
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
+    s = (text or "").strip()
+    if not s:
         return None
-    try:
-        return json.loads(text[start : end + 1])
-    except Exception:
-        return None
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(s):
+        if ch != "{":
+            continue
+        try:
+            data, _ = decoder.raw_decode(s, idx)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
 
 
 # ---------------------------------------------------------------------------

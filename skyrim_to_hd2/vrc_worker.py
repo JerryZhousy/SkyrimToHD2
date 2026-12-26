@@ -39,6 +39,24 @@ _IMPORT_SUBDIR = "vrc_import"
 _SOURCE_SUBDIR = "vrc_source"
 _MAX_INFLUENCES = 4
 
+
+def _safe_archive_rel_path(name: str) -> Path | None:
+    """Resolve an archive member name under the extraction root, or None when unsafe.
+
+    Rejects absolute / drive-qualified paths (including Windows drive-relative forms such as
+    ``C:evil.txt`` and ``D:/evil.txt``), parent-directory segments, and ``:`` (ADS) segments.
+    """
+    norm = str(name or "").replace("\\", "/")
+    if not norm or norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return None
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if not parts or any(p.rstrip(" .") in ("", "..") or ":" in p for p in parts):
+        return None
+    rel = Path(*parts)
+    if rel.is_absolute() or rel.drive:
+        return None
+    return rel
+
 # Material-name -> texture stem aliases for the Milltina package (generic fallback runs first).
 _TEXTURE_ALIASES = {
     "cloth": "costume",
@@ -163,8 +181,8 @@ def resolve_vrc_source(
                         (".fbx", ".png", ".tga", ".jpg", ".jpeg", ".mat", ".prefab", ".meta", ".txt")
                     ):
                         continue
-                    rel = Path(*[p for p in info.filename.split("/") if p not in ("", ".", "..")])
-                    if rel.is_absolute() or ".." in rel.parts:
+                    rel = _safe_archive_rel_path(info.filename)
+                    if rel is None:
                         continue
                     dest = out_root / rel
                     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -353,8 +371,8 @@ def _unpack_unitypackage(pkg: Path, out_dir: Path) -> dict[str, str]:
         blob = assets.get(guid)
         if blob is None:
             continue
-        rel_path = Path(*[q for q in rel.replace("\\", "/").split("/") if q not in ("", ".", "..")])
-        if rel_path.is_absolute():
+        rel_path = _safe_archive_rel_path(rel)
+        if rel_path is None:
             continue
         dest = out_dir / rel_path
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -458,7 +476,15 @@ def resolve_vrc_outfit_source(
     elif name_low.endswith((".rar", ".zip", ".7z", ".7z.001")):
         if name_low.endswith(".zip"):
             with zipfile.ZipFile(src) as zf:
-                zf.extractall(raw_dir)
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    rel = _safe_archive_rel_path(info.filename)
+                    if rel is None:
+                        continue
+                    dest = raw_dir / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(zf.read(info.filename))
         else:
             members = _list_archive_members(src)
             av_low = avatar.lower()
@@ -491,8 +517,8 @@ def resolve_vrc_outfit_source(
                     for info in zf.infolist():
                         if info.is_dir():
                             continue
-                        rel = Path(*[q for q in info.filename.replace("\\", "/").split("/") if q not in ("", ".", "..")])
-                        if rel.is_absolute():
+                        rel = _safe_archive_rel_path(info.filename)
+                        if rel is None:
                             continue
                         dest = zdir / rel
                         dest.parent.mkdir(parents=True, exist_ok=True)

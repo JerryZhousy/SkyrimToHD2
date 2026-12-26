@@ -1544,10 +1544,12 @@ def extract_ias_unique_slot_meshes(
                     pos_b = cur_b
                 cur_b += fmt_sizes[eff_fmt]
 
-            # Read only the first visual LOD mesh so triangles are not drawn 4x!
+            # Read only the LOD0 visual mesh so triangles are not drawn 4x and previews keep full detail!
             m_cnt = struct.unpack_from("<I", toc, m_off)[0]
             for mi in range(m_cnt):
                 m_at = m_off + struct.unpack_from("<I", toc, m_off + 4 + mi * 4)[0]
+                if struct.unpack_from("<i", toc, m_at + 56)[0] != 0:
+                    continue
                 if struct.unpack_from("<I", toc, m_at + 60)[0] != 0:
                     continue
                 nsec, sec_o = struct.unpack_from("<II", toc, m_at + 120)

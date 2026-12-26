@@ -609,7 +609,7 @@ def resolve_import_sources(
     elif target == "native":
         sources = [Path(native_zip)] if native_zip else []
     elif target in ("ias", "ias2", "ias_patch"):
-        pick = ias_patch_zip if (target == "ias_patch" and not ias2_zip) else ias_pick
+        pick = ias_patch_zip if (target == "ias_patch" and ias_patch_zip) else ias_pick
         sources = [Path(pick)] if pick else []
     else:  # auto
         pick = ias_pick if (ias_pick and mode in ("both", "ias")) else native_zip
