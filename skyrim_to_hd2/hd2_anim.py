@@ -547,14 +547,25 @@ def scan_animation_patches(library_root: str | Path, expect_bones: int = 91) -> 
                 continue
             data = entry.toc_data
             if entry.type_id == TYPE_BONES:
+                try:
+                    bcount = bones_bone_count(data)
+                except Exception as exc:
+                    rows.append({"mod": mod, "patch": patch_path.name, "kind": "bones",
+                                 "fileId": entry.file_id,
+                                 "error": f"{type(exc).__name__}: {exc}"})
+                    continue
                 rows.append({"mod": mod, "patch": patch_path.name, "kind": "bones",
-                             "fileId": entry.file_id, "boneCount": bones_bone_count(data)})
+                             "fileId": entry.file_id, "boneCount": bcount})
                 continue
             try:
                 anim = StingrayAnimation.from_bytes(data)
             except Exception as exc:
+                try:
+                    bcount = animation_bone_count(data)
+                except Exception:
+                    bcount = -1
                 rows.append({"mod": mod, "patch": patch_path.name, "kind": "animation",
-                             "fileId": entry.file_id, "boneCount": animation_bone_count(data),
+                             "fileId": entry.file_id, "boneCount": bcount,
                              "error": f"{type(exc).__name__}: {exc}"})
                 continue
             rows.append({"mod": mod, "patch": patch_path.name, "kind": "animation",
@@ -564,7 +575,7 @@ def scan_animation_patches(library_root: str | Path, expect_bones: int = 91) -> 
 
     own_skeletons: dict[str, set[int]] = {}
     for row in rows:
-        if row["kind"] == "bones":
+        if row["kind"] == "bones" and "boneCount" in row:
             own_skeletons.setdefault(row["mod"], set()).add(row["boneCount"])
     for row in rows:
         if row["kind"] != "animation":

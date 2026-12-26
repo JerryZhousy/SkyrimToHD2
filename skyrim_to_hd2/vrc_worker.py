@@ -442,6 +442,7 @@ def resolve_vrc_outfit_source(
         else:
             outfit_pkgs.append(p)
 
+    name_low = src.name.lower()
     if src.is_dir():
         for p in sorted(src.rglob("*.unitypackage")):
             _classify_pkg(p)
@@ -450,12 +451,12 @@ def resolve_vrc_outfit_source(
             if not fbxes:
                 raise FileNotFoundError(f"No .unitypackage or .fbx found under VRC outfit folder: {src}")
             direct_fbx = fbxes[0]
-    elif src.suffix.lower() == ".unitypackage":
+    elif name_low.endswith(".unitypackage"):
         _classify_pkg(src)
-    elif src.suffix.lower() == ".fbx":
+    elif name_low.endswith(".fbx"):
         direct_fbx = src
-    elif src.suffix.lower() in (".rar", ".zip", ".7z", ".7z.001"):
-        if src.suffix.lower() == ".zip":
+    elif name_low.endswith((".rar", ".zip", ".7z", ".7z.001")):
+        if name_low.endswith(".zip"):
             with zipfile.ZipFile(src) as zf:
                 zf.extractall(raw_dir)
         else:
@@ -1047,12 +1048,29 @@ def _composite_liltoon_material(
 
     h = hashlib.blake2s(digest_size=6)
     h.update(repr(profile).encode("utf-8", errors="replace"))
-    for p in [base_path] + [lp for _, lp in layers]:
+    aux_guids = [
+        profile.get("color_adjust_mask_guid"),
+        profile.get("alpha_mask_guid"),
+        profile.get("bump_guid"),
+        profile.get("bump2nd_guid"),
+        profile.get("bump2nd_mask_guid"),
+        profile.get("emission_guid"),
+        profile.get("emission_mask_guid"),
+        profile.get("emission2nd_guid"),
+        profile.get("emission2nd_mask_guid"),
+    ]
+    for ls in (profile.get("main2nd") or {}, profile.get("main3rd") or {}):
+        aux_guids.append(ls.get("mask_guid"))
+    aux_paths = [
+        Path(gmap[str(g)]) for g in aux_guids
+        if g and str(g) in gmap and Path(gmap[str(g)]).is_file()
+    ]
+    for p in [base_path] + [lp for _, lp in layers] + aux_paths:
         try:
             st = p.stat()
-            h.update(f"|{p.name}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8"))
+            h.update(f"|{p}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
         except OSError:
-            h.update(f"|{p.name}".encode("utf-8"))
+            h.update(f"|{p}".encode("utf-8"))
     digest = h.hexdigest()
 
     out_dir.mkdir(parents=True, exist_ok=True)

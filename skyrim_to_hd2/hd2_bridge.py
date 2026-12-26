@@ -49,17 +49,20 @@ def _run_hd2mod(
 
 
 def _try_parse_json(text: str) -> dict[str, Any] | None:
-    s = text.strip()
+    s = (text or "").strip()
     if not s:
         return None
-    # Sometimes progress lines precede JSON; find first '{'
-    idx = s.find("{")
-    if idx < 0:
-        return None
-    try:
-        return json.loads(s[idx:])
-    except json.JSONDecodeError:
-        return None
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(s):
+        if ch != "{":
+            continue
+        try:
+            data, _ = decoder.raw_decode(s, idx)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
 
 
 def _is_manager_or_game_running() -> list[str]:

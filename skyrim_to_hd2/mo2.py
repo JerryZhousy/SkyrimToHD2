@@ -533,14 +533,22 @@ class Mo2Vfs:
             return max(cands, key=lambda p: p.stat().st_size)
         return None
 
-    def resolve(self, rel_path: str, extra_roots: list[Path] | None = None, allow_basename_fallback: bool = True) -> Path | None:
+    def resolve(
+        self,
+        rel_path: str,
+        extra_roots: list[Path] | None = None,
+        allow_basename_fallback: bool = True,
+        *,
+        allow_direct_path: bool = True,
+    ) -> Path | None:
         """Resolve a Skyrim relative path (e.g. textures\\... or meshes\\...) through MO2 VFS."""
         if not rel_path:
             return None
         # Handle direct absolute or workspace-relative file path (e.g. baked face PNG or BSA cache)
-        p_abs = Path(rel_path)
-        if p_abs.is_file():
-            return p_abs.resolve()
+        if allow_direct_path:
+            p_abs = Path(rel_path)
+            if p_abs.is_file():
+                return p_abs.resolve()
 
         rel = _norm_rel(rel_path)
         rel_variants = [rel]
@@ -657,14 +665,18 @@ class Mo2Vfs:
             p = Path(self.cfg.body.custom_skeleton_nif)
             if p.is_file():
                 return p
-        if self.cfg.body.preset.lower() == "erin":
+        if self.cfg.body.preset.lower() == "erin" and self.cfg.paths.erin_mod:
             erin_skel = Path(self.cfg.paths.erin_mod) / "Meshes" / "actors" / "Erin" / "skeletonbeast_female.nif"
             if erin_skel.is_file():
                 return erin_skel
-        xp = Path(self.cfg.paths.xpmsse_mod) / "meshes" / "actors" / "character" / "character assets female" / "skeleton_female.nif"
-        if xp.is_file():
-            return xp
-        found = self.resolve(r"meshes\actors\character\character assets female\skeleton_female.nif")
+        if self.cfg.paths.xpmsse_mod:
+            xp = Path(self.cfg.paths.xpmsse_mod) / "meshes" / "actors" / "character" / "character assets female" / "skeleton_female.nif"
+            if xp.is_file():
+                return xp
+        found = self.resolve(
+            r"meshes\actors\character\character assets female\skeleton_female.nif",
+            allow_direct_path=False,
+        )
         if found:
             return found
         raise FileNotFoundError("Cannot locate skeleton_female.nif in XPMSSE / MO2.")
@@ -678,15 +690,15 @@ class Mo2Vfs:
 
         out: dict[str, Path] = {}
         if preset == "erin":
-            erin_dir = Path(self.cfg.paths.erin_mod) / "Meshes" / "actors" / "Erin"
-            body = Path(self.cfg.body.custom_body_nif) if self.cfg.body.custom_body_nif else erin_dir / f"femalebody_{w}.nif"
-            hands = Path(self.cfg.body.custom_hands_nif) if self.cfg.body.custom_hands_nif else erin_dir / f"FemaleHands_{w}.nif"
-            feet = Path(self.cfg.body.custom_feet_nif) if self.cfg.body.custom_feet_nif else erin_dir / f"FemaleFeet_{w}.nif"
-            if body.is_file():
+            erin_dir = (Path(self.cfg.paths.erin_mod) / "Meshes" / "actors" / "Erin") if self.cfg.paths.erin_mod else None
+            body = Path(self.cfg.body.custom_body_nif) if self.cfg.body.custom_body_nif else (erin_dir / f"femalebody_{w}.nif" if erin_dir else None)
+            hands = Path(self.cfg.body.custom_hands_nif) if self.cfg.body.custom_hands_nif else (erin_dir / f"FemaleHands_{w}.nif" if erin_dir else None)
+            feet = Path(self.cfg.body.custom_feet_nif) if self.cfg.body.custom_feet_nif else (erin_dir / f"FemaleFeet_{w}.nif" if erin_dir else None)
+            if body is not None and body.is_file():
                 out["body"] = body
-            if self.cfg.body.include_hands and hands.is_file():
+            if self.cfg.body.include_hands and hands is not None and hands.is_file():
                 out["hands"] = hands
-            if self.cfg.body.include_feet and feet.is_file():
+            if self.cfg.body.include_feet and feet is not None and feet.is_file():
                 out["feet"] = feet
             return out
 
@@ -694,21 +706,21 @@ class Mo2Vfs:
         if self.cfg.body.custom_body_nif and Path(self.cfg.body.custom_body_nif).is_file():
             out["body"] = Path(self.cfg.body.custom_body_nif)
         else:
-            b = self.resolve(rf"meshes\actors\character\character assets\femalebody_{w}.nif")
+            b = self.resolve(rf"meshes\actors\character\character assets\femalebody_{w}.nif", allow_direct_path=False)
             if b:
                 out["body"] = b
         if self.cfg.body.include_hands:
             if self.cfg.body.custom_hands_nif and Path(self.cfg.body.custom_hands_nif).is_file():
                 out["hands"] = Path(self.cfg.body.custom_hands_nif)
             else:
-                h = self.resolve(rf"meshes\actors\character\character assets\femalehands_{w}.nif")
+                h = self.resolve(rf"meshes\actors\character\character assets\femalehands_{w}.nif", allow_direct_path=False)
                 if h:
                     out["hands"] = h
         if self.cfg.body.include_feet:
             if self.cfg.body.custom_feet_nif and Path(self.cfg.body.custom_feet_nif).is_file():
                 out["feet"] = Path(self.cfg.body.custom_feet_nif)
             else:
-                f = self.resolve(rf"meshes\actors\character\character assets\femalefeet_{w}.nif")
+                f = self.resolve(rf"meshes\actors\character\character assets\femalefeet_{w}.nif", allow_direct_path=False)
                 if f:
                     out["feet"] = f
         return out
@@ -748,7 +760,7 @@ class Mo2Vfs:
             for esp in sorted(mod_dir.glob(ext)):
                 for rel in _parse_esp_arma_female_models(esp):
                     for cand_rel in _apply_weight_variant(rel, w):
-                        p = self.resolve(cand_rel, extra_roots=[mod_dir])
+                        p = self.resolve(cand_rel, extra_roots=[mod_dir], allow_direct_path=False)
                         if p and not _is_ignored_nif(p):
                             add_part(p.stem, p, "esp")
                             break
@@ -758,7 +770,7 @@ class Mo2Vfs:
             for rel_stem, fallback in _parse_osp_outputs(mod_dir):
                 matched = None
                 for cand_rel in _apply_weight_variant(rel_stem, w):
-                    p = self.resolve(cand_rel, extra_roots=[mod_dir])
+                    p = self.resolve(cand_rel, extra_roots=[mod_dir], allow_direct_path=False)
                     if p and not _is_ignored_nif(p):
                         matched = p
                         break
