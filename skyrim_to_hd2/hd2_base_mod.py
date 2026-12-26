@@ -606,8 +606,14 @@ def _slerp_rot(r0: np.ndarray, r1: np.ndarray, t: float) -> np.ndarray:
     ang = math.acos(tr)
     if ang < 1e-7:
         return r0.copy()
-    axis = np.array([rel[2, 1] - rel[1, 2], rel[0, 2] - rel[2, 0], rel[1, 0] - rel[0, 1]], dtype=np.float64)
-    axis = _norm(axis)
+    if ang > math.pi - 1e-4:
+        # Near 180 deg the skew part vanishes; `rel + I = 2 u u^T`, so its largest column is the axis.
+        m = rel + np.eye(3, dtype=np.float64)
+        col = m[:, int(np.argmax(np.linalg.norm(m, axis=0)))]
+        axis = _norm(col)
+    else:
+        axis = np.array([rel[2, 1] - rel[1, 2], rel[0, 2] - rel[2, 0], rel[1, 0] - rel[0, 1]], dtype=np.float64)
+        axis = _norm(axis)
     a_t = ang * t
     K = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]], dtype=np.float64)
     step = np.eye(3, dtype=np.float64) + math.sin(a_t) * K + (1.0 - math.cos(a_t)) * (K @ K)

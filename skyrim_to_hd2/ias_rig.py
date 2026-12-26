@@ -1555,16 +1555,25 @@ def extract_ias_unique_slot_meshes(
                 nsec, sec_o = struct.unpack_from("<II", toc, m_at + 120)
                 if nsec == 0:
                     continue
-                _, v_start, v_cnt, _, _, _ = struct.unpack_from("<6I", toc, m_at + sec_o)
+                sec_meta = [
+                    struct.unpack_from("<6I", toc, m_at + sec_o + 24 * si) for si in range(nsec)
+                ]
+                v_start = min(s[1] for s in sec_meta)
+                v_end = max(s[1] + s[2] for s in sec_meta)
+                if v_end <= v_start:
+                    continue
                 vbuf = np.frombuffer(gpu, dtype=np.uint8, count=n_v * stride, offset=vo).reshape(n_v, stride)
-                pos = vbuf[v_start : v_start + v_cnt, pos_b : pos_b + 12].copy().view(np.float32).reshape(v_cnt, 3)
+                pos = vbuf[v_start : v_end, pos_b : pos_b + 12].copy().view(np.float32).reshape(v_end - v_start, 3)
                 idx_dt = np.uint32 if idx_t == 1 else np.uint16
                 ibuf = np.frombuffer(gpu, dtype=idx_dt, count=n_i, offset=io).astype(np.int32)
                 t_parts = []
-                for si in range(nsec):
-                    _, _, _, i_start, i_cnt, _ = struct.unpack_from("<6I", toc, m_at + sec_o + 24 * si)
+                for _, sv_off, _, i_start, i_cnt, _ in sec_meta:
                     if i_cnt >= 3:
-                        t_parts.append(ibuf[i_start : i_start + (i_cnt // 3) * 3].reshape(-1, 3))
+                        t_sec = ibuf[i_start : i_start + (i_cnt // 3) * 3].reshape(-1, 3)
+                        offset = int(sv_off - v_start)
+                        if offset:
+                            t_sec = t_sec + offset
+                        t_parts.append(t_sec)
                 if t_parts:
                     meshes.append((slot_nm, pos, np.vstack(t_parts)))
                 break

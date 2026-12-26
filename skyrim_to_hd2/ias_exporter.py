@@ -23,6 +23,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -1438,8 +1439,9 @@ def _resolve_game_data_dir(cfg: ProjectConfig) -> Path | None:
     if cfg.paths.hd2_game_data and Path(cfg.paths.hd2_game_data).is_dir():
         return Path(cfg.paths.hd2_game_data)
     # Read from HD2ModManager settings.json
-    settings_p = Path(cfg.paths.hd2_manager_root) / "settings.json"
-    if settings_p.is_file():
+    mgr_raw = str(cfg.paths.hd2_manager_root or "").strip()
+    settings_p = (Path(mgr_raw) / "settings.json") if mgr_raw else None
+    if settings_p is not None and settings_p.is_file():
         try:
             st = json.loads(settings_p.read_text(encoding="utf-8-sig"))
             for k in ("GameDataPath", "Helldivers2DataPath", "GamePath", "gameDataPath"):

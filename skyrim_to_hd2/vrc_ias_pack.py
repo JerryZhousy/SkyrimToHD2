@@ -268,12 +268,14 @@ def _unit_lod0_sections(toc: bytes, gpu: bytes) -> list[dict[str, Any]]:
             if nsec == 0 or nsec > 4096 or m_at + sec_o + 24 * nsec > len(toc):
                 continue
             for si in range(nsec):
-                m_slot, _sv_off, _sv_cnt, si_off, si_cnt, _grp = struct.unpack_from(
+                m_slot, sv_off, _sv_cnt, si_off, si_cnt, _grp = struct.unpack_from(
                     "<6I", toc, m_at + sec_o + 24 * si
                 )
                 if si_cnt < 3 or si_off + si_cnt > n_idx:
                     continue
                 t = idx[si_off : si_off + si_cnt]
+                if sv_off:
+                    t = t + int(sv_off)
                 v = np.unique(t)
                 v = v[(v >= 0) & (v < n_verts)]
                 if len(v) == 0:

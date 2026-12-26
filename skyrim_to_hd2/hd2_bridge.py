@@ -393,9 +393,13 @@ def tag_ias2_role_nodes(
         info["skipped"] = "not an IAS 2.0 ready package"
         return info
     applied = (apply_json or {}).get("applied") or {}
-    library_root = Path(str(applied.get("libraryRoot") or cfg.paths.hd2_mods_library or ""))
+    library_raw = str(applied.get("libraryRoot") or cfg.paths.hd2_mods_library or "").strip()
+    if not library_raw:
+        info["error"] = "library root not configured"
+        return info
+    library_root = Path(library_raw)
     library_json = library_root / "library.json"
-    if not str(library_root) or not library_json.is_file():
+    if not library_json.is_file():
         info["error"] = f"library.json not found at {library_json}"
         return info
 
@@ -889,12 +893,14 @@ def extract_hd2_patch_unit_sections(
             if nsec == 0 or nsec > 4096 or m_at + sec_o + 24 * nsec > len(toc):
                 continue
             for si in range(nsec):
-                m_slot, _sv_off, _sv_cnt, si_off, si_cnt, _grp = struct.unpack_from(
+                m_slot, sv_off, _sv_cnt, si_off, si_cnt, _grp = struct.unpack_from(
                     "<6I", toc, m_at + sec_o + 24 * si
                 )
                 if si_cnt < 3 or si_off + si_cnt > len(idx):
                     continue
                 tris = idx[si_off : si_off + si_cnt].reshape(-1, 3)
+                if sv_off:
+                    tris = tris + int(sv_off)
                 tris = tris[(tris >= 0).all(axis=1) & (tris < stream.num_vertices).all(axis=1)]
                 if len(tris) == 0:
                     continue

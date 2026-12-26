@@ -591,9 +591,9 @@ def _png_has_alpha(path: Path) -> bool:
         from PIL import Image
 
         with Image.open(path) as im:
-            if im.mode not in ("RGBA", "LA"):
+            if im.mode not in ("RGBA", "LA", "PA") and "transparency" not in im.info:
                 return False
-            a = np.asarray(im.getchannel("A"))
+            a = np.asarray(im.convert("RGBA").getchannel("A"))
             return bool(a.size and int(a.min()) < 250)
     except Exception:
         return False

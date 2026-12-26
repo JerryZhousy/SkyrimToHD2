@@ -1101,8 +1101,8 @@ def _composite_liltoon_material(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     with Image.open(base_path) as im:
-        has_alpha = im.mode in ("RGBA", "LA")
         base_rgba = np.asarray(im.convert("RGBA"), dtype=np.float32) / 255.0
+    has_alpha = bool(float(base_rgba[..., 3].min()) < 0.999)
 
     trivial_albedo = (
         not layers
