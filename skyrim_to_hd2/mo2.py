@@ -555,13 +555,14 @@ class Mo2Vfs:
             ):
                 return p_abs.resolve()
 
+        raw_slash = rel_path.strip().replace("\\", "/")
+        if raw_slash.startswith("/") or re.match(r"^[A-Za-z]:", raw_slash):
+            return None
         rel = _norm_rel(rel_path)
         rel_slash = rel.replace("\\", "/")
         rel_parts = [p for p in rel_slash.split("/") if p not in ("", ".")]
         if (
             not rel_parts
-            or rel_slash.startswith("/")
-            or re.match(r"^[A-Za-z]:", rel_slash)
             or any(p.rstrip(" .") in ("", "..") or ":" in p for p in rel_parts)
         ):
             return None
