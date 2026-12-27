@@ -656,6 +656,30 @@ _OPAQUE_ANIM_BINDINGS: dict[str, tuple[int | None, int | None, bool]] = {
 }
 
 
+def _extract_sample_uv_input_reg(dwords: list[int]) -> int | None:
+    """Return the `INPUT` register index (`vN`) used as UV coordinate in a `sample` instruction."""
+    if not dwords:
+        return None
+    cur = 1
+    cur_ext = dwords[0]
+    while (cur_ext & (1 << 31)) and cur < len(dwords):
+        cur_ext = dwords[cur]
+        cur += 1
+    # Check operands after skipping extended opcode tokens; coordinate is the first `INPUT` source.
+    while cur < len(dwords):
+        op0 = dwords[cur]
+        op_type = (op0 >> 12) & 0xFF
+        idx_dim = (op0 >> 20) & 0x3
+        sel_mode = (op0 >> 2) & 0x3
+        if op_type == _OP_TYPE_INPUT and idx_dim == 1 and sel_mode == 1:
+            idx_pos = cur + 2 if (op0 & (1 << 31)) else cur + 1
+            if idx_pos < len(dwords):
+                return int(dwords[idx_pos])
+            return None
+        cur += 1
+    return None
+
+
 def _make_anim_inputs_instr(
     tokens: list[int],
     spans: list[tuple[int, int]],
@@ -667,8 +691,11 @@ def _make_anim_inputs_instr(
 
     The emissive texel is fetched by cloning the carrier's own `sample` instruction (so the exact
     resource/sampler pair, LOD controls and swizzles stay byte-identical) and only retargeting its
-    destination temp. Variants without a bound emissive texture or without `global_viewport`
-    fall back to `l(1, 1, 1)` / `t = 0.0`, which yields the static brightest wave crest.
+    destination temp. When present, the UV input register (`vN`) is also read directly from that
+    cloned `sample` instruction because carrier permutations remap UV0 (e.g. `0x26f45179` uses
+    `v7` in most world/LOD blocks but `v5` in `b=1, 3, 9, 14, 19, 24`). Variants without a bound
+    emissive texture or without `global_viewport` fall back to `l(1, 1, 1)` / `t = 0.0`, which
+    yields the static brightest wave crest.
     """
     table = _OPAQUE_ANIM_BINDINGS if family == "opaque" else _LATEX_ANIM_BINDINGS
     if variant_kind not in table:
@@ -678,7 +705,11 @@ def _make_anim_inputs_instr(
     out: list[int] = []
     span = _find_sample_span(tokens, spans, em_res) if em_res is not None else None
     if span is not None:
-        out += _retarget_sample_dst(tokens[span[0] : span[1]], temp_base + 5)
+        sample_dwords = tokens[span[0] : span[1]]
+        out += _retarget_sample_dst(sample_dwords, temp_base + 5)
+        detected_uv = _extract_sample_uv_input_reg(sample_dwords)
+        if detected_uv is not None:
+            uv_reg = detected_uv
     else:
         out += _make_mov_instr(temp_base + 5, 0x7, _imm_tokens((1.0, 1.0, 1.0)))
     if uv_reg is not None:
@@ -1470,7 +1501,7 @@ def _splice_thumb_or_ui_ps(
         preamble.extend(ui_sample_toks)
     preamble += _make_mov_instr(temp_base + 0, 0x7, _src_reg_xyz(_OP_TYPE_TEMP, 0))
     preamble += _make_mov_instr(temp_base + 0, 0x8, alpha_op_tokens)
-    preamble += _make_mov_instr(temp_base + 1, 0xF, n_src)
+    preamble += _make_mov_instr(temp_base + 1, 0x7 if variant_kind == "ui" else 0xF, n_src)
     if v_src is None:
         preamble += _make_sub_cb_minus_input_instr(temp_base + 2, 0x7, 1, 4, 1)
     else:

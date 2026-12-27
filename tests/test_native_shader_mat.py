@@ -336,7 +336,8 @@ class TestNativeShaderMaterial(unittest.TestCase):
         if not gd_str or not Path(gd_str).is_dir():
             self.skipTest("Helldivers 2 game data directory not configured on this host")
         gd = Path(gd_str)
-        c_toc, c_gpu = load_carrier_material(gd)
+        cache_dir = Path(__file__).resolve().parent.parent / "_work"
+        c_toc, c_gpu = load_carrier_material(gd, cache_dir=cache_dir)
         params_prereq = LatexShaderParams(base_alpha_scale=0.38, edge_alpha=0.88, use_prereq_queues=True)
         test_mat_id = 0xA89B093FA17CE3D8
         n_toc, n_gpu = patch_carrier_toc_and_gpu(
@@ -497,7 +498,8 @@ class TestNativeShaderMaterial(unittest.TestCase):
         gd = Path(gd_str)
 
         # 1. Cutout animated emissive decal (`0x26f45179` with DepthWrite=1 + discard + cb0[43].w)
-        c_toc, c_gpu = load_carrier_material(game_data_dir=gd)
+        cache_dir = Path(__file__).resolve().parent.parent / "_work"
+        c_toc, c_gpu = load_carrier_material(game_data_dir=gd, cache_dir=cache_dir)
         anim_cut = EmissiveAnimParams(
             mode="pulse_wave",
             emissive_rgb=(0.5, 1.0, 1.0),
@@ -532,7 +534,7 @@ class TestNativeShaderMaterial(unittest.TestCase):
         self.assertIn("cb0[43].w", cut_asm)
 
         # 2. Opaque PBR+Emissive carrier (`0x8798da02` across World gbuffer_emissive / UI / Thumb)
-        o_toc, o_gpu = load_opaque_emissive_carrier(game_data_dir=gd)
+        o_toc, o_gpu = load_opaque_emissive_carrier(game_data_dir=gd, cache_dir=cache_dir)
         op_mat_id = 0xA228C4AD1B96175C
         op_params = EmissiveAnimParams(mode="pulse_wave", emissive_rgb=(0.07, 0.93, 1.0), emissive_intensity=2.2)
         nt_op, ng_op = patch_opaque_emissive_carrier_toc_and_gpu(
@@ -974,7 +976,8 @@ class TestNativeShaderMaterial(unittest.TestCase):
         gd_str = cfg.paths.hd2_game_data or os.environ.get("SKYRIM_TO_HD2_HD2_GAME_DATA", "")
         if not gd_str or not Path(gd_str).is_dir():
             self.skipTest("Helldivers 2 game data directory not configured on this host")
-        c_toc, c_gpu = load_carrier_material(Path(gd_str))
+        cache_dir = Path(__file__).resolve().parent.parent / "_work"
+        c_toc, c_gpu = load_carrier_material(Path(gd_str), cache_dir=cache_dir)
         _t_op, g_op = patch_carrier_toc_and_gpu(c_toc, c_gpu, {0: 1, 1: 2, 2: 3, 3: 4, 5: 5}, p_toon)
         _, _, blocks, _ = _parse_and_verify_gpu_blocks(g_op)
         st_b5 = {
@@ -1008,7 +1011,8 @@ class TestNativeShaderMaterial(unittest.TestCase):
         gd_str = cfg.paths.hd2_game_data or os.environ.get("SKYRIM_TO_HD2_HD2_GAME_DATA", "")
         if not gd_str or not Path(gd_str).is_dir():
             self.skipTest("Helldivers 2 game data directory not configured on this host")
-        c_toc, c_gpu = load_carrier_material(Path(gd_str))
+        cache_dir = Path(__file__).resolve().parent.parent / "_work"
+        c_toc, c_gpu = load_carrier_material(Path(gd_str), cache_dir=cache_dir)
         _t_cull, g_cull = patch_carrier_toc_and_gpu(c_toc, c_gpu, {0: 1, 1: 2, 2: 3, 3: 4, 5: 5}, p_on)
         _, _, blocks, _ = _parse_and_verify_gpu_blocks(g_cull)
 
@@ -1025,6 +1029,64 @@ class TestNativeShaderMaterial(unittest.TestCase):
         self.assertIn("discard_nz", asm_world[asm_world.index("-0.202500") : asm_world.index("-0.202500") + 160])
         self.assertNotIn("-0.202500", asm_thumb)
         self.assertNotIn("-0.202500", asm_ui)
+
+    def test_all_latex_carrier_blocks_use_declared_inputs(self) -> None:
+        import re
+        from skyrim_to_hd2.native_shader_mat import (
+            EmissiveAnimParams,
+            _variant_kind_for_block,
+        )
+
+        cfg = ProjectConfig()
+        gd_str = cfg.paths.hd2_game_data or os.environ.get("SKYRIM_TO_HD2_HD2_GAME_DATA", "")
+        if not gd_str or not Path(gd_str).is_dir():
+            self.skipTest("Helldivers 2 game data directory not configured on this host")
+        cache_dir = Path(__file__).resolve().parent.parent / "_work"
+        c_toc, c_gpu = load_carrier_material(Path(gd_str), cache_dir=cache_dir)
+        params = LatexShaderParams(
+            emissive_anim=EmissiveAnimParams(mode="wave", emissive_intensity=1.5),
+            cutout_alpha_threshold=0.45,
+        )
+        _t_out, g_out = patch_carrier_toc_and_gpu(c_toc, c_gpu, {0: 1, 1: 2, 2: 3, 3: 4, 5: 5}, params)
+        _, _, blocks, _ = _parse_and_verify_gpu_blocks(g_out)
+
+        checked = 0
+        for bi, blk in enumerate(blocks):
+            for pi, prog in enumerate(blk):
+                vk = _variant_kind_for_block(bi, pi)
+                if vk is None:
+                    continue
+                checked += 1
+                lines = disassemble_dxbc(prog.stages[4].blob).splitlines()
+                dcl_v: dict[int, set[str]] = {}
+                dcl_o: set[int] = set()
+                dcl_t = 0
+                for ln in lines:
+                    mv = re.search(r"dcl_input(?:_ps\w*)?\s+.*?\bv(\d+)\.([xyzw]+)", ln, re.I)
+                    if mv:
+                        dcl_v[int(mv.group(1))] = set(mv.group(2))
+                    mo = re.search(r"dcl_output\s+o(\d+)\.", ln, re.I)
+                    if mo:
+                        dcl_o.add(int(mo.group(1)))
+                    mt = re.search(r"dcl_temps\s+(\d+)", ln, re.I)
+                    if mt:
+                        dcl_t = int(mt.group(1))
+                for ln in lines:
+                    s = ln.strip()
+                    if not s or s.startswith(("//", "ps_", "dcl_")):
+                        continue
+                    for mv in re.finditer(r"\bv(\d+)\.", s):
+                        reg = int(mv.group(1))
+                        self.assertIn(reg, dcl_v, f"b{bi}p{pi} ({vk}) reads undeclared v{reg}: {s}")
+                    for mo in re.finditer(r"\bo(\d+)\.", s):
+                        reg = int(mo.group(1))
+                        self.assertIn(reg, dcl_o, f"b{bi}p{pi} ({vk}) writes undeclared o{reg}: {s}")
+                    for mr in re.finditer(r"\br(\d+)\.", s):
+                        reg = int(mr.group(1))
+                        self.assertLess(reg, dcl_t, f"b{bi}p{pi} ({vk}) uses OOB temp r{reg} >= {dcl_t}: {s}")
+                    if vk == "ui" and s.endswith(", v2.xyzw"):
+                        self.assertIn(".xyz,", s, f"b{bi}p{pi} (ui) over-reads 3-component v2.xyz: {s}")
+        self.assertEqual(checked, 34)
 
 
 if __name__ == "__main__":

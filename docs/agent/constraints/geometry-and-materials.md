@@ -64,7 +64,7 @@
 
 ### 3.5 GPU 实时自发光双载体（`native_cutout_emissive` / `native_anim_emissive`）
 
-- **时间与 UV**：两载体自带 `cb0[43].w`（`global_viewport.time`）与 `UV0`（`0x26f45179` World/LOD 读 `v7.xy`、UI 读 `v3.xy`；`0x8798da02` 读 `v3.xy`）；`thumb` 传 `t = 0.0`。
+- **时间与 UV**：两载体自带 `cb0[43].w`（`global_viewport.time`）与 `UV0`（`0x26f45179` 大部分 World/LOD 读 `v7.xy`，但 `b=1, 3, 9, 14, 19, 24` 读 `v5.xy` 且未声明 `v7`，必须从克隆的 `sample` 指令动态提取 `INPUT` 寄存器，严禁硬编码 `v7`；`0x26f45179` UI `b=31..35` 读 `v3.xy` 且法线输入 `v2` 仅声明 `.xyz`，需用 `0x7` 掩码避免越分量读；`0x8798da02` 读 `v3.xy`）；`thumb` 传 `t = 0.0`。
 - **稀疏镂空文字贴花（`native_cutout_emissive`）**：禁止走无裁剪不透明载体 `0x8798da02`，必须继续走 `0x26f45179d9fce2b7`，设 `cutout_alpha_threshold = 0.45` 且强制 **`desired_states[11] = 1`**（开启深度写）。
 - **不透明发光载体 `0x8798da02f15ceb89`（`native_anim_emissive`，34 groups / 92 passes）**：
   - `b=25..33 p=0` 拼接点必须匹配 SM5 **`MUL` 操作码 `0x38` + `_sat` 位 `bit13` + 后接 `exp o5` (`0x19`)**，严禁误写 `MAD` `0x32`（会导致提前拼接并被原版 `idata` 覆盖成整面发白/发青）。

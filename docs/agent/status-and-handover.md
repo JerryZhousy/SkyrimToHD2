@@ -68,7 +68,7 @@
 
 ## 4. 待实机确认与已知边界（未结案）
 
-- **半透乳胶实机观感**：`evilfall_re_b_milltina`（`prereq_ee6b1ba7e22d71ed.zip` + 9 个独立 GPU 材质）已过 D3D11 WARP 与严格导入校验，待进 Helldivers 2 局内/舰桥/军械库/缩略图微调高光与透肤度，并复验腋下/持枪动态。
+- **半透乳胶实机观感**：`evilfall_re_b_milltina` / `evilfall_re_b_milltina_cyber` 的军械库预览崩溃已定位并零阉割修复（`0x26f45179` 变体 `b=1, 3, 9, 14, 19, 24` 原硬编码未声明 `v7`，已改为从克隆 `sample` 动态提取真实 `v5`；`ui b=31..35` 法线读掩码收紧为 `.xyz`，已实机复验进军械库不再崩溃，仅首载 PSO 编译瞬间微卡），局内/舰桥高光与透肤度观感可按需微调。
 - **零前提回退评估（TODO）**：`materials.latex_use_prereq_queues = False`（直连原版 `hdr_screen_effects` 免 `render_config` 前提）已预留代码分支，待实机核实效果。
 - **差分开关实机复核**：`hd2free_*.difference.ini` 已过 `PanelCatalog.read`（`mode=FREE`），待确认局内脱穿无残留碰撞体；当前同槽位多令牌会合并为单个双态开关，多档位需克隆等价 rig。
 - **2026-12-08 大版本外部风险**：
